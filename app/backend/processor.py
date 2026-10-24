@@ -2,15 +2,14 @@
 Image preprocessing, mesh generation (TRELLIS), and export helpers.
 """
 
-import os
-import tempfile
 import traceback
-from typing import List, Optional, Tuple
+from typing import Optional, Tuple
 
 import numpy as np
 import trimesh
 from PIL import Image
 
+from .exporter import export_meshes
 from .model import generate_trellis_mesh, get_pipeline
 
 
@@ -128,23 +127,6 @@ def generate_mesh(
 
     mesh.fix_normals()
     return mesh
-
-
-def export_meshes(
-    mesh: trimesh.Trimesh,
-    formats: List[str] = ("glb", "obj", "stl", "ply"),
-    output_dir: Optional[str] = None,
-) -> dict:
-    if output_dir is None:
-        output_dir = tempfile.mkdtemp(prefix="mesh_")
-    os.makedirs(output_dir, exist_ok=True)
-
-    paths = {}
-    for fmt in formats:
-        path = os.path.join(output_dir, f"model.{fmt}")
-        mesh.export(path)
-        paths[fmt] = path
-    return paths
 
 
 def process_image(
