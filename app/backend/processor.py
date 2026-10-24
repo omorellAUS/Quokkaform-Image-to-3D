@@ -6,7 +6,7 @@ import os
 import shutil
 import tempfile
 import traceback
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 import numpy as np
 import trimesh
@@ -14,6 +14,7 @@ from PIL import Image
 
 from .exporter import export_meshes
 from .model import generate_trellis_mesh, get_pipeline
+from .runtime import StageTimer
 
 
 def _has_transparency(image: Image.Image) -> bool:
@@ -105,8 +106,10 @@ def generate_mesh(
     texture_size: int = 1024,
     sparse_structure_sampler_params: Optional[dict] = None,
     slat_sampler_params: Optional[dict] = None,
+    timer: Optional[StageTimer] = None,
 ) -> trimesh.Trimesh:
     """Run TRELLIS on an already preprocessed image and clean up the mesh."""
+    timer = timer or StageTimer()
     mesh = generate_trellis_mesh(
         image,
         seed=seed,
@@ -115,20 +118,22 @@ def generate_mesh(
         preprocess_image=False,
         sparse_structure_sampler_params=sparse_structure_sampler_params,
         slat_sampler_params=slat_sampler_params,
+        timer=timer,
     )
 
-    mesh = mesh.copy()
-    mesh.remove_unreferenced_vertices()
+    with timer.stage("Clean-up", 0.88):
+        mesh = mesh.copy()
+        mesh.remove_unreferenced_vertices()
 
-    if hasattr(mesh, "remove_degenerate_faces"):
-        mesh.remove_degenerate_faces()
-    elif hasattr(mesh, "nondegenerate_faces"):
-        mesh.update_faces(mesh.nondegenerate_faces())
+        if hasattr(mesh, "remove_degenerate_faces"):
+            mesh.remove_degenerate_faces()
+        elif hasattr(mesh, "nondegenerate_faces"):
+            mesh.update_faces(mesh.nondegenerate_faces())
 
-    # Drop only tiny disconnected fragments; keep legit multi-part objects.
-    mesh = remove_small_components(mesh)
+        # Drop only tiny disconnected fragments; keep legit multi-part objects.
+        mesh = remove_small_components(mesh)
 
-    mesh.fix_normals()
+        mesh.fix_normals()
     return mesh
 
 
@@ -145,13 +150,18 @@ def generate_and_export(
     size_axis: str = "longest",
     target_faces: Optional[int] = 0,
     quad_faces: Optional[int] = 0,
+    progress: Optional[Callable] = None,
 ) -> Tuple[Image.Image, dict, str, str]:
     """Image -> (image fed to TRELLIS, {format: path}, info text, raw mesh path).
 
     The raw TRELLIS mesh is saved as raw.glb so export_from_raw() can
     re-export it at another size/triangle count without running TRELLIS.
+    The info text ends with per-stage timings and peak VRAM; progress is an
+    optional callable(fraction, description) told about each stage.
     """
-    processed = preprocess(input_image, remove_bg)
+    timer = StageTimer(progress)
+    with timer.stage("Preprocess", 0.0):
+        processed = preprocess(input_image, remove_bg)
     mesh = generate_mesh(
         processed,
         seed=seed,
@@ -159,17 +169,19 @@ def generate_and_export(
         texture_size=texture_size,
         sparse_structure_sampler_params=sparse_structure_sampler_params,
         slat_sampler_params=slat_sampler_params,
+        timer=timer,
     )
-    raw_path = save_raw_mesh(mesh)
-    paths, info = export_meshes(
-        mesh,
-        list(formats),
-        target_size_mm=target_size_mm,
-        size_axis=size_axis,
-        target_faces=target_faces,
-        quad_faces=quad_faces,
-    )
-    return processed, paths, info, raw_path
+    with timer.stage("Exports", 0.92):
+        raw_path = save_raw_mesh(mesh)
+        paths, info = export_meshes(
+            mesh,
+            list(formats),
+            target_size_mm=target_size_mm,
+            size_axis=size_axis,
+            target_faces=target_faces,
+            quad_faces=quad_faces,
+        )
+    return processed, paths, info + "\n" + timer.summary(), raw_path
 
 
 def save_raw_mesh(mesh: trimesh.Trimesh) -> str:
@@ -186,19 +198,24 @@ def export_from_raw(
     size_axis: str = "longest",
     target_faces: Optional[int] = 0,
     quad_faces: Optional[int] = 0,
+    progress: Optional[Callable] = None,
 ) -> Tuple[dict, str]:
     """Re-export a mesh saved by generate_and_export(); TRELLIS is not run."""
     if not raw_path or not os.path.isfile(raw_path):
         raise FileNotFoundError("No generated mesh to re-export; generate a model first.")
-    mesh = trimesh.load(raw_path, force="mesh", process=False)
-    return export_meshes(
-        mesh,
-        list(formats),
-        target_size_mm=target_size_mm,
-        size_axis=size_axis,
-        target_faces=target_faces,
-        quad_faces=quad_faces,
-    )
+    timer = StageTimer(progress)
+    with timer.stage("Load saved mesh", 0.0):
+        mesh = trimesh.load(raw_path, force="mesh", process=False)
+    with timer.stage("Exports", 0.2):
+        paths, info = export_meshes(
+            mesh,
+            list(formats),
+            target_size_mm=target_size_mm,
+            size_axis=size_axis,
+            target_faces=target_faces,
+            quad_faces=quad_faces,
+        )
+    return paths, info + "\n" + timer.summary(vram=False)
 
 
 def process_image(

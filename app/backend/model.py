@@ -8,10 +8,11 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+import numpy as np
 import torch
 from PIL import Image
 
-from .runtime import free_cuda
+from .runtime import StageTimer, free_cuda
 
 # Make TRELLIS importable if it sits next to the project
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -48,6 +49,26 @@ def get_pipeline(device: str = "cuda"):
     return _pipeline
 
 
+# Z-up (TRELLIS native) -> Y-up (glTF), exactly as postprocessing_utils.to_glb.
+_Z_UP_TO_Y_UP = np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]])
+
+
+def _textured_trimesh(vertices, faces, uvs, texture) -> "trimesh.Trimesh":
+    """Same mesh/material construction as the end of TRELLIS to_glb."""
+    import trimesh
+    import trimesh.visual
+
+    material = trimesh.visual.material.PBRMaterial(
+        roughnessFactor=1.0,
+        baseColorTexture=Image.fromarray(texture),
+        baseColorFactor=np.array([255, 255, 255, 255], dtype=np.uint8),
+    )
+    return trimesh.Trimesh(
+        vertices @ _Z_UP_TO_Y_UP, faces,
+        visual=trimesh.visual.TextureVisuals(uv=uvs, material=material),
+    )
+
+
 def generate_trellis_mesh(
     image: Image.Image,
     seed: int = 42,
@@ -56,37 +77,86 @@ def generate_trellis_mesh(
     preprocess_image: bool = True,
     sparse_structure_sampler_params: Optional[dict] = None,
     slat_sampler_params: Optional[dict] = None,
+    timer: Optional[StageTimer] = None,
 ) -> "trimesh.Trimesh":
-    import trimesh
-    from trellis.utils import postprocessing_utils
+    """Run TRELLIS and build the textured Y-up mesh.
 
+    Equivalent to pipe.run(formats=['mesh', 'gaussian']) followed by
+    postprocessing_utils.to_glb(), but split into timed stages:
+
+    1. Stage 1 (sparse structure flow) and 2 (structured latent flow),
+       then decoding to a mesh and 3D Gaussians.
+    2. postprocess_mesh: decimate by 'simplify', then remove invisible
+       faces / fill holes (1000 rasterised views + MeshFix).
+    3. parametrize_mesh: xatlas UV unwrap.
+    4. render_multiview: 100 Gaussian renders at 1024 px ('Rendering').
+    5. bake_texture(mode='opt'): rasterise UVs for the 100 views, then
+       2500 Adam steps on the texture.
+    """
+    from trellis.utils import postprocessing_utils as pu
+
+    timer = timer or StageTimer()
     free_cuda()
     pipe = get_pipeline()
-    outputs = None
+    cond = coords = slat = outputs = gaussian = mesh_result = None
+    observations = extrinsics = intrinsics = None
     try:
-        outputs = pipe.run(
-            image,
-            seed=seed,
-            formats=["mesh", "gaussian"],
-            preprocess_image=preprocess_image,
-            sparse_structure_sampler_params=sparse_structure_sampler_params or {},
-            slat_sampler_params=slat_sampler_params or {},
-        )
+        with torch.no_grad():
+            if preprocess_image:
+                with timer.stage("Preprocess", 0.0):
+                    image = pipe.preprocess_image(image)
+            with timer.stage("Stage 1 sampling", 0.05):
+                cond = pipe.get_cond([image])
+                torch.manual_seed(seed)
+                coords = pipe.sample_sparse_structure(cond, 1, sparse_structure_sampler_params or {})
+            with timer.stage("Stage 2 sampling", 0.25):
+                slat = pipe.sample_slat(cond, coords, slat_sampler_params or {})
+            cond = coords = None
+            with timer.stage("Decode", 0.5):
+                outputs = pipe.decode_slat(slat, ["mesh", "gaussian"])
+            slat = None
+            gaussian, mesh_result = outputs["gaussian"][0], outputs["mesh"][0]
+            outputs = None
 
-        # Convert to clean trimesh via official post-processor
-        glb_mesh = postprocessing_utils.to_glb(
-            outputs["gaussian"][0],
-            outputs["mesh"][0],
-            simplify=simplify,
-            texture_size=texture_size,
-            fill_holes=True,
-            verbose=False,
-        )
-        outputs = None  # Gaussians + raw mesh (CUDA tensors)
+        with timer.stage("Simplify + fill holes", 0.55):
+            vertices = mesh_result.vertices.cpu().numpy()
+            faces = mesh_result.faces.cpu().numpy()
+            mesh_result = None
+            vertices, faces = pu.postprocess_mesh(
+                vertices, faces,
+                simplify=simplify > 0,
+                simplify_ratio=simplify,
+                fill_holes=True,
+                fill_holes_max_hole_size=0.04,
+                fill_holes_max_hole_nbe=int(250 * np.sqrt(1 - simplify)),
+                fill_holes_resolution=1024,
+                fill_holes_num_views=1000,
+                debug=False,
+                verbose=True,
+            )
+        print(f"[stage] GLB mesh: {len(vertices):,} vertices, {len(faces):,} faces", flush=True)
 
-        # postprocessing_utils.to_glb already returns a trimesh.Trimesh
-        return glb_mesh if isinstance(glb_mesh, trimesh.Trimesh) else trimesh.load(glb_mesh, file_type="glb")
+        with timer.stage("UV unwrap", 0.65):
+            vertices, faces, uvs = pu.parametrize_mesh(vertices, faces)
+
+        with timer.stage("Render 100 views", 0.7):
+            observations, extrinsics, intrinsics = pu.render_multiview(gaussian, resolution=1024, nviews=100)
+        gaussian = None
+        free_cuda()  # the Gaussians are no longer needed: give the bake the room
+
+        with timer.stage("Texture bake (quality)", 0.75):
+            masks = [np.any(o > 0, axis=-1) for o in observations]
+            texture = pu.bake_texture(
+                vertices, faces, uvs,
+                observations, masks,
+                [e.cpu().numpy() for e in extrinsics],
+                [i.cpu().numpy() for i in intrinsics],
+                texture_size=texture_size, mode="opt", lambda_tv=0.01, verbose=True,
+            )
+        observations = extrinsics = intrinsics = masks = None
+        return _textured_trimesh(vertices, faces, uvs, texture)
     finally:
         # Also on errors: nothing from this run may stay on the GPU.
-        outputs = None
+        cond = coords = slat = outputs = gaussian = mesh_result = None
+        observations = extrinsics = intrinsics = None
         free_cuda()

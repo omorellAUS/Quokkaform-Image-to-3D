@@ -31,6 +31,7 @@ def run_pipeline(
     target_faces,
     export_quads,
     quad_faces,
+    progress=gr.Progress(),
 ):
     if input_image is None:
         return None, None, None, None, None, None, None, "", None, gr.update(interactive=False)
@@ -58,6 +59,7 @@ def run_pipeline(
             size_axis=size_axis,
             target_faces=int(target_faces or 0),
             quad_faces=int(quad_faces or 0) if export_quads else 0,
+            progress=lambda frac, desc: progress(frac, desc=desc),
         )
     except Exception as e:
         # Full traceback to the console, readable message in the UI.
@@ -84,7 +86,9 @@ def run_pipeline(
     )
 
 
-def run_reexport(raw_path, target_size_mm, size_axis, target_faces, export_quads, quad_faces):
+def run_reexport(
+    raw_path, target_size_mm, size_axis, target_faces, export_quads, quad_faces, progress=gr.Progress()
+):
     """Regenerate every download from the last raw mesh, without TRELLIS."""
     if not raw_path:
         raise gr.Error("Nothing to re-export yet: click 'Generate 3D' first.")
@@ -99,6 +103,7 @@ def run_reexport(raw_path, target_size_mm, size_axis, target_faces, export_quads
             size_axis=size_axis,
             target_faces=int(target_faces or 0),
             quad_faces=int(quad_faces or 0) if export_quads else 0,
+            progress=lambda frac, desc: progress(frac, desc=desc),
         )
     except FileNotFoundError as e:
         raise gr.Error("The last generated mesh is gone (app restarted?): generate again.") from e
@@ -203,7 +208,7 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
             stl_file = gr.File(label="Download STL")
             ply_file = gr.File(label="Download PLY")
             quad_file = gr.File(label="Download quad mesh (OBJ)")
-            info_box = gr.Textbox(label="Export info", lines=3, interactive=False)
+            info_box = gr.Textbox(label="Export info (size, triangles, timings, VRAM)", lines=6, interactive=False)
 
     generate_btn.click(
         fn=run_pipeline,
