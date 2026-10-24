@@ -26,6 +26,7 @@ def run_pipeline(
     texture_size,
     target_size_mm,
     size_axis,
+    target_faces,
 ):
     if input_image is None:
         return None, None, None, None, None, None, ""
@@ -47,6 +48,7 @@ def run_pipeline(
             },
             target_size_mm=float(target_size_mm or 0),
             size_axis=size_axis,
+            target_faces=int(target_faces or 0),
         )
     except Exception as e:
         # Full traceback to the console, readable message in the UI.
@@ -100,6 +102,15 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
             with gr.Accordion("Mesh export settings", open=False):
                 simplify = gr.Slider(0.9, 0.98, value=0.95, step=0.01, label="Simplify (fraction of faces removed)")
                 texture_size = gr.Slider(512, 2048, value=1024, step=512, label="Texture size")
+                target_faces = gr.Number(
+                    value=0, minimum=0, precision=0,
+                    label="Target triangle count for STL/OBJ/PLY (0 = off)",
+                )
+                gr.Markdown(
+                    "Simplify and Texture size shape the textured GLB. The target triangle count "
+                    "then decimates the STL/OBJ/PLY further (quadric decimation); decimated OBJ/PLY "
+                    "have no texture, the GLB keeps it."
+                )
 
             with gr.Accordion("Print size", open=True):
                 with gr.Row():
@@ -146,6 +157,7 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
             texture_size,
             target_size_mm,
             size_axis,
+            target_faces,
         ],
         outputs=[processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, info_box],
     )

@@ -22,6 +22,13 @@ dimension (measured in the Z-up print frame) matches it:
 - STL / OBJ / PLY are written in millimetres (slicer convention),
 - GLB is written in metres (glTF spec), i.e. 100 mm -> 0.1 units.
 A target size of 0 / blank keeps the raw TRELLIS size for every format.
+
+Triangle count
+--------------
+An optional target triangle count decimates the STL/OBJ/PLY mesh with
+quadric edge collapse (fast-simplification, via trimesh). Decimation
+does not carry UVs, so decimated OBJ/PLY lose the texture. The GLB keeps
+its texture and its TRELLIS 'Simplify' level and is not decimated.
 """
 
 import os
@@ -85,6 +92,34 @@ def place_on_plate(mesh: trimesh.Trimesh, up_axis: int) -> trimesh.Trimesh:
     return mesh
 
 
+def decimate(mesh: trimesh.Trimesh, target_faces: Optional[int]) -> trimesh.Trimesh:
+    """Quadric decimation to about target_faces triangles (geometry only).
+
+    Returns the input unchanged when target_faces is 0/None or not lower
+    than the current count.
+    """
+    if not target_faces or target_faces <= 0 or target_faces >= len(mesh.faces):
+        return mesh
+    # Weld vertices by position first: UV seams duplicate vertices, and
+    # decimating an unwelded mesh would tear it open along every seam.
+    geom = trimesh.Trimesh(mesh.vertices.copy(), mesh.faces.copy(), process=False)
+    geom.merge_vertices(merge_tex=True, merge_norm=True)
+    try:
+        out = geom.simplify_quadric_decimation(face_count=int(target_faces))
+    except ImportError:
+        # fast-simplification missing: fall back to Open3D (TRELLIS dependency).
+        import open3d as o3d
+
+        o3 = o3d.geometry.TriangleMesh(
+            o3d.utility.Vector3dVector(geom.vertices),
+            o3d.utility.Vector3iVector(geom.faces),
+        ).simplify_quadric_decimation(int(target_faces))
+        out = trimesh.Trimesh(np.asarray(o3.vertices), np.asarray(o3.triangles))
+    out.remove_unreferenced_vertices()
+    out.fix_normals()
+    return out
+
+
 def gltf_mesh(raw: trimesh.Trimesh, factor_m: float = 1.0) -> trimesh.Trimesh:
     """Mesh for GLB: Y-up (glTF spec), scaled to metres, on the plate, texture kept."""
     mesh = raw.copy()
@@ -108,6 +143,7 @@ def export_meshes(
     output_dir: Optional[str] = None,
     target_size_mm: Optional[float] = 0.0,
     size_axis: str = "longest",
+    target_faces: Optional[int] = 0,
 ) -> Tuple[dict, str]:
     """Export the raw (Y-up) TRELLIS mesh.
 
@@ -117,9 +153,17 @@ def export_meshes(
         output_dir = tempfile.mkdtemp(prefix="mesh_")
     os.makedirs(output_dir, exist_ok=True)
 
-    zup_extents = print_mesh(raw).extents
-    factor = scale_factor(zup_extents, target_size_mm, size_axis)
+    # Z-up print mesh, decimated first (if asked) so the target size is
+    # exact for the mesh that is actually written.
+    zmesh = print_mesh(raw)
+    decimated = bool(target_faces) and 0 < int(target_faces) < len(zmesh.faces)
+    if decimated:
+        zmesh = decimate(zmesh, int(target_faces))
+    factor = scale_factor(zmesh.extents, target_size_mm, size_axis)
     scaled = factor != 1.0
+    if scaled:
+        zmesh.apply_scale(factor)
+    place_on_plate(zmesh, up_axis=2)
 
     paths = {}
     glb = gltf_mesh(raw, factor_m=factor / 1000.0 if scaled else 1.0)
@@ -128,7 +172,6 @@ def export_meshes(
         glb.export(path)
         paths["glb"] = path
 
-    zmesh = print_mesh(raw, factor_mm=factor)
     for fmt in formats:
         if fmt in PRINT_FORMATS:
             path = os.path.join(output_dir, f"model.{fmt}")
@@ -139,7 +182,8 @@ def export_meshes(
     unit = "mm" if scaled else "raw units (not scaled)"
     lines = [
         f"Size (STL/OBJ/PLY): {x:.1f} x {y:.1f} x {z:.1f} {unit}  (X x Y x Z, Z-up)",
-        f"Triangles: {len(zmesh.faces):,} (STL/OBJ/PLY), {len(glb.faces):,} (GLB)",
+        f"Triangles: {len(zmesh.faces):,} (STL/OBJ/PLY{', decimated, no texture' if decimated else ''}), "
+        f"{len(glb.faces):,} (GLB, textured)",
     ]
     if scaled:
         label = SIZE_AXIS_LABELS[(size_axis or "longest").lower()]

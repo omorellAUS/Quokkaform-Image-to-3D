@@ -140,6 +140,7 @@ def generate_and_export(
     slat_sampler_params: Optional[dict] = None,
     target_size_mm: Optional[float] = 100.0,
     size_axis: str = "longest",
+    target_faces: Optional[int] = 0,
 ) -> Tuple[Image.Image, dict, str]:
     """Image -> (image fed to TRELLIS, {format: path}, info text)."""
     processed = preprocess(input_image, remove_bg)
@@ -152,7 +153,11 @@ def generate_and_export(
         slat_sampler_params=slat_sampler_params,
     )
     paths, info = export_meshes(
-        mesh, list(formats), target_size_mm=target_size_mm, size_axis=size_axis
+        mesh,
+        list(formats),
+        target_size_mm=target_size_mm,
+        size_axis=size_axis,
+        target_faces=target_faces,
     )
     return processed, paths, info
 
@@ -170,6 +175,7 @@ def process_image(
     slat_sampler_params: Optional[dict] = None,
     target_size_mm: Optional[float] = 100.0,
     size_axis: str = "longest",
+    target_faces: Optional[int] = 0,
 ) -> Tuple[Image.Image, dict]:
     """Image -> (image fed to TRELLIS, {format: path}).
 
@@ -188,5 +194,6 @@ def process_image(
         slat_sampler_params=slat_sampler_params,
         target_size_mm=target_size_mm,
         size_axis=size_axis,
+        target_faces=target_faces,
     )
     return processed, paths
