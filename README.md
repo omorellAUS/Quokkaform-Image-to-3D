@@ -20,6 +20,12 @@ Single-image mode now uses TRELLIS (`microsoft/TRELLIS-image-large`) on an NVIDI
 - Generate a textured 3D mesh with TRELLIS on the GPU
 - In-browser 3D preview
 - Download GLB / OBJ / STL / PLY
+- Print-ready export: STL/OBJ/PLY are Z-up and sit on the build plate (lowest point at Z = 0, centred in X/Y)
+- Real-world size: scale to a target size in mm (longest side, width X, depth Y or height Z; default 100 mm). STL/OBJ/PLY are in millimetres; GLB stays in metres (glTF standard), so 100 mm is 0.1 units
+- Export info: final X × Y × Z size in mm and triangle counts
+- Target triangle count for STL/OBJ/PLY (quadric decimation); the GLB keeps its texture and the Simplify level
+- Optional quad-mesh OBJ (Instant Meshes) with a target quad count, for sculpting / retopology
+- Re-export button: change size, triangle count or quad options and re-export in seconds without regenerating
 - TRELLIS controls: seed, sampling steps / guidance for both stages, simplify, texture size
 - Windows launcher (`start.bat`) that sets up a virtual environment and dependencies on first run
 
@@ -65,7 +71,8 @@ python app/main.py
 │   ├── main.py                 # Gradio UI
 │   └── backend/
 │       ├── model.py            # Model loading (TRELLIS)
-│       ├── processor.py        # Preprocess, generate, export
+│       ├── processor.py        # Preprocess, generate, re-export
+│       ├── exporter.py         # Z-up, mm scaling, decimation, quad OBJ
 │       └── api.py              # Optional FastAPI backend
 ├── TRELLIS/                    # Cloned by start.bat (not committed)
 ├── start.bat                   # Windows launcher
@@ -89,9 +96,28 @@ python app/main.py
 - [x] TRELLIS single-image (Detailed) path
 - [x] Better quality controls (seed, sampling steps, guidance, simplify, texture size)
 - [x] Model download on first use
+- [x] Print-ready export: Z-up on the build plate, size in mm, export info
+- [x] Target triangle count, optional quad OBJ, re-export without regenerating
 - [ ] Mode selector: Fast / Detailed
 - [ ] Multi-image upload + TRELLIS multi-view
 - [ ] Low-VRAM options tuned for 12 GB cards
+
+## API (optional)
+
+`uvicorn app.backend.api:app --port 8000`, then POST an image to `/generate` as multipart form data:
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `file` | required | Image |
+| `format` | `glb` | `glb`, `obj`, `stl` or `ply` |
+| `remove_bg` | `true` | Remove the background |
+| `target_size_mm` | `100` | Target size in mm, `0` = raw size (GLB is in metres) |
+| `size_axis` | `longest` | `longest`, `x`, `y` or `z` (Z-up) |
+| `target_faces` | `0` | Triangle target for STL/OBJ/PLY, `0` = off |
+
+```bash
+curl -F file=@photo.jpg -F format=stl -F target_size_mm=80 -F size_axis=z -o model.stl http://localhost:8000/generate
+```
 
 ## Notes
 

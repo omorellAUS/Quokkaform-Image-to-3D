@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse
 from PIL import Image
 from starlette.background import BackgroundTask
 
+from .exporter import SIZE_AXES
 from .processor import process_image
 
 app = FastAPI(title="Free Image-to-3D API", version="1.0")
@@ -38,8 +39,25 @@ def generate(
     foreground_ratio: float = Form(0.85),
     mc_resolution: int = Form(256),
     format: str = Form("glb"),
+    target_size_mm: float = Form(100.0),
+    size_axis: str = Form("longest"),
+    target_faces: int = Form(0),
 ):
+    """Image -> one mesh file.
+
+    target_size_mm (0 = raw size) scales uniformly so size_axis
+    (longest, x, y or z; Z-up) has that length; STL/OBJ/PLY are in mm,
+    GLB in metres. target_faces (0 = off) decimates STL/OBJ/PLY.
+    """
     format = format.lower().lstrip(".")
+    size_axis = size_axis.lower()
+    if size_axis not in SIZE_AXES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported size_axis '{size_axis}'. Use one of: {', '.join(SIZE_AXES)}",
+        )
+    if target_size_mm < 0 or target_faces < 0:
+        raise HTTPException(status_code=400, detail="target_size_mm and target_faces must be >= 0")
     if format not in MEDIA_TYPES:
         raise HTTPException(
             status_code=400,
@@ -58,6 +76,9 @@ def generate(
             foreground_ratio=foreground_ratio,
             mc_resolution=mc_resolution,
             formats=(format,),
+            target_size_mm=target_size_mm,
+            size_axis=size_axis,
+            target_faces=target_faces,
         )
     except Exception as e:
         traceback.print_exc()
