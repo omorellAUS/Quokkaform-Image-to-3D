@@ -51,6 +51,8 @@ def run_pipeline(
     target_faces,
     export_quads,
     quad_faces,
+    flatten,
+    cut_mm,
     progress=gr.Progress(),
 ):
     images = _collect_images(input_mode, input_image, multi_images)
@@ -83,6 +85,8 @@ def run_pipeline(
             size_axis=size_axis,
             target_faces=int(target_faces or 0),
             quad_faces=int(quad_faces or 0) if export_quads else 0,
+            flatten=bool(flatten),
+            cut_mm=float(cut_mm or 0),
             progress=lambda frac, desc: progress(frac, desc=desc),
         )
     except Exception as e:
@@ -111,7 +115,8 @@ def run_pipeline(
 
 
 def run_reexport(
-    raw_path, target_size_mm, size_axis, target_faces, export_quads, quad_faces, progress=gr.Progress()
+    raw_path, target_size_mm, size_axis, target_faces, export_quads, quad_faces, flatten, cut_mm,
+    progress=gr.Progress(),
 ):
     """Regenerate every download from the last raw mesh, without TRELLIS."""
     if not raw_path:
@@ -127,6 +132,8 @@ def run_reexport(
             size_axis=size_axis,
             target_faces=int(target_faces or 0),
             quad_faces=int(quad_faces or 0) if export_quads else 0,
+            flatten=bool(flatten),
+            cut_mm=float(cut_mm or 0),
             progress=lambda frac, desc: progress(frac, desc=desc),
         )
     except FileNotFoundError as e:
@@ -251,6 +258,15 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
                         value="longest",
                         label="Applies to",
                     )
+                with gr.Row():
+                    flatten = gr.Checkbox(value=False, label="Flatten base")
+                    cut_mm = gr.Number(value=1.0, minimum=0.1, label="Cut height (mm)")
+                gr.Markdown(
+                    "Flatten base slices the bottom cut height off STL/OBJ/PLY and closes it with a flat face "
+                    "at Z = 0 (size stays exact; the GLB is unchanged; flattened OBJ/PLY have no texture). Only "
+                    "the parts that cross the cut become flat, so use a cut height a bit larger than the "
+                    "unevenness of the bottom."
+                )
                 gr.Markdown(
                     "STL/OBJ/PLY are exported Z-up in millimetres, sitting on the build plate. "
                     "GLB follows the glTF standard: Y-up and in metres, so 100 mm is 0.1 units."
@@ -293,6 +309,8 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
             target_faces,
             export_quads,
             quad_faces,
+            flatten,
+            cut_mm,
         ],
         outputs=[
             processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box,
@@ -302,7 +320,7 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
 
     reexport_btn.click(
         fn=run_reexport,
-        inputs=[raw_mesh, target_size_mm, size_axis, target_faces, export_quads, quad_faces],
+        inputs=[raw_mesh, target_size_mm, size_axis, target_faces, export_quads, quad_faces, flatten, cut_mm],
         outputs=[model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box],
     )
 

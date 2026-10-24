@@ -35,6 +35,19 @@ Quad mesh
 Optionally an extra model_quads.obj is written: the print mesh (Z-up, mm,
 after decimation) remeshed to quads with Instant Meshes
 (pynanoinstantmeshes). Geometry only, for sculpting/retopology tools.
+
+Flatten base
+------------
+Optionally the bottom 'cut height' (mm) of the STL/OBJ/PLY mesh is sliced
+off with trimesh slice_plane(cap=True), so the model stands on a flat,
+capped face at Z = 0. It runs after Z-up, decimation and scaling, then the
+mesh is rescaled to the exact target size (the effective cut differs from
+the requested one by the same tiny factor) and put back on the plate. The
+quad OBJ is remeshed from the flattened mesh; the GLB is not changed.
+Capping needs shapely, rtree and mapbox-earcut. If capping fails, or
+breaks a watertight mesh, the base is left as it was and Export info says
+so. On a mesh that was not watertight to begin with, only closed outlines
+in the cut plane can be capped, and Export info warns about that.
 """
 
 import contextlib
@@ -216,6 +229,38 @@ def _has_texture(mesh: trimesh.Trimesh) -> bool:
     return isinstance(visual, trimesh.visual.TextureVisuals) and visual.uv is not None
 
 
+DEFAULT_CUT_MM = 1.0
+
+
+def flatten_base(mesh: trimesh.Trimesh, cut: float) -> Tuple[trimesh.Trimesh, str]:
+    """Slice off the bottom `cut` (mesh units, Z-up) and cap the opening.
+
+    Returns (mesh, note). On failure the input mesh is returned unchanged
+    and the note starts with 'Flatten base skipped'. The result is geometry
+    only (welded, no texture).
+    """
+    geom = trimesh.Trimesh(mesh.vertices.copy(), mesh.faces.copy(), process=False)
+    geom.merge_vertices(merge_tex=True, merge_norm=True)
+    was_watertight = geom.is_watertight
+    z_cut = geom.bounds[0][2] + float(cut)
+    if not 0 < float(cut) < geom.extents[2]:
+        return mesh, f"Flatten base skipped: cut height must be between 0 and the model height ({geom.extents[2]:.1f})."
+    try:
+        out = geom.slice_plane(plane_origin=[0, 0, z_cut], plane_normal=[0, 0, 1], cap=True)
+    except Exception as e:  # missing shapely/rtree/mapbox-earcut, or a cap that cannot be triangulated
+        return mesh, f"Flatten base skipped: could not cap the cut ({type(e).__name__}: {e})."
+    if out is None or len(out.faces) == 0:
+        return mesh, "Flatten base skipped: nothing left above the cut."
+    out.remove_unreferenced_vertices()
+    out.fix_normals()
+    if was_watertight and not out.is_watertight:
+        return mesh, "Flatten base skipped: the cap would have left holes in the base."
+    if not was_watertight:
+        return out, ("Flat base cut and capped where the outline is closed; the mesh was not watertight, "
+                     "so check the base for holes in the slicer.")
+    return out, "Flat base: cut and capped, watertight."
+
+
 def gltf_mesh(raw: trimesh.Trimesh, factor_m: float = 1.0) -> trimesh.Trimesh:
     """Mesh for GLB: Y-up (glTF spec), scaled to metres, on the plate, texture kept."""
     mesh = raw.copy()
@@ -241,6 +286,8 @@ def export_meshes(
     size_axis: str = "longest",
     target_faces: Optional[int] = 0,
     quad_faces: Optional[int] = 0,
+    flatten: bool = False,
+    cut_mm: Optional[float] = DEFAULT_CUT_MM,
 ) -> Tuple[dict, str]:
     """Export the raw (Y-up) TRELLIS mesh.
 
@@ -262,6 +309,22 @@ def export_meshes(
     if scaled:
         zmesh.apply_scale(factor)
     place_on_plate(zmesh, up_axis=2)
+
+    flat_line = None
+    flattened = False
+    if flatten:
+        if not scaled:
+            flat_line = "Flatten base skipped: needs a target size in mm."
+        else:
+            cut = float(cut_mm if cut_mm is not None else DEFAULT_CUT_MM)
+            flat, flat_line = flatten_base(zmesh, cut)
+            if flat is not zmesh:
+                # Keep the requested size exact for the mesh that is written.
+                refit = scale_factor(flat.extents, target_size_mm, size_axis)
+                flat.apply_scale(refit)
+                zmesh = place_on_plate(flat, up_axis=2)
+                flattened = True
+                flat_line += f" Cut {cut * refit:.2f} mm."
 
     paths = {}
     glb = gltf_mesh(raw, factor_m=factor / 1000.0 if scaled else 1.0)
@@ -288,11 +351,15 @@ def export_meshes(
     unit = "mm" if scaled else "raw units (not scaled)"
     lines = [
         f"Size (STL/OBJ/PLY): {x:.1f} x {y:.1f} x {z:.1f} {unit}  (X x Y x Z, Z-up)",
-        f"Triangles: {len(zmesh.faces):,} (STL/OBJ/PLY{', decimated, no texture' if decimated else ''}), "
+        f"Triangles: {len(zmesh.faces):,} (STL/OBJ/PLY"
+        f"{', decimated' if decimated else ''}{', flattened' if flattened else ''}"
+        f"{', no texture' if decimated or flattened else ''}), "
         f"{len(glb.faces):,} (GLB, {'textured' if _has_texture(glb) else 'no texture'})",
     ]
     if quad_line:
         lines.append(quad_line)
+    if flat_line:
+        lines.append(flat_line)
     if scaled:
         label = SIZE_AXIS_LABELS[(size_axis or "longest").lower()]
         lines.insert(1, f"Scaled so {label} = {float(target_size_mm):g} mm; GLB is in metres (Y-up).")

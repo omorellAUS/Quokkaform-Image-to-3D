@@ -49,6 +49,8 @@ def generate(
     target_faces: int = Form(0),
     texture_mode: str = Form("fast"),
     multi_image_mode: str = Form("stochastic"),
+    flatten_base: bool = Form(False),
+    cut_height_mm: float = Form(1.0),
 ):
     """Image(s) -> one mesh file.
 
@@ -56,6 +58,7 @@ def generate(
     'files' fields (both may be combined; 'file' comes first). Several
     images use TRELLIS multi-image conditioning (experimental),
     multi_image_mode 'stochastic' (default) or 'multidiffusion'.
+    flatten_base slices cut_height_mm off the bottom of STL/OBJ/PLY and caps it.
     target_size_mm (0 = raw size) scales uniformly so size_axis
     (longest, x, y or z; Z-up) has that length; STL/OBJ/PLY are in mm,
     GLB in metres. target_faces (0 = off) decimates STL/OBJ/PLY.
@@ -68,6 +71,8 @@ def generate(
             status_code=400,
             detail=f"Unsupported size_axis '{size_axis}'. Use one of: {', '.join(SIZE_AXES)}",
         )
+    if flatten_base and cut_height_mm <= 0:
+        raise HTTPException(status_code=400, detail="cut_height_mm must be > 0")
     if target_size_mm < 0 or target_faces < 0:
         raise HTTPException(status_code=400, detail="target_size_mm and target_faces must be >= 0")
     try:
@@ -106,6 +111,8 @@ def generate(
         _, paths = process_image(
             images[0] if len(images) == 1 else images,
             multi_image_mode=multi_image_mode,
+            flatten=flatten_base,
+            cut_mm=cut_height_mm,
             remove_bg=remove_bg,
             foreground_ratio=foreground_ratio,
             mc_resolution=mc_resolution,

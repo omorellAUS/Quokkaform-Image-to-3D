@@ -156,6 +156,8 @@ def generate_and_export(
     quad_faces: Optional[int] = 0,
     progress: Optional[Callable] = None,
     texture_mode: str = "fast",
+    flatten: bool = False,
+    cut_mm: Optional[float] = 1.0,
     multi_image_mode: str = "stochastic",
 ) -> Tuple[Union[Image.Image, List[Image.Image]], dict, str, str]:
     """Image(s) -> (image(s) fed to TRELLIS, {format: path}, info text, raw mesh path).
@@ -197,6 +199,8 @@ def generate_and_export(
             size_axis=size_axis,
             target_faces=target_faces,
             quad_faces=quad_faces,
+            flatten=flatten,
+            cut_mm=cut_mm,
         )
     if len(images) > 1:
         info = f"Input: {len(images)} images, multi-image mode '{multi_image_mode}' (experimental)\n" + info
@@ -220,6 +224,8 @@ def export_from_raw(
     target_faces: Optional[int] = 0,
     quad_faces: Optional[int] = 0,
     progress: Optional[Callable] = None,
+    flatten: bool = False,
+    cut_mm: Optional[float] = 1.0,
 ) -> Tuple[dict, str]:
     """Re-export a mesh saved by generate_and_export(); TRELLIS is not run."""
     if not raw_path or not os.path.isfile(raw_path):
@@ -235,6 +241,8 @@ def export_from_raw(
             size_axis=size_axis,
             target_faces=target_faces,
             quad_faces=quad_faces,
+            flatten=flatten,
+            cut_mm=cut_mm,
         )
     return paths, info + "\n" + timer.summary(vram=False)
 
@@ -255,6 +263,8 @@ def process_image(
     target_faces: Optional[int] = 0,
     texture_mode: str = "fast",
     multi_image_mode: str = "stochastic",
+    flatten: bool = False,
+    cut_mm: Optional[float] = 1.0,
 ) -> Tuple[Union[Image.Image, List[Image.Image]], dict]:
     """Image -> (image fed to TRELLIS, {format: path}).
 
@@ -276,6 +286,8 @@ def process_image(
         target_faces=target_faces,
         texture_mode=texture_mode,
         multi_image_mode=multi_image_mode,
+        flatten=flatten,
+        cut_mm=cut_mm,
     )
     # No re-export from this entry point: drop the saved raw mesh.
     shutil.rmtree(os.path.dirname(raw_path), ignore_errors=True)

@@ -26,6 +26,7 @@ Single-image and (experimental) multi-image modes use TRELLIS (`microsoft/TRELLI
 - Export info: final X × Y × Z size in mm and triangle counts
 - Target triangle count for STL/OBJ/PLY (quadric decimation); the GLB keeps its texture and the Simplify level
 - Optional quad-mesh OBJ (Instant Meshes) with a target quad count, for sculpting / retopology
+- Flatten base (optional): slice the bottom 1 mm (adjustable) off STL/OBJ/PLY and close it with a flat face at Z = 0 so the model sits flat on the bed
 - Re-export button: change size, triangle count or quad options and re-export in seconds without regenerating
 - TRELLIS controls: seed, sampling steps / guidance for both stages, simplify, texture size
 - Texture bake: **Fast** (default, one pass, seconds), **Quality** (TRELLIS optimisation, slower, about 4 GB more VRAM) or **None** (untextured GLB, fastest; STL printing does not use texture)
@@ -107,6 +108,10 @@ python app/main.py
 - [x] Multi-image upload + TRELLIS multi-image conditioning (experimental)
 - [ ] Low-VRAM options tuned for 12 GB cards
 
+## Flatten base
+
+Tick **Flatten base** (Print size) to slice the bottom **Cut height** (default 1 mm) off the STL/OBJ/PLY with trimesh `slice_plane(cap=True)` and close the opening with a flat face at Z = 0. The size is re-fitted so the target size stays exact, the quad OBJ is made from the flattened mesh, Re-export applies it too, and the GLB is unchanged. Only the parts of the model that cross the cut become flat, so pick a cut height a little larger than the unevenness of the bottom. The Export info box reports the result: if the cap cannot be built (or would leave holes in a watertight mesh) the base is left as it was with a warning; on a mesh that was not watertight to begin with, only closed outlines are capped and you are told to check the base in the slicer.
+
 ## Multi-image (experimental)
 
 Choose **Input: Multiple images**, add 2-6 photos to the gallery and pick a **Multi-image mode**. Background removal runs on every photo and all processed inputs are shown. Everything after generation is the same as for one photo: texture bake, size in mm, Z-up, triangle target, quad OBJ and Re-export.
@@ -137,6 +142,8 @@ Tips:
 | `size_axis` | `longest` | `longest`, `x`, `y` or `z` (Z-up) |
 | `target_faces` | `0` | Triangle target for STL/OBJ/PLY, `0` = off, otherwise 500 to 500,000 |
 | `texture_mode` | `fast` | `fast`, `quality` or `none` |
+| `flatten_base` | `false` | Cut the bottom off STL/OBJ/PLY and cap it flat at Z = 0 |
+| `cut_height_mm` | `1.0` | Height cut off by `flatten_base` |
 
 ```bash
 curl -F file=@photo.jpg -F format=stl -F target_size_mm=80 -F size_axis=z -o model.stl http://localhost:8000/generate
