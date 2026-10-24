@@ -58,6 +58,44 @@ def preprocess(input_image: Image.Image, remove_bg: bool = True) -> Image.Image:
     return image.convert("RGB")
 
 
+def remove_small_components(
+    mesh: trimesh.Trimesh, min_face_fraction: float = 0.015
+) -> trimesh.Trimesh:
+    """Remove disconnected pieces with fewer than min_face_fraction of all faces.
+
+    Connectivity is computed on vertex *positions*: textured meshes from
+    TRELLIS have vertices duplicated along UV seams, so index-based
+    splitting would treat every UV chart as a separate piece. Faces are
+    masked in place (update_faces) so UVs / texture / material are kept.
+    """
+    if len(mesh.faces) == 0:
+        return mesh
+
+    geom = trimesh.Trimesh(mesh.vertices.copy(), mesh.faces.copy(), process=False)
+    geom.merge_vertices(merge_tex=True, merge_norm=True)
+    labels = trimesh.graph.connected_component_labels(
+        geom.face_adjacency, node_count=len(geom.faces)
+    )
+    counts = np.bincount(labels)
+    if len(counts) <= 1:
+        return mesh
+
+    keep_labels = counts >= max(1, min_face_fraction * len(mesh.faces))
+    if not keep_labels.any():  # never delete everything
+        keep_labels[np.argmax(counts)] = True
+    face_mask = keep_labels[labels]
+    if face_mask.all():
+        return mesh
+
+    print(
+        f"Removed {int((~keep_labels).sum())} small fragment(s) "
+        f"({int((~face_mask).sum())} faces); kept {int(keep_labels.sum())} part(s)."
+    )
+    mesh.update_faces(face_mask)
+    mesh.remove_unreferenced_vertices()
+    return mesh
+
+
 def generate_mesh(
     image: Image.Image,
     seed: int = 42,
@@ -85,10 +123,8 @@ def generate_mesh(
     elif hasattr(mesh, "nondegenerate_faces"):
         mesh.update_faces(mesh.nondegenerate_faces())
 
-    # Drop small disconnected pieces (common residual planes)
-    components = mesh.split(only_watertight=False)
-    if len(components) > 1:
-        mesh = max(components, key=lambda m: len(m.faces))
+    # Drop only tiny disconnected fragments; keep legit multi-part objects.
+    mesh = remove_small_components(mesh)
 
     mesh.fix_normals()
     return mesh
