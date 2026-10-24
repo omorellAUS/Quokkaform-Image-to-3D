@@ -2,107 +2,103 @@
 
 Open-source local image-to-3D tool. Upload a photo (or later multiple photos) and get a downloadable mesh (GLB, OBJ, STL, PLY).
 
-**Current status: Alpha (v0.1)**  
-Single-image mode with TripoSR is working. Multi-mode / higher-quality backends are planned for the beta.
+**Current status: Beta (v0.2)**  
+Single-image mode now uses TRELLIS (`microsoft/TRELLIS-image-large`) on an NVIDIA CUDA GPU. The alpha used TripoSR. Multi-image mode is planned.
 
 ## Modes
 
 | Mode | Model | What it does | VRAM | Speed | Quality | Status |
 |------|-------|--------------|------|-------|---------|--------|
-| Single image – Fast | TripoSR | One photo → mesh | Low (~6 GB) | Fast | Good for quick results | **Working (Alpha)** |
-| Single image – Detailed | TRELLIS (quantized/GGUF if needed) | One photo → higher-quality mesh + better materials | Medium | Medium | Better geometry | Planned (Beta) |
-| Multi-image | TRELLIS multi-view | Several photos of the same object → more accurate shape | Higher | Slower | Best shape accuracy | Planned (Beta) |
+| Single image – Fast | TripoSR | One photo → mesh | Low (~6 GB) | Fast | Good for quick results | Alpha (replaced by TRELLIS in the beta) |
+| Single image – Detailed | TRELLIS (`TRELLIS-image-large`) | One photo → higher-quality textured mesh | ~12 GB+ | Medium | Better geometry | **Working (Beta)** |
+| Multi-image | TRELLIS multi-view | Several photos of the same object → more accurate shape | Higher | Slower | Best shape accuracy | Planned |
 
-## Features (Alpha)
+## Features (Beta)
 
-- Upload a single image
-- Automatic background removal (rembg)
-- Generate a 3D mesh with TripoSR
+- Upload a single image (or a PNG with a transparent background)
+- Automatic background removal and cropping (TRELLIS preprocessing, rembg)
+- Generate a textured 3D mesh with TRELLIS on the GPU
 - In-browser 3D preview
 - Download GLB / OBJ / STL / PLY
-- Simple resolution / quality controls
-- Windows launcher (`start.bat`) that sets up a virtual environment and dependencies
+- TRELLIS controls: seed, sampling steps / guidance for both stages, simplify, texture size
+- Windows launcher (`start.bat`) that sets up a virtual environment and dependencies on first run
 
 ## Requirements
 
 - Windows 10 / 11 (primary target)
-- Python 3.10 or 3.11 (add to PATH during install)
-- NVIDIA GPU with CUDA (RTX 3060 12 GB or better recommended)
-- ~6–8 GB free VRAM for the current TripoSR path
+- **Python 3.10 only** (64-bit, add to PATH during install). The prebuilt flash-attn and kaolin wheels used here are `cp310`, built for PyTorch 2.5.1 + CUDA 12.4.
+- NVIDIA GPU with CUDA (RTX 3060 12 GB tested; TRELLIS officially recommends 16 GB)
+- CUDA 12.4 toolkit and Visual Studio 2022 C++ Build Tools (needed to build nvdiffrast, diffoctreerast and diff-gaussian-rasterization on first install)
+- Git (to clone TRELLIS)
 
 ## Quick start (Windows)
 
-1. Install Python 3.10 or 3.11 from [python.org](https://www.python.org/downloads/) and check **Add python.exe to PATH**.
+1. Install Python 3.10 from [python.org](https://www.python.org/downloads/) and check **Add python.exe to PATH**.
 2. Download or clone this repo.
 3. Double-click `start.bat`.
-   - It creates a virtual environment
-   - Installs dependencies
-   - Clones TripoSR if needed
+   - It creates a Python 3.10 virtual environment
+   - Clones TRELLIS into `TRELLIS\` if needed
+   - Installs PyTorch 2.5.1 (CUDA 12.4) and the other dependencies (first run only; run `start.bat --reinstall` to force a reinstall)
    - Starts the Gradio app at http://localhost:7860
 
-First run takes longer while packages and the TripoSR weights download.
+First run takes longer while packages and the TRELLIS weights download.
+
+`start.bat` sets `ATTN_BACKEND=flash_attn` and `SPCONV_ALGO=native`. If flash-attn does not work on your GPU, install xformers (`pip install xformers==0.0.28.post3 --index-url https://download.pytorch.org/whl/cu124`) and set `ATTN_BACKEND=xformers` before running `start.bat`.
 
 ## Manual start (optional)
 
 ```bat
-python -m venv venv
+py -3.10 -m venv venv
+venv\Scripts\activate
+git clone --recurse-submodules https://github.com/microsoft/TRELLIS.git TRELLIS
+pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu124
+pip install --no-build-isolation -r requirements.txt
+set ATTN_BACKEND=flash_attn
+set SPCONV_ALGO=native
+python app/main.py
+```
 
-Project structure
+## Project structure
 
+```text
 ├── app/
 │   ├── main.py                 # Gradio UI
 │   └── backend/
-│       ├── model.py            # Model loading (TripoSR)
-│       └── processor.py        # Preprocess, generate, export
+│       ├── model.py            # Model loading (TRELLIS)
+│       ├── processor.py        # Preprocess, generate, export
+│       └── api.py              # Optional FastAPI backend
+├── TRELLIS/                    # Cloned by start.bat (not committed)
 ├── start.bat                   # Windows launcher
 ├── requirements.txt
 ├── README.md
 └── LICENSE
+```
 
-RoadmapAlpha (current)
- Single-image TripoSR pipeline
- Background removal
- Multi-format export (GLB, OBJ, STL, PLY)
- Windows launcher
- Basic Gradio UI with preview
+## Roadmap
 
-Beta (planned)
- Mode selector: Fast / Detailed
- TRELLIS single-image (Detailed) path
- Multi-image upload + TRELLIS multi-view
- Low-VRAM options tuned for 12 GB cards
- Better quality controls (resolution, sampling steps)
- Optional model download on first use
+### Alpha
 
-Notes
-TripoSR is single-image only and relatively fast/low-VRAM.
-TRELLIS (and especially TRELLIS.2) gives higher quality and supports multi-view, but needs more VRAM and setup. These will be added in the beta while keeping the current Fast path as the reliable fallback.
-This is an open-source MIT project. Model weights are downloaded separately on first use.
+- [x] Single-image TripoSR pipeline
+- [x] Background removal
+- [x] Multi-format export (GLB, OBJ, STL, PLY)
+- [x] Windows launcher
+- [x] Basic Gradio UI with preview
 
-License
-MIT
+### Beta (current)
 
-MIT License
+- [x] TRELLIS single-image (Detailed) path
+- [x] Better quality controls (seed, sampling steps, guidance, simplify, texture size)
+- [x] Model download on first use
+- [ ] Mode selector: Fast / Detailed
+- [ ] Multi-image upload + TRELLIS multi-view
+- [ ] Low-VRAM options tuned for 12 GB cards
 
-Copyright (c) 2026 Oliver Ross Morell
+## Notes
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+- TripoSR (alpha) is single-image only and relatively fast/low-VRAM.
+- TRELLIS gives higher quality and supports multi-view, but needs more VRAM and setup (CUDA extensions, Python 3.10 wheels).
+- This is an open-source MIT project. Model weights are downloaded separately on first use.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+## License
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.ok 
-venv\Scripts\activate
-pip install -r requirements.txt
-python app/main.py
+MIT. See [LICENSE](LICENSE).
