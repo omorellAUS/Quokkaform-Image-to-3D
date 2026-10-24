@@ -8,6 +8,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import gradio as gr
+from app.backend.exporter import check_target_faces
 from app.backend.processor import export_from_raw, generate_and_export
 
 
@@ -32,6 +33,10 @@ def run_pipeline(
 ):
     if input_image is None:
         return None, None, None, None, None, None, None, "", None, gr.update(interactive=False)
+    try:
+        check_target_faces(target_faces)
+    except ValueError as e:
+        raise gr.Error(str(e)) from e
 
     try:
         processed, paths, info, raw_path = generate_and_export(
@@ -76,6 +81,10 @@ def run_reexport(raw_path, target_size_mm, size_axis, target_faces, export_quads
     """Regenerate every download from the last raw mesh, without TRELLIS."""
     if not raw_path:
         raise gr.Error("Nothing to re-export yet: click 'Generate 3D' first.")
+    try:
+        check_target_faces(target_faces)
+    except ValueError as e:
+        raise gr.Error(str(e)) from e
     try:
         paths, info = export_from_raw(
             raw_path,
@@ -137,8 +146,8 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
                 simplify = gr.Slider(0.9, 0.98, value=0.95, step=0.01, label="Simplify (fraction of faces removed)")
                 texture_size = gr.Slider(512, 2048, value=1024, step=512, label="Texture size")
                 target_faces = gr.Number(
-                    value=0, minimum=0, precision=0,
-                    label="Target triangle count for STL/OBJ/PLY (0 = off)",
+                    value=0, minimum=0, maximum=500000, precision=0,
+                    label="Target triangle count for STL/OBJ/PLY (0 = off, or 500 to 500,000)",
                 )
                 gr.Markdown(
                     "Simplify and Texture size shape the textured GLB. The target triangle count "

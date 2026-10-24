@@ -113,7 +113,7 @@ python app/main.py
 | `remove_bg` | `true` | Remove the background |
 | `target_size_mm` | `100` | Target size in mm, `0` = raw size (GLB is in metres) |
 | `size_axis` | `longest` | `longest`, `x`, `y` or `z` (Z-up) |
-| `target_faces` | `0` | Triangle target for STL/OBJ/PLY, `0` = off |
+| `target_faces` | `0` | Triangle target for STL/OBJ/PLY, `0` = off, otherwise 500 to 500,000 |
 
 ```bash
 curl -F file=@photo.jpg -F format=stl -F target_size_mm=80 -F size_axis=z -o model.stl http://localhost:8000/generate

@@ -100,6 +100,21 @@ def place_on_plate(mesh: trimesh.Trimesh, up_axis: int) -> trimesh.Trimesh:
     return mesh
 
 
+MIN_TARGET_FACES = 500
+MAX_TARGET_FACES = 500_000
+
+
+def check_target_faces(target_faces) -> int:
+    """Return target_faces as an int; 0 means off, otherwise 500 to 500,000."""
+    n = int(target_faces or 0)
+    if n != 0 and not (MIN_TARGET_FACES <= n <= MAX_TARGET_FACES):
+        raise ValueError(
+            f"Target triangle count must be 0 (off) or between "
+            f"{MIN_TARGET_FACES:,} and {MAX_TARGET_FACES:,}, got {n:,}."
+        )
+    return n
+
+
 def decimate(mesh: trimesh.Trimesh, target_faces: Optional[int]) -> trimesh.Trimesh:
     """Quadric decimation to about target_faces triangles (geometry only).
 
@@ -233,6 +248,7 @@ def export_meshes(
     # Z-up print mesh, decimated first (if asked) so the target size is
     # exact for the mesh that is actually written.
     zmesh = print_mesh(raw)
+    target_faces = check_target_faces(target_faces)
     decimated = bool(target_faces) and 0 < int(target_faces) < len(zmesh.faces)
     if decimated:
         zmesh = decimate(zmesh, int(target_faces))

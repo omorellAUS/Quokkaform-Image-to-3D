@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse
 from PIL import Image
 from starlette.background import BackgroundTask
 
-from .exporter import SIZE_AXES
+from .exporter import SIZE_AXES, check_target_faces
 from .processor import process_image
 
 app = FastAPI(title="Free Image-to-3D API", version="1.0")
@@ -58,6 +58,10 @@ def generate(
         )
     if target_size_mm < 0 or target_faces < 0:
         raise HTTPException(status_code=400, detail="target_size_mm and target_faces must be >= 0")
+    try:
+        check_target_faces(target_faces)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     if format not in MEDIA_TYPES:
         raise HTTPException(
             status_code=400,
