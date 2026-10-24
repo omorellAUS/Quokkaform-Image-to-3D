@@ -2,6 +2,9 @@
 Image preprocessing, mesh generation (TRELLIS), and export helpers.
 """
 
+import os
+import shutil
+import tempfile
 import traceback
 from typing import Optional, Tuple
 
@@ -142,8 +145,12 @@ def generate_and_export(
     size_axis: str = "longest",
     target_faces: Optional[int] = 0,
     quad_faces: Optional[int] = 0,
-) -> Tuple[Image.Image, dict, str]:
-    """Image -> (image fed to TRELLIS, {format: path}, info text)."""
+) -> Tuple[Image.Image, dict, str, str]:
+    """Image -> (image fed to TRELLIS, {format: path}, info text, raw mesh path).
+
+    The raw TRELLIS mesh is saved as raw.glb so export_from_raw() can
+    re-export it at another size/triangle count without running TRELLIS.
+    """
     processed = preprocess(input_image, remove_bg)
     mesh = generate_mesh(
         processed,
@@ -153,6 +160,7 @@ def generate_and_export(
         sparse_structure_sampler_params=sparse_structure_sampler_params,
         slat_sampler_params=slat_sampler_params,
     )
+    raw_path = save_raw_mesh(mesh)
     paths, info = export_meshes(
         mesh,
         list(formats),
@@ -161,7 +169,36 @@ def generate_and_export(
         target_faces=target_faces,
         quad_faces=quad_faces,
     )
-    return processed, paths, info
+    return processed, paths, info, raw_path
+
+
+def save_raw_mesh(mesh: trimesh.Trimesh) -> str:
+    """Save the raw (Y-up, textured) TRELLIS mesh to a temp GLB."""
+    path = os.path.join(tempfile.mkdtemp(prefix="raw_"), "raw.glb")
+    mesh.export(path)
+    return path
+
+
+def export_from_raw(
+    raw_path: str,
+    formats: Tuple[str, ...] = ("glb", "obj", "stl", "ply"),
+    target_size_mm: Optional[float] = 100.0,
+    size_axis: str = "longest",
+    target_faces: Optional[int] = 0,
+    quad_faces: Optional[int] = 0,
+) -> Tuple[dict, str]:
+    """Re-export a mesh saved by generate_and_export(); TRELLIS is not run."""
+    if not raw_path or not os.path.isfile(raw_path):
+        raise FileNotFoundError("No generated mesh to re-export; generate a model first.")
+    mesh = trimesh.load(raw_path, force="mesh", process=False)
+    return export_meshes(
+        mesh,
+        list(formats),
+        target_size_mm=target_size_mm,
+        size_axis=size_axis,
+        target_faces=target_faces,
+        quad_faces=quad_faces,
+    )
 
 
 def process_image(
@@ -185,7 +222,7 @@ def process_image(
     API compatibility; TRELLIS ignores them (it crops with its own fixed
     margin and does not use marching-cubes resolution).
     """
-    processed, paths, _ = generate_and_export(
+    processed, paths, _, raw_path = generate_and_export(
         input_image,
         remove_bg=remove_bg,
         formats=formats,
@@ -198,4 +235,6 @@ def process_image(
         size_axis=size_axis,
         target_faces=target_faces,
     )
+    # No re-export from this entry point: drop the saved raw mesh.
+    shutil.rmtree(os.path.dirname(raw_path), ignore_errors=True)
     return processed, paths

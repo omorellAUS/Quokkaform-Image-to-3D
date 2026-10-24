@@ -8,7 +8,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import gradio as gr
-from app.backend.processor import generate_and_export
+from app.backend.processor import export_from_raw, generate_and_export
 
 
 MAX_SEED = 2**31 - 1
@@ -31,10 +31,10 @@ def run_pipeline(
     quad_faces,
 ):
     if input_image is None:
-        return None, None, None, None, None, None, None, ""
+        return None, None, None, None, None, None, None, "", None, gr.update(interactive=False)
 
     try:
-        processed, paths, info = generate_and_export(
+        processed, paths, info, raw_path = generate_and_export(
             input_image,
             remove_bg=remove_bg,
             seed=int(seed),
@@ -67,6 +67,36 @@ def run_pipeline(
         paths.get("ply"),           # Download PLY
         paths.get("quad_obj"),      # Download quad OBJ (optional)
         info,                       # Final size / triangle counts
+        raw_path,                   # Raw mesh kept for re-export
+        gr.update(interactive=True),  # Enable the re-export button
+    )
+
+
+def run_reexport(raw_path, target_size_mm, size_axis, target_faces, export_quads, quad_faces):
+    """Regenerate every download from the last raw mesh, without TRELLIS."""
+    if not raw_path:
+        raise gr.Error("Nothing to re-export yet: click 'Generate 3D' first.")
+    try:
+        paths, info = export_from_raw(
+            raw_path,
+            target_size_mm=float(target_size_mm or 0),
+            size_axis=size_axis,
+            target_faces=int(target_faces or 0),
+            quad_faces=int(quad_faces or 0) if export_quads else 0,
+        )
+    except FileNotFoundError as e:
+        raise gr.Error("The last generated mesh is gone (app restarted?): generate again.") from e
+    except Exception as e:
+        traceback.print_exc()
+        raise gr.Error(f"Re-export failed: {e}") from e
+    return (
+        paths.get("glb"),
+        paths.get("glb"),
+        paths.get("obj"),
+        paths.get("stl"),
+        paths.get("ply"),
+        paths.get("quad_obj"),
+        info,
     )
 
 
@@ -140,6 +170,10 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
                 )
 
             generate_btn = gr.Button("Generate 3D", variant="primary")
+            reexport_btn = gr.Button(
+                "Re-export with these settings (no regeneration)", interactive=False
+            )
+            raw_mesh = gr.State(None)  # path of the last raw TRELLIS mesh (per session)
 
         with gr.Column():
             processed_image = gr.Image(label="Processed input (fed to TRELLIS)")
@@ -171,7 +205,14 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
         ],
         outputs=[
             processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box,
+            raw_mesh, reexport_btn,
         ],
+    )
+
+    reexport_btn.click(
+        fn=run_reexport,
+        inputs=[raw_mesh, target_size_mm, size_axis, target_faces, export_quads, quad_faces],
+        outputs=[model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box],
     )
 
     gr.Markdown("*Open-source · MIT · Powered by TRELLIS*")
