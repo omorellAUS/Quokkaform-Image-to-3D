@@ -45,6 +45,9 @@ def generate_trellis_mesh(
     seed: int = 42,
     simplify: float = 0.95,
     texture_size: int = 1024,
+    preprocess_image: bool = True,
+    sparse_structure_sampler_params: Optional[dict] = None,
+    slat_sampler_params: Optional[dict] = None,
 ) -> "trimesh.Trimesh":
     import trimesh
     from trellis.utils import postprocessing_utils
@@ -57,7 +60,9 @@ def generate_trellis_mesh(
         image,
         seed=seed,
         formats=["mesh", "gaussian"],
-        preprocess_image=True,
+        preprocess_image=preprocess_image,
+        sparse_structure_sampler_params=sparse_structure_sampler_params or {},
+        slat_sampler_params=slat_sampler_params or {},
     )
 
     # Convert to clean trimesh via official post-processor
