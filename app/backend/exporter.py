@@ -29,9 +29,17 @@ An optional target triangle count decimates the STL/OBJ/PLY mesh with
 quadric edge collapse (fast-simplification, via trimesh). Decimation
 does not carry UVs, so decimated OBJ/PLY lose the texture. The GLB keeps
 its texture and its TRELLIS 'Simplify' level and is not decimated.
+
+Quad mesh
+---------
+Optionally an extra model_quads.obj is written: the print mesh (Z-up, mm,
+after decimation) remeshed to quads with Instant Meshes
+(pynanoinstantmeshes). Geometry only, for sculpting/retopology tools.
 """
 
+import contextlib
 import os
+import sys
 import tempfile
 from typing import List, Optional, Tuple
 
@@ -120,6 +128,74 @@ def decimate(mesh: trimesh.Trimesh, target_faces: Optional[int]) -> trimesh.Trim
     return out
 
 
+@contextlib.contextmanager
+def _quiet_stdout():
+    """Silence C/C++ progress output written straight to file descriptor 1."""
+    try:
+        sys.stdout.flush()
+        saved = os.dup(1)
+    except (OSError, ValueError):
+        yield
+        return
+    try:
+        with open(os.devnull, "w") as null:
+            os.dup2(null.fileno(), 1)
+            yield
+    finally:
+        sys.stdout.flush()
+        os.dup2(saved, 1)
+        os.close(saved)
+
+
+def quad_remesh(mesh: trimesh.Trimesh, target_quads: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Instant Meshes quad remesh to about target_quads quads.
+
+    Returns (vertices (N,3), faces (M,4)). Instant Meshes extracts a mostly
+    quad mesh and then subdivides every face once into pure quads (4x the
+    face count), so it is asked for a quarter of the target.
+    """
+    import pynanoinstantmeshes as pim
+
+    geom = trimesh.Trimesh(mesh.vertices.copy(), mesh.faces.copy(), process=False)
+    geom.merge_vertices(merge_tex=True, merge_norm=True)
+    with _quiet_stdout():
+        verts, faces = pim.remesh(
+            np.ascontiguousarray(geom.vertices, dtype=np.float32),
+            np.ascontiguousarray(geom.faces, dtype=np.uint32),
+            vertex_count=-1,
+            face_count=max(int(np.ceil(target_quads / 4.0)), 4),
+            deterministic=True,
+        )
+    verts = np.asarray(verts, dtype=np.float64)
+    # Remeshing moves the surface slightly: put it back on the plate.
+    lo, hi = verts.min(axis=0), verts.max(axis=0)
+    verts -= [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, lo[2]]
+    return verts, np.asarray(faces, dtype=np.int64)
+
+
+def write_quad_obj(path: str, verts: np.ndarray, faces: np.ndarray) -> Tuple[int, int]:
+    """Write an OBJ with quad faces; collapsed quads become triangles.
+
+    Returns (quad count, triangle count).
+    """
+    quads = tris = 0
+    with open(path, "w", newline="\n") as f:
+        f.write("# Quad remesh (Instant Meshes), Z-up\n")
+        for v in verts:
+            f.write(f"v {v[0]:.6f} {v[1]:.6f} {v[2]:.6f}\n")
+        for face in faces:
+            idx = []
+            for i in face:  # drop repeated corners, keep order
+                if not idx or (i != idx[-1] and i != idx[0]):
+                    idx.append(int(i))
+            if len(idx) < 3:
+                continue
+            quads += len(idx) == 4
+            tris += len(idx) == 3
+            f.write("f " + " ".join(str(i + 1) for i in idx) + "\n")
+    return quads, tris
+
+
 def gltf_mesh(raw: trimesh.Trimesh, factor_m: float = 1.0) -> trimesh.Trimesh:
     """Mesh for GLB: Y-up (glTF spec), scaled to metres, on the plate, texture kept."""
     mesh = raw.copy()
@@ -144,6 +220,7 @@ def export_meshes(
     target_size_mm: Optional[float] = 0.0,
     size_axis: str = "longest",
     target_faces: Optional[int] = 0,
+    quad_faces: Optional[int] = 0,
 ) -> Tuple[dict, str]:
     """Export the raw (Y-up) TRELLIS mesh.
 
@@ -178,6 +255,14 @@ def export_meshes(
             zmesh.export(path)
             paths[fmt] = path
 
+    quad_line = None
+    if quad_faces and int(quad_faces) > 0:
+        qv, qf = quad_remesh(zmesh, int(quad_faces))
+        path = os.path.join(output_dir, "model_quads.obj")
+        nq, nt = write_quad_obj(path, qv, qf)
+        paths["quad_obj"] = path
+        quad_line = f"Quad OBJ: {nq:,} quads" + (f" + {nt:,} triangles" if nt else "") + " (no texture)"
+
     x, y, z = zmesh.extents
     unit = "mm" if scaled else "raw units (not scaled)"
     lines = [
@@ -185,6 +270,8 @@ def export_meshes(
         f"Triangles: {len(zmesh.faces):,} (STL/OBJ/PLY{', decimated, no texture' if decimated else ''}), "
         f"{len(glb.faces):,} (GLB, textured)",
     ]
+    if quad_line:
+        lines.append(quad_line)
     if scaled:
         label = SIZE_AXIS_LABELS[(size_axis or "longest").lower()]
         lines.insert(1, f"Scaled so {label} = {float(target_size_mm):g} mm; GLB is in metres (Y-up).")

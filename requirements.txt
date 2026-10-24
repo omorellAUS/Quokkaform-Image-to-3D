@@ -17,6 +17,7 @@ rembg==2.0.65
 onnxruntime==1.21.0
 trimesh==4.6.6
 fast-simplification==0.2.0
+pynanoinstantmeshes==0.0.3
 xatlas==0.0.10
 pyvista==0.44.2
 pymeshfix==0.17.0

@@ -27,9 +27,11 @@ def run_pipeline(
     target_size_mm,
     size_axis,
     target_faces,
+    export_quads,
+    quad_faces,
 ):
     if input_image is None:
-        return None, None, None, None, None, None, ""
+        return None, None, None, None, None, None, None, ""
 
     try:
         processed, paths, info = generate_and_export(
@@ -49,6 +51,7 @@ def run_pipeline(
             target_size_mm=float(target_size_mm or 0),
             size_axis=size_axis,
             target_faces=int(target_faces or 0),
+            quad_faces=int(quad_faces or 0) if export_quads else 0,
         )
     except Exception as e:
         # Full traceback to the console, readable message in the UI.
@@ -62,6 +65,7 @@ def run_pipeline(
         paths.get("obj"),           # Download OBJ
         paths.get("stl"),           # Download STL
         paths.get("ply"),           # Download PLY
+        paths.get("quad_obj"),      # Download quad OBJ (optional)
         info,                       # Final size / triangle counts
     )
 
@@ -111,6 +115,9 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
                     "then decimates the STL/OBJ/PLY further (quadric decimation); decimated OBJ/PLY "
                     "have no texture, the GLB keeps it."
                 )
+                with gr.Row():
+                    export_quads = gr.Checkbox(value=False, label="Also export quad mesh (OBJ)")
+                    quad_faces = gr.Number(value=2000, minimum=100, precision=0, label="Target quad count")
 
             with gr.Accordion("Print size", open=True):
                 with gr.Row():
@@ -141,6 +148,7 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
             obj_file = gr.File(label="Download OBJ")
             stl_file = gr.File(label="Download STL")
             ply_file = gr.File(label="Download PLY")
+            quad_file = gr.File(label="Download quad mesh (OBJ)")
             info_box = gr.Textbox(label="Export info", lines=3, interactive=False)
 
     generate_btn.click(
@@ -158,8 +166,12 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
             target_size_mm,
             size_axis,
             target_faces,
+            export_quads,
+            quad_faces,
         ],
-        outputs=[processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, info_box],
+        outputs=[
+            processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box,
+        ],
     )
 
     gr.Markdown("*Open-source · MIT · Powered by TRELLIS*")

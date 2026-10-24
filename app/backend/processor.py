@@ -141,6 +141,7 @@ def generate_and_export(
     target_size_mm: Optional[float] = 100.0,
     size_axis: str = "longest",
     target_faces: Optional[int] = 0,
+    quad_faces: Optional[int] = 0,
 ) -> Tuple[Image.Image, dict, str]:
     """Image -> (image fed to TRELLIS, {format: path}, info text)."""
     processed = preprocess(input_image, remove_bg)
@@ -158,6 +159,7 @@ def generate_and_export(
         target_size_mm=target_size_mm,
         size_axis=size_axis,
         target_faces=target_faces,
+        quad_faces=quad_faces,
     )
     return processed, paths, info
 
