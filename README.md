@@ -19,6 +19,7 @@ Single-image and (experimental) multi-image modes use TRELLIS (`microsoft/TRELLI
 - Multi-image (experimental): upload 2-6 photos of the same object; TRELLIS combines them into one model (see below)
 - Automatic background removal and cropping with a choice of model (BiRefNet lite by default, BiRefNet full, IS-Net, or TRELLIS's own U2-Net) and **Clean up mask**, which removes the grey haze/sheets rembg can leave in openings such as an open mouth (see below)
 - **Preview cutout** button: see exactly what TRELLIS will get before generating
+- Optional **360° preview video** (turntable MP4, colour + normals) shown in the UI and downloadable
 - Generate a textured 3D mesh with TRELLIS on the GPU
 - In-browser 3D preview
 - Download GLB / OBJ / STL / PLY
@@ -133,6 +134,10 @@ Models are downloaded once to `%USERPROFILE%\.u2net` (or `U2NET_HOME`) and run o
 - **Remove enclosed background** (on by default): areas inside the object that are large (at least 1 % of the object), smooth, close to the backdrop colour (sampled along the photo's border, which also handles a backdrop with a gradient) and not connected to the outside are made transparent. **Background colour tolerance** (default 30) sets how close is close. Teeth and other small or detailed light parts are kept; if a large, plain part of your object has exactly the backdrop's colour, switch this off.
 - Neither applies to a PNG that already has a transparent background: its alpha is used as is.
 - **Preview cutout** shows the processed image(s) and what the clean-up did, without running TRELLIS (works for single and multiple images).
+
+## 360° preview video
+
+Tick **Render 360° preview video** (off by default) to get a 4-second turntable MP4 (120 frames, 30 fps, 512 px per view, TRELLIS `render_utils.render_video` camera path) in the UI and as a download. It is rendered straight after decoding, while the decoded model is still on the GPU, and shows up in the timings as *Render 360° video* (a few seconds). With Texture bake Fast or Quality the video shows the colour Gaussians and the mesh normals side by side (1024 × 512); with **None** the Gaussians are not decoded (that is what makes None fast), so the video shows mesh normals only (512 × 512). If the video fails, generation still finishes and the Export info box says so. Re-export does not change the video.
 
 ## Multi-image (experimental)
 

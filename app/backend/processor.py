@@ -171,8 +171,12 @@ def generate_mesh(
     timer: Optional[StageTimer] = None,
     texture_mode: str = "fast",
     multi_image_mode: str = "stochastic",
+    video_path: Optional[str] = None,
 ) -> trimesh.Trimesh:
-    """Run TRELLIS on already preprocessed image(s) and clean up the mesh."""
+    """Run TRELLIS on already preprocessed image(s) and clean up the mesh.
+
+    video_path: optional 360-degree turntable MP4 (see generate_trellis_mesh).
+    """
     timer = timer or StageTimer()
     mesh = generate_trellis_mesh(
         image,
@@ -185,6 +189,7 @@ def generate_mesh(
         timer=timer,
         texture_mode=texture_mode,
         multi_image_mode=multi_image_mode,
+        video_path=video_path,
     )
 
     with timer.stage("Clean-up", 0.88):
@@ -225,6 +230,7 @@ def generate_and_export(
     clean_mask: bool = True,
     remove_enclosed: bool = True,
     bg_tolerance: float = DEFAULT_TOLERANCE,
+    render_video: bool = False,
 ) -> Tuple[Union[Image.Image, List[Image.Image]], dict, str, str]:
     """Image(s) -> (image(s) fed to TRELLIS, {format: path}, info text, raw mesh path).
 
@@ -239,7 +245,9 @@ def generate_and_export(
     optional callable(fraction, description) told about each stage.
 
     bg_model / clean_mask / remove_enclosed / bg_tolerance: see
-    preprocess_with_note.
+    preprocess_with_note. render_video=True adds paths['video'], a
+    360-degree turntable MP4 rendered right after decoding (missing if the
+    render failed; the info text then says so).
     """
     bg_model = check_bg_model(bg_model)
     bg_tolerance = check_tolerance(bg_tolerance)
@@ -255,6 +263,7 @@ def generate_and_export(
         ]
     processed = [r[0] for r in results]
     notes = [r[1] for r in results]
+    video_path = os.path.join(tempfile.mkdtemp(prefix="video_"), "turntable.mp4") if render_video else None
     mesh = generate_mesh(
         processed if len(processed) > 1 else processed[0],
         seed=seed,
@@ -265,6 +274,7 @@ def generate_and_export(
         timer=timer,
         texture_mode=texture_mode,
         multi_image_mode=multi_image_mode,
+        video_path=video_path,
     )
     with timer.stage("Exports", 0.92):
         raw_path = save_raw_mesh(mesh)
@@ -278,6 +288,12 @@ def generate_and_export(
             flatten=flatten,
             cut_mm=cut_mm,
         )
+    if video_path:
+        if os.path.isfile(video_path):
+            paths["video"] = video_path
+            info += "\n360° preview video: turntable.mp4"
+        else:
+            info += "\nWARNING: the 360° preview video could not be rendered (see console)."
     if len(images) > 1:
         notes = [f"Input: {len(images)} images, multi-image mode '{multi_image_mode}' (experimental)"] + [
             f"Image {i}: {n}" for i, n in enumerate(notes, 1)

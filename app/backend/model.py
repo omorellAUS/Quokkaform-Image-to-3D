@@ -79,6 +79,33 @@ def _untextured_trimesh(vertices, faces) -> "trimesh.Trimesh":
 
 
 MULTI_IMAGE_MODES = ("stochastic", "multidiffusion")
+
+# 360-degree turntable preview (render_utils.render_video): 4 s at 30 fps.
+VIDEO_FRAMES = 120
+VIDEO_FPS = 30
+VIDEO_RESOLUTION = 512
+
+
+def render_turntable(mesh_result, gaussian, video_path: str) -> str:
+    """Write a 360-degree turntable MP4 of the decoded TRELLIS result.
+
+    With Gaussians (texture modes quality/fast): colour (Gaussians) on the
+    left, mesh normals on the right, 1024 x 512. Without Gaussians (texture
+    mode none, where they are not decoded): mesh normals only, 512 x 512.
+    Same camera path as the TRELLIS example (render_utils.render_video).
+    """
+    import imageio
+    from trellis.utils import render_utils
+
+    kw = dict(resolution=VIDEO_RESOLUTION, num_frames=VIDEO_FRAMES, verbose=False)
+    normals = render_utils.render_video(mesh_result, **kw)["normal"]
+    if gaussian is not None:
+        colour = render_utils.render_video(gaussian, **kw)["color"]
+        frames = [np.concatenate([c, n], axis=1) for c, n in zip(colour, normals)]
+    else:
+        frames = list(normals)
+    imageio.mimsave(video_path, frames, fps=VIDEO_FPS)
+    return video_path
 MAX_IMAGES = 6
 
 
@@ -100,6 +127,7 @@ def generate_trellis_mesh(
     timer: Optional[StageTimer] = None,
     texture_mode: str = "fast",
     multi_image_mode: str = "stochastic",
+    video_path: Optional[str] = None,
 ) -> "trimesh.Trimesh":
     """Run TRELLIS and build the (textured) Y-up mesh.
 
@@ -122,6 +150,13 @@ def generate_trellis_mesh(
        mode='opt') as in to_glb: rasterise UVs for the 100 views, then 2500
        Adam steps on the texture. 'fast' = texturing.bake_texture_fast, one
        pass. 'none' skips steps 3-5 and returns an untextured mesh.
+
+    video_path: if given, a 360-degree turntable MP4 is written there right
+    after decoding (stage 'Render 360° video'), while the decoded mesh and
+    Gaussians are still in memory (see render_turntable). For texture mode
+    'none' the Gaussians are not decoded and the video shows mesh normals
+    only. A failure to render or encode the video is reported as a warning
+    and does not stop the mesh generation; check os.path.isfile(video_path).
     """
     from trellis.utils import postprocessing_utils as pu
 
@@ -165,6 +200,16 @@ def generate_trellis_mesh(
             mesh_result = outputs["mesh"][0]
             gaussian = outputs["gaussian"][0] if "gaussian" in outputs else None
             outputs = None
+
+            if video_path:
+                with timer.stage("Render 360° video", 0.52):
+                    try:
+                        render_turntable(mesh_result, gaussian, video_path)
+                    except Exception as e:  # the mesh is still worth having
+                        print(f"WARNING: 360° preview video failed: {type(e).__name__}: {e}", flush=True)
+                        if os.path.exists(video_path):
+                            os.remove(video_path)
+                free_cuda()
 
         with timer.stage("Simplify + fill holes", 0.55):
             vertices = mesh_result.vertices.cpu().numpy()

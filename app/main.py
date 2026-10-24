@@ -58,6 +58,7 @@ def run_pipeline(
     clean_mask=True,
     remove_enclosed=True,
     bg_tolerance=DEFAULT_TOLERANCE,
+    render_video=False,
     progress=gr.Progress(),
 ):
     images = _collect_images(input_mode, input_image, multi_images)
@@ -98,6 +99,7 @@ def run_pipeline(
             clean_mask=bool(clean_mask),
             remove_enclosed=bool(remove_enclosed),
             bg_tolerance=bg_tolerance,
+            render_video=bool(render_video),
             progress=lambda frac, desc: progress(frac, desc=desc),
         )
     except Exception as e:
@@ -122,6 +124,8 @@ def run_pipeline(
         info,                       # Final size / triangle counts
         raw_path,                   # Raw mesh kept for re-export
         gr.update(interactive=True),  # Enable the re-export button
+        paths.get("video"),         # 360° preview video (player)
+        paths.get("video"),         # 360° preview video (download)
     )
 
 
@@ -299,6 +303,12 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
                     export_quads = gr.Checkbox(value=False, label="Also export quad mesh (OBJ)")
                     quad_faces = gr.Number(value=2000, minimum=100, precision=0, label="Target quad count")
 
+            render_video = gr.Checkbox(
+                value=False, label="Render 360° preview video",
+                info="120-frame turntable MP4 (colour + normals; normals only with Texture bake None). "
+                "Adds a few seconds.",
+            )
+
             with gr.Accordion("Print size", open=True):
                 with gr.Row():
                     target_size_mm = gr.Number(
@@ -342,6 +352,8 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
             stl_file = gr.File(label="Download STL")
             ply_file = gr.File(label="Download PLY")
             quad_file = gr.File(label="Download quad mesh (OBJ)")
+            video_player = gr.Video(label="360° preview video", interactive=False)
+            video_file = gr.File(label="Download 360° video (MP4)")
             info_box = gr.Textbox(label="Export info (size, triangles, timings, VRAM)", lines=6, interactive=False)
 
     generate_btn.click(
@@ -371,10 +383,11 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
             clean_mask,
             remove_enclosed,
             bg_tolerance,
+            render_video,
         ],
         outputs=[
             processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box,
-            raw_mesh, reexport_btn,
+            raw_mesh, reexport_btn, video_player, video_file,
         ],
     )
 
