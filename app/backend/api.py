@@ -15,6 +15,7 @@ from starlette.background import BackgroundTask
 from .exporter import SIZE_AXES, check_target_faces
 from .processor import process_image
 from .runtime import free_cuda, release_exception
+from .texturing import check_texture_mode
 
 app = FastAPI(title="Free Image-to-3D API", version="1.0")
 
@@ -43,12 +44,14 @@ def generate(
     target_size_mm: float = Form(100.0),
     size_axis: str = Form("longest"),
     target_faces: int = Form(0),
+    texture_mode: str = Form("fast"),
 ):
     """Image -> one mesh file.
 
     target_size_mm (0 = raw size) scales uniformly so size_axis
     (longest, x, y or z; Z-up) has that length; STL/OBJ/PLY are in mm,
     GLB in metres. target_faces (0 = off) decimates STL/OBJ/PLY.
+    texture_mode: fast (default), quality (TRELLIS optimisation) or none.
     """
     format = format.lower().lstrip(".")
     size_axis = size_axis.lower()
@@ -61,6 +64,10 @@ def generate(
         raise HTTPException(status_code=400, detail="target_size_mm and target_faces must be >= 0")
     try:
         check_target_faces(target_faces)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    try:
+        texture_mode = check_texture_mode(texture_mode)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if format not in MEDIA_TYPES:
@@ -84,6 +91,7 @@ def generate(
             target_size_mm=target_size_mm,
             size_axis=size_axis,
             target_faces=target_faces,
+            texture_mode=texture_mode,
         )
     except Exception as e:
         traceback.print_exc()

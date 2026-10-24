@@ -11,6 +11,7 @@ import gradio as gr
 from app.backend.exporter import check_target_faces
 from app.backend.processor import export_from_raw, generate_and_export
 from app.backend.runtime import free_cuda, release_exception
+from app.backend.texturing import DEFAULT_TEXTURE_MODE, TEXTURE_MODES, check_texture_mode
 
 
 MAX_SEED = 2**31 - 1
@@ -26,6 +27,7 @@ def run_pipeline(
     slat_cfg,
     simplify,
     texture_size,
+    texture_mode,
     target_size_mm,
     size_axis,
     target_faces,
@@ -37,6 +39,7 @@ def run_pipeline(
         return None, None, None, None, None, None, None, "", None, gr.update(interactive=False)
     try:
         check_target_faces(target_faces)
+        texture_mode = check_texture_mode(texture_mode)
     except ValueError as e:
         raise gr.Error(str(e)) from e
 
@@ -47,6 +50,7 @@ def run_pipeline(
             seed=int(seed),
             simplify=float(simplify),
             texture_size=int(texture_size),
+            texture_mode=texture_mode,
             sparse_structure_sampler_params={
                 "steps": int(ss_steps),
                 "cfg_strength": float(ss_cfg),
@@ -66,7 +70,7 @@ def run_pipeline(
         traceback.print_exc()
         message = f"Generation failed: {e}"
         if "out of memory" in str(e).lower():
-            message += " (GPU out of memory: try a smaller Texture size.)"
+            message += " (GPU out of memory: try Texture bake 'Fast' or 'None', or a smaller Texture size.)"
         release_exception(e)  # the traceback would keep CUDA tensors alive
         raise gr.Error(message) from None
     finally:
@@ -161,6 +165,13 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
             with gr.Accordion("Mesh export settings", open=False):
                 simplify = gr.Slider(0.9, 0.98, value=0.95, step=0.01, label="Simplify (fraction of faces removed)")
                 texture_size = gr.Slider(512, 2048, value=1024, step=512, label="Texture size")
+                texture_mode = gr.Radio(
+                    choices=[(label, key) for key, label in TEXTURE_MODES.items()],
+                    value=DEFAULT_TEXTURE_MODE,
+                    label="Texture bake",
+                    info="Fast: one pass, seconds. Quality: TRELLIS optimisation, slower and needs "
+                    "~4 GB more VRAM. None: untextured GLB (STL printing does not use texture).",
+                )
                 target_faces = gr.Number(
                     value=0, minimum=0, maximum=500000, precision=0,
                     label="Target triangle count for STL/OBJ/PLY (0 = off, or 500 to 500,000)",
@@ -222,6 +233,7 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
             slat_cfg,
             simplify,
             texture_size,
+            texture_mode,
             target_size_mm,
             size_axis,
             target_faces,

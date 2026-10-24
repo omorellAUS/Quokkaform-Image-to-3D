@@ -59,7 +59,7 @@ STAGE_WARN_SECONDS = 120.0
 _SLOW_HINT = (
     "This may mean VRAM is full and Windows is spilling into shared GPU memory "
     "(Task Manager > Performance > GPU: 'Shared GPU memory' rising). The run "
-    "is not stopped; a smaller Texture size uses less VRAM."
+    "is not stopped; Texture bake 'Fast' or 'None' or a smaller Texture size uses less VRAM."
 )
 
 
@@ -85,9 +85,9 @@ class StageTimer:
     """
 
     def __init__(self, progress: Optional[Callable] = None,
-                 warn_after: float = STAGE_WARN_SECONDS, log: Callable = print):
+                 warn_after: Optional[float] = None, log: Callable = print):
         self.progress = progress
-        self.warn_after = warn_after
+        self.warn_after = STAGE_WARN_SECONDS if warn_after is None else warn_after
         self.log = log
         self.stages: List[Tuple[str, float, bool]] = []
         self._start = time.perf_counter()

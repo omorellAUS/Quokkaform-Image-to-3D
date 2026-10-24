@@ -13,6 +13,7 @@ import torch
 from PIL import Image
 
 from .runtime import StageTimer, free_cuda
+from .texturing import bake_texture_fast, check_texture_mode
 
 # Make TRELLIS importable if it sits next to the project
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -69,6 +70,13 @@ def _textured_trimesh(vertices, faces, uvs, texture) -> "trimesh.Trimesh":
     )
 
 
+def _untextured_trimesh(vertices, faces) -> "trimesh.Trimesh":
+    """Geometry-only Y-up mesh (Texture bake = None)."""
+    import trimesh
+
+    return trimesh.Trimesh(vertices @ _Z_UP_TO_Y_UP, faces, process=False)
+
+
 def generate_trellis_mesh(
     image: Image.Image,
     seed: int = 42,
@@ -78,8 +86,9 @@ def generate_trellis_mesh(
     sparse_structure_sampler_params: Optional[dict] = None,
     slat_sampler_params: Optional[dict] = None,
     timer: Optional[StageTimer] = None,
+    texture_mode: str = "fast",
 ) -> "trimesh.Trimesh":
-    """Run TRELLIS and build the textured Y-up mesh.
+    """Run TRELLIS and build the (textured) Y-up mesh.
 
     Equivalent to pipe.run(formats=['mesh', 'gaussian']) followed by
     postprocessing_utils.to_glb(), but split into timed stages:
@@ -90,11 +99,14 @@ def generate_trellis_mesh(
        faces / fill holes (1000 rasterised views + MeshFix).
     3. parametrize_mesh: xatlas UV unwrap.
     4. render_multiview: 100 Gaussian renders at 1024 px ('Rendering').
-    5. bake_texture(mode='opt'): rasterise UVs for the 100 views, then
-       2500 Adam steps on the texture.
+    5. Texture bake. texture_mode 'quality' = TRELLIS bake_texture(
+       mode='opt') as in to_glb: rasterise UVs for the 100 views, then 2500
+       Adam steps on the texture. 'fast' = texturing.bake_texture_fast, one
+       pass. 'none' skips steps 3-5 and returns an untextured mesh.
     """
     from trellis.utils import postprocessing_utils as pu
 
+    texture_mode = check_texture_mode(texture_mode)
     timer = timer or StageTimer()
     free_cuda()
     pipe = get_pipeline()
@@ -113,9 +125,12 @@ def generate_trellis_mesh(
                 slat = pipe.sample_slat(cond, coords, slat_sampler_params or {})
             cond = coords = None
             with timer.stage("Decode", 0.5):
-                outputs = pipe.decode_slat(slat, ["mesh", "gaussian"])
+                # No Gaussians needed without a texture: skip that decoder.
+                formats = ["mesh"] if texture_mode == "none" else ["mesh", "gaussian"]
+                outputs = pipe.decode_slat(slat, formats)
             slat = None
-            gaussian, mesh_result = outputs["gaussian"][0], outputs["mesh"][0]
+            mesh_result = outputs["mesh"][0]
+            gaussian = outputs["gaussian"][0] if "gaussian" in outputs else None
             outputs = None
 
         with timer.stage("Simplify + fill holes", 0.55):
@@ -136,6 +151,9 @@ def generate_trellis_mesh(
             )
         print(f"[stage] GLB mesh: {len(vertices):,} vertices, {len(faces):,} faces", flush=True)
 
+        if texture_mode == "none":
+            return _untextured_trimesh(vertices, faces)
+
         with timer.stage("UV unwrap", 0.65):
             vertices, faces, uvs = pu.parametrize_mesh(vertices, faces)
 
@@ -144,16 +162,23 @@ def generate_trellis_mesh(
         gaussian = None
         free_cuda()  # the Gaussians are no longer needed: give the bake the room
 
-        with timer.stage("Texture bake (quality)", 0.75):
-            masks = [np.any(o > 0, axis=-1) for o in observations]
-            texture = pu.bake_texture(
-                vertices, faces, uvs,
-                observations, masks,
-                [e.cpu().numpy() for e in extrinsics],
-                [i.cpu().numpy() for i in intrinsics],
-                texture_size=texture_size, mode="opt", lambda_tv=0.01, verbose=True,
-            )
-        observations = extrinsics = intrinsics = masks = None
+        extrinsics = [e.cpu().numpy() for e in extrinsics]
+        intrinsics = [i.cpu().numpy() for i in intrinsics]
+        with timer.stage(f"Texture bake ({texture_mode})", 0.75):
+            if texture_mode == "quality":
+                masks = [np.any(o > 0, axis=-1) for o in observations]
+                texture = pu.bake_texture(
+                    vertices, faces, uvs,
+                    observations, masks, extrinsics, intrinsics,
+                    texture_size=texture_size, mode="opt", lambda_tv=0.01, verbose=True,
+                )
+                masks = None
+            else:
+                texture = bake_texture_fast(
+                    vertices, faces, uvs, observations, extrinsics, intrinsics,
+                    texture_size=texture_size,
+                )
+        observations = extrinsics = intrinsics = None
         return _textured_trimesh(vertices, faces, uvs, texture)
     finally:
         # Also on errors: nothing from this run may stay on the GPU.

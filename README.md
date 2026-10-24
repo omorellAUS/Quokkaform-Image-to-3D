@@ -27,6 +27,8 @@ Single-image mode now uses TRELLIS (`microsoft/TRELLIS-image-large`) on an NVIDI
 - Optional quad-mesh OBJ (Instant Meshes) with a target quad count, for sculpting / retopology
 - Re-export button: change size, triangle count or quad options and re-export in seconds without regenerating
 - TRELLIS controls: seed, sampling steps / guidance for both stages, simplify, texture size
+- Texture bake: **Fast** (default, one pass, seconds), **Quality** (TRELLIS optimisation, slower, about 4 GB more VRAM) or **None** (untextured GLB, fastest; STL printing does not use texture)
+- Per-stage timings and peak VRAM in the console and the Export info box; the UI shows which stage is running
 - Windows launcher (`start.bat`) that sets up a virtual environment and dependencies on first run
 
 ## Requirements
@@ -73,6 +75,8 @@ python app/main.py
 │       ├── model.py            # Model loading (TRELLIS)
 │       ├── processor.py        # Preprocess, generate, re-export
 │       ├── exporter.py         # Z-up, mm scaling, decimation, quad OBJ
+│       ├── texturing.py        # Texture bake modes (fast / quality / none)
+│       ├── runtime.py          # GPU memory clean-up, stage timings
 │       └── api.py              # Optional FastAPI backend
 ├── TRELLIS/                    # Cloned by start.bat (not committed)
 ├── start.bat                   # Windows launcher
@@ -114,10 +118,19 @@ python app/main.py
 | `target_size_mm` | `100` | Target size in mm, `0` = raw size (GLB is in metres) |
 | `size_axis` | `longest` | `longest`, `x`, `y` or `z` (Z-up) |
 | `target_faces` | `0` | Triangle target for STL/OBJ/PLY, `0` = off, otherwise 500 to 500,000 |
+| `texture_mode` | `fast` | `fast`, `quality` or `none` |
 
 ```bash
 curl -F file=@photo.jpg -F format=stl -F target_size_mm=80 -F size_axis=z -o model.stl http://localhost:8000/generate
 ```
+
+## Troubleshooting: a generation is very slow or seems stuck
+
+Watch the console: every stage prints `[stage] name ...` when it starts and its time and peak VRAM when it ends, and a warning every 120 s while one is still running. The Export info box repeats the timings.
+
+- On Windows a GPU that runs out of VRAM does not stop with an error: the NVIDIA driver spills into shared system memory and everything becomes many times slower. Task Manager > Performance > GPU shows "Shared GPU memory" rising when this happens.
+- The usual culprit on 12 GB cards is **Texture bake: Quality**, which keeps about 4 GB of per-view buffers on the GPU for 2500 optimisation steps. Use **Fast** or **None**, or a smaller texture size.
+- To get a quick "out of memory" error instead of a crawl, set *NVIDIA Control Panel > Manage 3D settings > CUDA - Sysmem Fallback Policy* to *Prefer No Sysmem Fallback* (globally or for the venv's `python.exe`).
 
 ## Notes
 

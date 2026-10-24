@@ -211,6 +211,11 @@ def write_quad_obj(path: str, verts: np.ndarray, faces: np.ndarray) -> Tuple[int
     return quads, tris
 
 
+def _has_texture(mesh: trimesh.Trimesh) -> bool:
+    visual = mesh.visual
+    return isinstance(visual, trimesh.visual.TextureVisuals) and visual.uv is not None
+
+
 def gltf_mesh(raw: trimesh.Trimesh, factor_m: float = 1.0) -> trimesh.Trimesh:
     """Mesh for GLB: Y-up (glTF spec), scaled to metres, on the plate, texture kept."""
     mesh = raw.copy()
@@ -284,7 +289,7 @@ def export_meshes(
     lines = [
         f"Size (STL/OBJ/PLY): {x:.1f} x {y:.1f} x {z:.1f} {unit}  (X x Y x Z, Z-up)",
         f"Triangles: {len(zmesh.faces):,} (STL/OBJ/PLY{', decimated, no texture' if decimated else ''}), "
-        f"{len(glb.faces):,} (GLB, textured)",
+        f"{len(glb.faces):,} (GLB, {'textured' if _has_texture(glb) else 'no texture'})",
     ]
     if quad_line:
         lines.append(quad_line)

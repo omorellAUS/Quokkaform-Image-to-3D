@@ -107,6 +107,7 @@ def generate_mesh(
     sparse_structure_sampler_params: Optional[dict] = None,
     slat_sampler_params: Optional[dict] = None,
     timer: Optional[StageTimer] = None,
+    texture_mode: str = "fast",
 ) -> trimesh.Trimesh:
     """Run TRELLIS on an already preprocessed image and clean up the mesh."""
     timer = timer or StageTimer()
@@ -119,6 +120,7 @@ def generate_mesh(
         sparse_structure_sampler_params=sparse_structure_sampler_params,
         slat_sampler_params=slat_sampler_params,
         timer=timer,
+        texture_mode=texture_mode,
     )
 
     with timer.stage("Clean-up", 0.88):
@@ -151,6 +153,7 @@ def generate_and_export(
     target_faces: Optional[int] = 0,
     quad_faces: Optional[int] = 0,
     progress: Optional[Callable] = None,
+    texture_mode: str = "fast",
 ) -> Tuple[Image.Image, dict, str, str]:
     """Image -> (image fed to TRELLIS, {format: path}, info text, raw mesh path).
 
@@ -170,6 +173,7 @@ def generate_and_export(
         sparse_structure_sampler_params=sparse_structure_sampler_params,
         slat_sampler_params=slat_sampler_params,
         timer=timer,
+        texture_mode=texture_mode,
     )
     with timer.stage("Exports", 0.92):
         raw_path = save_raw_mesh(mesh)
@@ -232,6 +236,7 @@ def process_image(
     target_size_mm: Optional[float] = 100.0,
     size_axis: str = "longest",
     target_faces: Optional[int] = 0,
+    texture_mode: str = "fast",
 ) -> Tuple[Image.Image, dict]:
     """Image -> (image fed to TRELLIS, {format: path}).
 
@@ -251,6 +256,7 @@ def process_image(
         target_size_mm=target_size_mm,
         size_axis=size_axis,
         target_faces=target_faces,
+        texture_mode=texture_mode,
     )
     # No re-export from this entry point: drop the saved raw mesh.
     shutil.rmtree(os.path.dirname(raw_path), ignore_errors=True)
