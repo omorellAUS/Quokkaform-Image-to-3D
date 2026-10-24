@@ -8,9 +8,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import gradio as gr
+from app.backend.background import BG_MODELS, DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from app.backend.exporter import check_target_faces
 from app.backend.model import MAX_IMAGES, MULTI_IMAGE_MODES
-from app.backend.processor import export_from_raw, generate_and_export
+from app.backend.processor import check_tolerance, export_from_raw, generate_and_export, preview_cutout
 from app.backend.runtime import free_cuda, release_exception
 from app.backend.texturing import DEFAULT_TEXTURE_MODE, TEXTURE_MODES, check_texture_mode
 
@@ -53,6 +54,10 @@ def run_pipeline(
     quad_faces,
     flatten,
     cut_mm,
+    bg_model=DEFAULT_BG_MODEL,
+    clean_mask=True,
+    remove_enclosed=True,
+    bg_tolerance=DEFAULT_TOLERANCE,
     progress=gr.Progress(),
 ):
     images = _collect_images(input_mode, input_image, multi_images)
@@ -61,6 +66,8 @@ def run_pipeline(
         texture_mode = check_texture_mode(texture_mode)
         if multi_image_mode not in MULTI_IMAGE_MODES:
             raise ValueError(f"Unknown multi-image mode '{multi_image_mode}'.")
+        bg_model = check_bg_model(bg_model)
+        bg_tolerance = check_tolerance(bg_tolerance)
     except ValueError as e:
         raise gr.Error(str(e)) from e
 
@@ -87,6 +94,10 @@ def run_pipeline(
             quad_faces=int(quad_faces or 0) if export_quads else 0,
             flatten=bool(flatten),
             cut_mm=float(cut_mm or 0),
+            bg_model=bg_model,
+            clean_mask=bool(clean_mask),
+            remove_enclosed=bool(remove_enclosed),
+            bg_tolerance=bg_tolerance,
             progress=lambda frac, desc: progress(frac, desc=desc),
         )
     except Exception as e:
@@ -112,6 +123,27 @@ def run_pipeline(
         raw_path,                   # Raw mesh kept for re-export
         gr.update(interactive=True),  # Enable the re-export button
     )
+
+
+def run_preview(
+    input_image, input_mode, multi_images, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance,
+):
+    """Show the image(s) TRELLIS would get (background removal + clean-up + framing), no TRELLIS."""
+    images = _collect_images(input_mode, input_image, multi_images)
+    try:
+        bg_model = check_bg_model(bg_model)
+        bg_tolerance = check_tolerance(bg_tolerance)
+    except ValueError as e:
+        raise gr.Error(str(e)) from e
+    try:
+        processed, info = preview_cutout(
+            images, remove_bg=remove_bg, bg_model=bg_model, clean_mask=bool(clean_mask),
+            remove_enclosed=bool(remove_enclosed), bg_tolerance=bg_tolerance,
+        )
+    except Exception as e:
+        traceback.print_exc()
+        raise gr.Error(f"Preview failed: {e}") from None
+    return processed, "Preview only (TRELLIS not run)\n" + info
 
 
 def run_reexport(
@@ -205,6 +237,30 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
                 outputs=[single_group, multi_group],
             )
             remove_bg = gr.Checkbox(value=True, label="Remove background")
+            with gr.Accordion("Background removal", open=False):
+                bg_model = gr.Dropdown(
+                    choices=[(label, key) for key, (label, _) in BG_MODELS.items()],
+                    value=DEFAULT_BG_MODEL,
+                    label="Background model",
+                    info="Downloaded once on first use (to ~/.u2net). Runs on the CPU: BiRefNet lite takes "
+                    "~10 s per photo, BiRefNet full ~15-20 s, U2-Net / IS-Net under 1 s.",
+                )
+                with gr.Row():
+                    clean_mask = gr.Checkbox(value=True, label="Clean up mask")
+                    remove_enclosed = gr.Checkbox(value=True, label="Remove enclosed background")
+                bg_tolerance = gr.Slider(
+                    0, 100, value=DEFAULT_TOLERANCE, step=1, label="Background colour tolerance",
+                    info="How close (RGB distance) an enclosed area must be to the backdrop colour to be removed.",
+                )
+                gr.Markdown(
+                    "*Clean up mask* makes half-transparent mask areas fully transparent or fully opaque, so no "
+                    "grey haze reaches TRELLIS. *Remove enclosed background* also clears large, smooth areas "
+                    "inside the object that match the backdrop seen at the photo's border (e.g. an open mouth "
+                    "or a handle gap). Small or detailed light parts (teeth) are kept; if a large plain part of "
+                    "your object has the backdrop's colour, switch it off. Neither applies to PNGs that already "
+                    "have a transparent background."
+                )
+                preview_btn = gr.Button("Preview cutout")
 
             with gr.Accordion("Generation settings", open=False):
                 # Defaults match TRELLIS-image-large's pipeline.json (25 steps,
@@ -311,11 +367,22 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
             quad_faces,
             flatten,
             cut_mm,
+            bg_model,
+            clean_mask,
+            remove_enclosed,
+            bg_tolerance,
         ],
         outputs=[
             processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box,
             raw_mesh, reexport_btn,
         ],
+    )
+
+    preview_btn.click(
+        fn=run_preview,
+        inputs=[input_image, input_mode, multi_images, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance],
+        outputs=[processed_image, info_box],
+        api_name="preview_cutout",
     )
 
     reexport_btn.click(

@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse
 from PIL import Image
 from starlette.background import BackgroundTask
 
+from .background import BG_MODELS, DEFAULT_BG_MODEL, DEFAULT_TOLERANCE
 from .exporter import SIZE_AXES, check_target_faces
 from .model import MAX_IMAGES, MULTI_IMAGE_MODES
 from .processor import process_image
@@ -51,6 +52,10 @@ def generate(
     multi_image_mode: str = Form("stochastic"),
     flatten_base: bool = Form(False),
     cut_height_mm: float = Form(1.0),
+    bg_model: str = Form(DEFAULT_BG_MODEL),
+    clean_mask: bool = Form(True),
+    remove_enclosed: bool = Form(True),
+    bg_tolerance: float = Form(DEFAULT_TOLERANCE),
 ):
     """Image(s) -> one mesh file.
 
@@ -63,6 +68,11 @@ def generate(
     (longest, x, y or z; Z-up) has that length; STL/OBJ/PLY are in mm,
     GLB in metres. target_faces (0 = off) decimates STL/OBJ/PLY.
     texture_mode: fast (default), quality (TRELLIS optimisation) or none.
+    bg_model: birefnet-general-lite (default), birefnet-general,
+    isnet-general-use or u2net (TRELLIS's own). clean_mask (default true)
+    thresholds the soft mask; remove_enclosed (default true) also clears
+    enclosed backdrop-coloured areas within bg_tolerance (0-100, RGB
+    distance). Neither applies to images that already have transparency.
     """
     format = format.lower().lstrip(".")
     size_axis = size_axis.lower()
@@ -94,6 +104,14 @@ def generate(
             status_code=400,
             detail=f"Unsupported multi_image_mode '{multi_image_mode}'. Use one of: {', '.join(MULTI_IMAGE_MODES)}",
         )
+    bg_model = bg_model.lower()
+    if bg_model not in BG_MODELS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported bg_model '{bg_model}'. Use one of: {', '.join(BG_MODELS)}",
+        )
+    if not 0 <= bg_tolerance <= 100:
+        raise HTTPException(status_code=400, detail="bg_tolerance must be between 0 and 100")
     uploads = ([file] if file is not None else []) + list(files or [])
     if not uploads:
         raise HTTPException(status_code=400, detail="Send an image as 'file' or 1-6 images as 'files'.")
@@ -121,6 +139,10 @@ def generate(
             size_axis=size_axis,
             target_faces=target_faces,
             texture_mode=texture_mode,
+            bg_model=bg_model,
+            clean_mask=clean_mask,
+            remove_enclosed=remove_enclosed,
+            bg_tolerance=bg_tolerance,
         )
     except Exception as e:
         traceback.print_exc()

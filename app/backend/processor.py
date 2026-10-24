@@ -12,8 +12,10 @@ import numpy as np
 import trimesh
 from PIL import Image
 
+from . import background
+from .background import DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from .exporter import export_meshes
-from .model import MAX_IMAGES, generate_trellis_mesh, get_pipeline
+from .model import MAX_IMAGES, generate_trellis_mesh
 from .runtime import StageTimer
 
 
@@ -25,40 +27,100 @@ def _has_transparency(image: Image.Image) -> bool:
     return alpha_min < 255
 
 
-def preprocess(input_image: Image.Image, remove_bg: bool = True) -> Image.Image:
-    """Return the exact image that will be fed to TRELLIS.
+def check_tolerance(tolerance) -> float:
+    t = float(DEFAULT_TOLERANCE if tolerance is None else tolerance)
+    if not 0 <= t <= 100:
+        raise ValueError(f"Background tolerance must be 0-100, got {tolerance}.")
+    return t
 
-    - remove_bg=True: TRELLIS's own preprocess_image (rembg u2net background
-      removal unless the image already has transparency, then crop + resize
-      to 518x518 on black).
-    - remove_bg=False and the image already has a transparent background
-      (pre-cut PNG): preprocess_image too; it uses the existing alpha and
-      does not run rembg.
+
+def preprocess_with_note(
+    input_image: Image.Image,
+    remove_bg: bool = True,
+    bg_model: str = DEFAULT_BG_MODEL,
+    clean_mask: bool = True,
+    remove_enclosed: bool = True,
+    bg_tolerance: float = DEFAULT_TOLERANCE,
+) -> Tuple[Image.Image, str]:
+    """Return (the exact image that will be fed to TRELLIS, one-line note).
+
+    - remove_bg=True and no transparency: rembg with bg_model, then (if
+      clean_mask) background.clean_alpha: soft alpha thresholded and, if
+      remove_enclosed, enclosed backdrop-coloured regions made transparent
+      (bg_tolerance = RGB distance). Then framed like TRELLIS
+      preprocess_image: crop, 518x518, premultiplied on black.
+    - The image already has a transparent background (pre-cut PNG): that
+      alpha is used unchanged (no rembg, no clean-up) and framed.
     - remove_bg=False otherwise: the image is used as-is (RGB).
 
-    If TRELLIS preprocessing fails (e.g. rembg error, empty mask) a warning
-    and traceback are printed and the original RGB image is used.
+    If background removal or framing fails (e.g. model download error,
+    empty mask) a warning and traceback are printed and the original RGB
+    image is used.
     """
+    bg_model = check_bg_model(bg_model)
+    bg_tolerance = check_tolerance(bg_tolerance)
     image = input_image
     if image.mode in ("LA", "PA") or (
         image.mode == "P" and "transparency" in image.info
     ):
         image = image.convert("RGBA")
 
-    if remove_bg or _has_transparency(image):
-        try:
-            return get_pipeline().preprocess_image(image)
-        except ImportError:
-            raise
-        except Exception as e:
-            print(
-                f"WARNING: TRELLIS preprocessing (background removal/cropping) failed: {e}\n"
-                "WARNING: continuing with the ORIGINAL image - background NOT removed "
-                "and object NOT re-framed. Mesh quality may be poor."
+    try:
+        if _has_transparency(image):
+            return background.frame_for_trellis(image), "own transparency used (no background removal)"
+        if remove_bg:
+            rgba, st = background.cutout(
+                image, bg_model, clean=clean_mask,
+                remove_enclosed=remove_enclosed, tolerance=bg_tolerance,
             )
-            traceback.print_exc()
+            note = f"background: {bg_model}"
+            if clean_mask:
+                note += ", mask cleaned"
+                if remove_enclosed:
+                    n = st.get("enclosed_regions", 0)
+                    note += f", {n} enclosed background region(s) removed"
+                    if n:
+                        note += f" ({st.get('enclosed_pixels', 0):,} px)"
+            return background.frame_for_trellis(rgba), note
+    except ImportError:
+        raise
+    except Exception as e:
+        print(
+            f"WARNING: preprocessing (background removal/cropping) failed: {e}\n"
+            "WARNING: continuing with the ORIGINAL image - background NOT removed "
+            "and object NOT re-framed. Mesh quality may be poor."
+        )
+        traceback.print_exc()
+        return image.convert("RGB"), f"WARNING: background removal failed ({e}); original image used"
 
-    return image.convert("RGB")
+    return image.convert("RGB"), "background kept (removal off)"
+
+
+def preprocess(input_image: Image.Image, remove_bg: bool = True, **kwargs) -> Image.Image:
+    """preprocess_with_note() without the note."""
+    return preprocess_with_note(input_image, remove_bg, **kwargs)[0]
+
+
+def preview_cutout(
+    input_image: Union[Image.Image, Sequence[Image.Image]],
+    remove_bg: bool = True,
+    bg_model: str = DEFAULT_BG_MODEL,
+    clean_mask: bool = True,
+    remove_enclosed: bool = True,
+    bg_tolerance: float = DEFAULT_TOLERANCE,
+) -> Tuple[List[Image.Image], str]:
+    """The image(s) TRELLIS would get, without loading TRELLIS or using the GPU."""
+    images = [input_image] if isinstance(input_image, Image.Image) else list(input_image)
+    if not 1 <= len(images) <= MAX_IMAGES:
+        raise ValueError(f"Use 1 to {MAX_IMAGES} images, got {len(images)}.")
+    timer = StageTimer()
+    out, notes = [], []
+    with timer.stage("Preview cutout", 0.0):
+        for i, im in enumerate(images, 1):
+            p, note = preprocess_with_note(im, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance)
+            out.append(p)
+            notes.append(f"Image {i}: {note}" if len(images) > 1 else note)
+    return out, "\n".join(notes) + "\n" + timer.summary(vram=False)
 
 
 def remove_small_components(
@@ -159,6 +221,10 @@ def generate_and_export(
     flatten: bool = False,
     cut_mm: Optional[float] = 1.0,
     multi_image_mode: str = "stochastic",
+    bg_model: str = DEFAULT_BG_MODEL,
+    clean_mask: bool = True,
+    remove_enclosed: bool = True,
+    bg_tolerance: float = DEFAULT_TOLERANCE,
 ) -> Tuple[Union[Image.Image, List[Image.Image]], dict, str, str]:
     """Image(s) -> (image(s) fed to TRELLIS, {format: path}, info text, raw mesh path).
 
@@ -171,14 +237,24 @@ def generate_and_export(
     re-export it at another size/triangle count without running TRELLIS.
     The info text ends with per-stage timings and peak VRAM; progress is an
     optional callable(fraction, description) told about each stage.
+
+    bg_model / clean_mask / remove_enclosed / bg_tolerance: see
+    preprocess_with_note.
     """
+    bg_model = check_bg_model(bg_model)
+    bg_tolerance = check_tolerance(bg_tolerance)
     images = [input_image] if isinstance(input_image, Image.Image) else list(input_image)
     if not 1 <= len(images) <= MAX_IMAGES:
         raise ValueError(f"Use 1 to {MAX_IMAGES} images, got {len(images)}.")
     timer = StageTimer(progress)
     label = "Preprocess" if len(images) == 1 else f"Preprocess ({len(images)} images)"
     with timer.stage(label, 0.0):
-        processed = [preprocess(im, remove_bg) for im in images]
+        results = [
+            preprocess_with_note(im, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance)
+            for im in images
+        ]
+    processed = [r[0] for r in results]
+    notes = [r[1] for r in results]
     mesh = generate_mesh(
         processed if len(processed) > 1 else processed[0],
         seed=seed,
@@ -203,7 +279,10 @@ def generate_and_export(
             cut_mm=cut_mm,
         )
     if len(images) > 1:
-        info = f"Input: {len(images)} images, multi-image mode '{multi_image_mode}' (experimental)\n" + info
+        notes = [f"Input: {len(images)} images, multi-image mode '{multi_image_mode}' (experimental)"] + [
+            f"Image {i}: {n}" for i, n in enumerate(notes, 1)
+        ]
+    info = "\n".join(notes) + "\n" + info
     if isinstance(input_image, Image.Image):
         processed = processed[0]
     return processed, paths, info + "\n" + timer.summary(), raw_path
@@ -265,6 +344,10 @@ def process_image(
     multi_image_mode: str = "stochastic",
     flatten: bool = False,
     cut_mm: Optional[float] = 1.0,
+    bg_model: str = DEFAULT_BG_MODEL,
+    clean_mask: bool = True,
+    remove_enclosed: bool = True,
+    bg_tolerance: float = DEFAULT_TOLERANCE,
 ) -> Tuple[Union[Image.Image, List[Image.Image]], dict]:
     """Image -> (image fed to TRELLIS, {format: path}).
 
@@ -288,6 +371,10 @@ def process_image(
         multi_image_mode=multi_image_mode,
         flatten=flatten,
         cut_mm=cut_mm,
+        bg_model=bg_model,
+        clean_mask=clean_mask,
+        remove_enclosed=remove_enclosed,
+        bg_tolerance=bg_tolerance,
     )
     # No re-export from this entry point: drop the saved raw mesh.
     shutil.rmtree(os.path.dirname(raw_path), ignore_errors=True)

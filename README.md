@@ -17,7 +17,8 @@ Single-image and (experimental) multi-image modes use TRELLIS (`microsoft/TRELLI
 
 - Upload a single image (or a PNG with a transparent background)
 - Multi-image (experimental): upload 2-6 photos of the same object; TRELLIS combines them into one model (see below)
-- Automatic background removal and cropping (TRELLIS preprocessing, rembg)
+- Automatic background removal and cropping with a choice of model (BiRefNet lite by default, BiRefNet full, IS-Net, or TRELLIS's own U2-Net) and **Clean up mask**, which removes the grey haze/sheets rembg can leave in openings such as an open mouth (see below)
+- **Preview cutout** button: see exactly what TRELLIS will get before generating
 - Generate a textured 3D mesh with TRELLIS on the GPU
 - In-browser 3D preview
 - Download GLB / OBJ / STL / PLY
@@ -75,7 +76,8 @@ python app/main.py
 │   ├── main.py                 # Gradio UI
 │   └── backend/
 │       ├── model.py            # Model loading (TRELLIS)
-│       ├── processor.py        # Preprocess, generate, re-export
+│       ├── background.py       # Background models, mask clean-up, TRELLIS framing
+│       ├── processor.py        # Preprocess, preview, generate, re-export
 │       ├── exporter.py         # Z-up, mm scaling, decimation, quad OBJ
 │       ├── texturing.py        # Texture bake modes (fast / quality / none)
 │       ├── runtime.py          # GPU memory clean-up, stage timings
@@ -112,6 +114,26 @@ python app/main.py
 
 Tick **Flatten base** (Print size) to slice the bottom **Cut height** (default 1 mm) off the STL/OBJ/PLY with trimesh `slice_plane(cap=True)` and close the opening with a flat face at Z = 0. The size is re-fitted so the target size stays exact, the quad OBJ is made from the flattened mesh, Re-export applies it too, and the GLB is unchanged. Only the parts of the model that cross the cut become flat, so pick a cut height a little larger than the unevenness of the bottom. The Export info box reports the result: if the cap cannot be built (or would leave holes in a watertight mesh) the base is left as it was with a warning; on a mesh that was not watertight to begin with, only closed outlines are capped and you are told to check the base in the slicer.
 
+## Background removal and mask clean-up
+
+TRELLIS needs the object cut out: the cut-out is cropped to 518 × 518 and placed **on black**. That black background is normal and is not what spoils results. What spoils them is a wrong mask: rembg's U2-Net (TRELLIS's built-in default) often leaves a half-transparent grey haze, or keeps the backdrop entirely, inside openings such as the open mouth of a jaw. After compositing on black that looks like a grey sheet, and TRELLIS builds a surface there and samples its colour into the texture.
+
+Settings (accordion **Background removal**):
+
+| Model | Download (first use) | CPU time per photo | Notes |
+|-------|----------------------|--------------------|-------|
+| BiRefNet lite (default) | ~220 MB | ~10 s | Clean masks on all test photos (white and grey backdrops) |
+| BiRefNet full | ~970 MB | ~15-20 s | Slightly finer edges, slowest |
+| IS-Net general | ~180 MB | < 1 s | Good on white backdrops, can keep a grey backdrop inside openings |
+| U2-Net | ~180 MB | < 1 s | What the app used before; leaves haze in openings |
+
+Models are downloaded once to `%USERPROFILE%\.u2net` (or `U2NET_HOME`) and run on the CPU with onnxruntime.
+
+- **Clean up mask** (on by default): mask values below 50 % become fully transparent, the rest fully opaque, with a slight feather on the edge. This alone removes the grey haze.
+- **Remove enclosed background** (on by default): areas inside the object that are large (at least 1 % of the object), smooth, close to the backdrop colour (sampled along the photo's border, which also handles a backdrop with a gradient) and not connected to the outside are made transparent. **Background colour tolerance** (default 30) sets how close is close. Teeth and other small or detailed light parts are kept; if a large, plain part of your object has exactly the backdrop's colour, switch this off.
+- Neither applies to a PNG that already has a transparent background: its alpha is used as is.
+- **Preview cutout** shows the processed image(s) and what the clean-up did, without running TRELLIS (works for single and multiple images).
+
 ## Multi-image (experimental)
 
 Choose **Input: Multiple images**, add 2-6 photos to the gallery and pick a **Multi-image mode**. Background removal runs on every photo and all processed inputs are shown. Everything after generation is the same as for one photo: texture bake, size in mm, Z-up, triangle target, quad OBJ and Re-export.
@@ -138,6 +160,10 @@ Tips:
 | `multi_image_mode` | `stochastic` | `stochastic` or `multidiffusion` (used with 2+ images) |
 | `format` | `glb` | `glb`, `obj`, `stl` or `ply` |
 | `remove_bg` | `true` | Remove the background |
+| `bg_model` | `birefnet-general-lite` | `birefnet-general-lite`, `birefnet-general`, `isnet-general-use` or `u2net` |
+| `clean_mask` | `true` | Threshold the soft mask (removes grey haze) |
+| `remove_enclosed` | `true` | Also clear enclosed backdrop-coloured areas |
+| `bg_tolerance` | `30` | Colour tolerance for `remove_enclosed`, 0-100 |
 | `target_size_mm` | `100` | Target size in mm, `0` = raw size (GLB is in metres) |
 | `size_axis` | `longest` | `longest`, `x`, `y` or `z` (Z-up) |
 | `target_faces` | `0` | Triangle target for STL/OBJ/PLY, `0` = off, otherwise 500 to 500,000 |
