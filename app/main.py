@@ -1,4 +1,5 @@
 import sys
+import traceback
 from pathlib import Path
 
 # Force project root onto sys.path so "app" imports work when run as a script
@@ -19,12 +20,17 @@ def run_pipeline(
     if input_image is None:
         return None, None, None, None, None, None
 
-    processed, paths = process_image(
-        input_image,
-        remove_bg=remove_bg,
-        foreground_ratio=foreground_ratio,
-        mc_resolution=int(mc_resolution),
-    )
+    try:
+        processed, paths = process_image(
+            input_image,
+            remove_bg=remove_bg,
+            foreground_ratio=foreground_ratio,
+            mc_resolution=int(mc_resolution),
+        )
+    except Exception as e:
+        # Full traceback to the console, readable message in the UI.
+        traceback.print_exc()
+        raise gr.Error(f"Generation failed: {e}") from e
 
     return (
         processed,                  # Processed input
