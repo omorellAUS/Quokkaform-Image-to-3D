@@ -6,6 +6,7 @@ import io
 import shutil
 import traceback
 from pathlib import Path
+from typing import List, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
@@ -13,6 +14,7 @@ from PIL import Image
 from starlette.background import BackgroundTask
 
 from .exporter import SIZE_AXES, check_target_faces
+from .model import MAX_IMAGES, MULTI_IMAGE_MODES
 from .processor import process_image
 from .runtime import free_cuda, release_exception
 from .texturing import check_texture_mode
@@ -36,7 +38,8 @@ def root():
 # does not block the event loop.
 @app.post("/generate")
 def generate(
-    file: UploadFile = File(...),
+    file: Optional[UploadFile] = File(None),
+    files: Optional[List[UploadFile]] = File(None),
     remove_bg: bool = Form(True),
     foreground_ratio: float = Form(0.85),
     mc_resolution: int = Form(256),
@@ -45,9 +48,14 @@ def generate(
     size_axis: str = Form("longest"),
     target_faces: int = Form(0),
     texture_mode: str = Form("fast"),
+    multi_image_mode: str = Form("stochastic"),
 ):
-    """Image -> one mesh file.
+    """Image(s) -> one mesh file.
 
+    Send one image as 'file' or 1-6 views of the same object as repeated
+    'files' fields (both may be combined; 'file' comes first). Several
+    images use TRELLIS multi-image conditioning (experimental),
+    multi_image_mode 'stochastic' (default) or 'multidiffusion'.
     target_size_mm (0 = raw size) scales uniformly so size_axis
     (longest, x, y or z; Z-up) has that length; STL/OBJ/PLY are in mm,
     GLB in metres. target_faces (0 = off) decimates STL/OBJ/PLY.
@@ -75,15 +83,29 @@ def generate(
             status_code=400,
             detail=f"Unsupported format '{format}'. Use one of: {', '.join(MEDIA_TYPES)}",
         )
+    multi_image_mode = multi_image_mode.lower()
+    if multi_image_mode not in MULTI_IMAGE_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported multi_image_mode '{multi_image_mode}'. Use one of: {', '.join(MULTI_IMAGE_MODES)}",
+        )
+    uploads = ([file] if file is not None else []) + list(files or [])
+    if not uploads:
+        raise HTTPException(status_code=400, detail="Send an image as 'file' or 1-6 images as 'files'.")
+    if len(uploads) > MAX_IMAGES:
+        raise HTTPException(status_code=400, detail=f"Too many images: {len(uploads)}, the maximum is {MAX_IMAGES}.")
 
-    try:
-        image = Image.open(io.BytesIO(file.file.read())).convert("RGBA")
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Invalid image: {e}") from e
+    images = []
+    for upload in uploads:
+        try:
+            images.append(Image.open(io.BytesIO(upload.file.read())).convert("RGBA"))
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Invalid image '{upload.filename}': {e}") from e
 
     try:
         _, paths = process_image(
-            image,
+            images[0] if len(images) == 1 else images,
+            multi_image_mode=multi_image_mode,
             remove_bg=remove_bg,
             foreground_ratio=foreground_ratio,
             mc_resolution=mc_resolution,

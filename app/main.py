@@ -9,6 +9,7 @@ if str(ROOT) not in sys.path:
 
 import gradio as gr
 from app.backend.exporter import check_target_faces
+from app.backend.model import MAX_IMAGES, MULTI_IMAGE_MODES
 from app.backend.processor import export_from_raw, generate_and_export
 from app.backend.runtime import free_cuda, release_exception
 from app.backend.texturing import DEFAULT_TEXTURE_MODE, TEXTURE_MODES, check_texture_mode
@@ -17,8 +18,25 @@ from app.backend.texturing import DEFAULT_TEXTURE_MODE, TEXTURE_MODES, check_tex
 MAX_SEED = 2**31 - 1
 
 
+def _collect_images(input_mode, input_image, multi_images):
+    """Images to send to TRELLIS for the chosen input mode (1-6) or gr.Error."""
+    if input_mode == "multi":
+        images = [item[0] if isinstance(item, (tuple, list)) else item for item in (multi_images or [])]
+        if not images:
+            raise gr.Error("Multiple images: upload 2 to 6 photos of the same object first.")
+        if len(images) > MAX_IMAGES:
+            raise gr.Error(f"Too many photos: {len(images)} uploaded, the maximum is {MAX_IMAGES}.")
+        return images
+    if input_image is None:
+        raise gr.Error("Upload an image first.")
+    return [input_image]
+
+
 def run_pipeline(
     input_image,
+    input_mode,
+    multi_images,
+    multi_image_mode,
     remove_bg,
     seed,
     ss_steps,
@@ -35,17 +53,19 @@ def run_pipeline(
     quad_faces,
     progress=gr.Progress(),
 ):
-    if input_image is None:
-        return None, None, None, None, None, None, None, "", None, gr.update(interactive=False)
+    images = _collect_images(input_mode, input_image, multi_images)
     try:
         check_target_faces(target_faces)
         texture_mode = check_texture_mode(texture_mode)
+        if multi_image_mode not in MULTI_IMAGE_MODES:
+            raise ValueError(f"Unknown multi-image mode '{multi_image_mode}'.")
     except ValueError as e:
         raise gr.Error(str(e)) from e
 
     try:
         processed, paths, info, raw_path = generate_and_export(
-            input_image,
+            images,
+            multi_image_mode=multi_image_mode,
             remove_bg=remove_bg,
             seed=int(seed),
             simplify=float(simplify),
@@ -77,7 +97,7 @@ def run_pipeline(
         free_cuda()
 
     return (
-        processed,                  # Image fed to TRELLIS
+        processed,                  # Image(s) fed to TRELLIS (gallery)
         paths.get("glb"),           # 3D Preview
         paths.get("glb"),           # Download GLB
         paths.get("obj"),           # Download OBJ
@@ -133,8 +153,9 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
     gr.Markdown(
         """
         # Free Image-to-3D
-        Upload a photo of a real object. The app removes the background, runs TRELLIS
-        (microsoft/TRELLIS-image-large) on your NVIDIA GPU, and gives you a downloadable textured 3D mesh.
+        Upload a photo of a real object (or 2-6 photos of it from different sides). The app removes
+        the background, runs TRELLIS (microsoft/TRELLIS-image-large) on your NVIDIA GPU, and gives you a
+        downloadable textured 3D mesh.
 
         **Tips**
         - Use a clear, well-lit photo of a single object
@@ -145,7 +166,37 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
 
     with gr.Row():
         with gr.Column():
-            input_image = gr.Image(type="pil", image_mode="RGBA", label="Upload image")
+            input_mode = gr.Radio(
+                choices=[("Single image", "single"), (f"Multiple images (2-{MAX_IMAGES}, experimental)", "multi")],
+                value="single",
+                label="Input",
+            )
+            with gr.Group(visible=True) as single_group:
+                input_image = gr.Image(type="pil", image_mode="RGBA", label="Upload image")
+            with gr.Group(visible=False) as multi_group:
+                multi_images = gr.Gallery(
+                    label=f"Upload 2-{MAX_IMAGES} photos of the same object",
+                    type="pil", format="png", columns=3, height=300, interactive=True,
+                )
+                multi_image_mode = gr.Dropdown(
+                    choices=[("Stochastic (default)", "stochastic"), ("Multidiffusion", "multidiffusion")],
+                    value="stochastic",
+                    label="Multi-image mode",
+                )
+                gr.Markdown(
+                    "**Experimental.** TRELLIS combines the photos without a model trained for it, so results "
+                    "vary, especially if the photos show different poses or inconsistent details. Use photos of "
+                    "the same object from different sides with the same lighting, background and distance. "
+                    "It is still AI generation: better guided, not measured.\n\n"
+                    "*Stochastic*: each sampling step uses one photo in turn, same speed as one image. "
+                    "*Multidiffusion*: every step averages all photos, usually more consistent but the two "
+                    "sampling stages take roughly N times longer for N photos."
+                )
+            input_mode.change(
+                lambda mode: (gr.update(visible=mode == "single"), gr.update(visible=mode == "multi")),
+                inputs=input_mode,
+                outputs=[single_group, multi_group],
+            )
             remove_bg = gr.Checkbox(value=True, label="Remove background")
 
             with gr.Accordion("Generation settings", open=False):
@@ -212,7 +263,7 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
             raw_mesh = gr.State(None)  # path of the last raw TRELLIS mesh (per session)
 
         with gr.Column():
-            processed_image = gr.Image(label="Processed input (fed to TRELLIS)")
+            processed_image = gr.Gallery(label="Processed input(s) (fed to TRELLIS)", columns=3, height=200)
             model_viewer = gr.Model3D(label="3D Preview (GLB)")
             glb_file = gr.File(label="Download GLB")
             obj_file = gr.File(label="Download OBJ")
@@ -225,6 +276,9 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
         fn=run_pipeline,
         inputs=[
             input_image,
+            input_mode,
+            multi_images,
+            multi_image_mode,
             remove_bg,
             seed,
             ss_steps,

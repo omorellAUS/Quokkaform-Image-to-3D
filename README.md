@@ -1,9 +1,9 @@
 # Free Image-to-3D
 
-Open-source local image-to-3D tool. Upload a photo (or later multiple photos) and get a downloadable mesh (GLB, OBJ, STL, PLY).
+Open-source local image-to-3D tool. Upload a photo (or 2-6 photos of the same object) and get a downloadable mesh (GLB, OBJ, STL, PLY).
 
 **Current status: Beta (v0.2)**  
-Single-image mode now uses TRELLIS (`microsoft/TRELLIS-image-large`) on an NVIDIA CUDA GPU. The alpha used TripoSR. Multi-image mode is planned.
+Single-image and (experimental) multi-image modes use TRELLIS (`microsoft/TRELLIS-image-large`) on an NVIDIA CUDA GPU. The alpha used TripoSR.
 
 ## Modes
 
@@ -11,11 +11,12 @@ Single-image mode now uses TRELLIS (`microsoft/TRELLIS-image-large`) on an NVIDI
 |------|-------|--------------|------|-------|---------|--------|
 | Single image – Fast | TripoSR | One photo → mesh | Low (~6 GB) | Fast | Good for quick results | Alpha (replaced by TRELLIS in the beta) |
 | Single image – Detailed | TRELLIS (`TRELLIS-image-large`) | One photo → higher-quality textured mesh | ~12 GB+ | Medium | Better geometry | **Working (Beta)** |
-| Multi-image | TRELLIS multi-view | Several photos of the same object → more accurate shape | Higher | Slower | Best shape accuracy | Planned |
+| Multi-image | TRELLIS multi-image conditioning | 2-6 photos of the same object → one better-guided mesh | Same as single image | Stochastic: same; Multidiffusion: slower sampling | Better guided where photos agree; still AI generation, not measured | **Experimental (Beta)** |
 
 ## Features (Beta)
 
 - Upload a single image (or a PNG with a transparent background)
+- Multi-image (experimental): upload 2-6 photos of the same object; TRELLIS combines them into one model (see below)
 - Automatic background removal and cropping (TRELLIS preprocessing, rembg)
 - Generate a textured 3D mesh with TRELLIS on the GPU
 - In-browser 3D preview
@@ -103,16 +104,33 @@ python app/main.py
 - [x] Print-ready export: Z-up on the build plate, size in mm, export info
 - [x] Target triangle count, optional quad OBJ, re-export without regenerating
 - [ ] Mode selector: Fast / Detailed
-- [ ] Multi-image upload + TRELLIS multi-view
+- [x] Multi-image upload + TRELLIS multi-image conditioning (experimental)
 - [ ] Low-VRAM options tuned for 12 GB cards
+
+## Multi-image (experimental)
+
+Choose **Input: Multiple images**, add 2-6 photos to the gallery and pick a **Multi-image mode**. Background removal runs on every photo and all processed inputs are shown. Everything after generation is the same as for one photo: texture bake, size in mm, Z-up, triangle target, quad OBJ and Re-export.
+
+TRELLIS does this without a model trained for multi-view input (its README calls it a tuning-free algorithm), so it is still AI generation: better guided, not measured.
+
+- **Stochastic** (default): each sampling step is conditioned on one photo in turn. Same speed and VRAM as one image. With more photos than sampling steps, some photos are skipped.
+- **Multidiffusion**: every step averages the model's predictions for all photos. Usually more consistent, but the two sampling stages take roughly N times longer for N photos.
+
+Tips:
+- Photograph the same object from different sides (front, side, back, three-quarter views); do not move or reshape it between shots.
+- Keep lighting, background and distance the same in every photo; a plain background helps background removal.
+- Fill the frame similarly in each photo and avoid strong reflections.
+- If the result looks like a blend of different objects, try fewer photos, Multidiffusion, or the best single photo.
 
 ## API (optional)
 
-`uvicorn app.backend.api:app --port 8000`, then POST an image to `/generate` as multipart form data:
+`uvicorn app.backend.api:app --port 8000`, then POST one image (`file`) or 1-6 images (repeated `files`) to `/generate` as multipart form data:
 
 | Field | Default | Meaning |
 |-------|---------|---------|
-| `file` | required | Image |
+| `file` | – | One image (as before) |
+| `files` | – | 1-6 images of the same object (repeat the field); combined with `file` if both are sent |
+| `multi_image_mode` | `stochastic` | `stochastic` or `multidiffusion` (used with 2+ images) |
 | `format` | `glb` | `glb`, `obj`, `stl` or `ply` |
 | `remove_bg` | `true` | Remove the background |
 | `target_size_mm` | `100` | Target size in mm, `0` = raw size (GLB is in metres) |
@@ -122,6 +140,7 @@ python app/main.py
 
 ```bash
 curl -F file=@photo.jpg -F format=stl -F target_size_mm=80 -F size_axis=z -o model.stl http://localhost:8000/generate
+curl -F files=@front.jpg -F files=@side.jpg -F files=@back.jpg -F format=stl -o model.stl http://localhost:8000/generate
 ```
 
 ## Troubleshooting: a generation is very slow or seems stuck
@@ -135,7 +154,7 @@ Watch the console: every stage prints `[stage] name ...` when it starts and its 
 ## Notes
 
 - TripoSR (alpha) is single-image only and relatively fast/low-VRAM.
-- TRELLIS gives higher quality and supports multi-view, but needs more VRAM and setup (CUDA extensions, Python 3.10 wheels).
+- TRELLIS gives higher quality and supports multi-image input, but needs more VRAM and setup (CUDA extensions, Python 3.10 wheels).
 - This is an open-source MIT project. Model weights are downloaded separately on first use.
 
 ## License

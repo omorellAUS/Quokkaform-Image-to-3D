@@ -3,10 +3,11 @@ Model loader for TRELLIS (best free quality).
 Falls back gracefully if TRELLIS is not available.
 """
 
+import contextlib
 import os
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence, Union
 
 import numpy as np
 import torch
@@ -77,8 +78,19 @@ def _untextured_trimesh(vertices, faces) -> "trimesh.Trimesh":
     return trimesh.Trimesh(vertices @ _Z_UP_TO_Y_UP, faces, process=False)
 
 
+MULTI_IMAGE_MODES = ("stochastic", "multidiffusion")
+MAX_IMAGES = 6
+
+
+def _sampler(pipe, name: str, n_images: int, steps, mode: str):
+    """Multi-image sampler injection (as run_multi_image); no-op for 1 image."""
+    if n_images == 1:
+        return contextlib.nullcontext()
+    return pipe.inject_sampler_multi_image(name, n_images, steps, mode=mode)
+
+
 def generate_trellis_mesh(
-    image: Image.Image,
+    image: Union[Image.Image, Sequence[Image.Image]],
     seed: int = 42,
     simplify: float = 0.95,
     texture_size: int = 1024,
@@ -87,11 +99,18 @@ def generate_trellis_mesh(
     slat_sampler_params: Optional[dict] = None,
     timer: Optional[StageTimer] = None,
     texture_mode: str = "fast",
+    multi_image_mode: str = "stochastic",
 ) -> "trimesh.Trimesh":
     """Run TRELLIS and build the (textured) Y-up mesh.
 
-    Equivalent to pipe.run(formats=['mesh', 'gaussian']) followed by
-    postprocessing_utils.to_glb(), but split into timed stages:
+    image is one image or a list of 1-6 views of the same object. One image
+    is equivalent to pipe.run(formats=['mesh', 'gaussian']); several are
+    equivalent to pipe.run_multi_image(..., mode=multi_image_mode): every
+    view is encoded, and both samplers are wrapped in
+    inject_sampler_multi_image ('stochastic': each step is conditioned on
+    one view in turn; 'multidiffusion': each step averages the predictions
+    for all views). Followed by postprocessing_utils.to_glb(), split into
+    timed stages:
 
     1. Stage 1 (sparse structure flow) and 2 (structured latent flow),
        then decoding to a mesh and 3D Gaussians.
@@ -107,6 +126,12 @@ def generate_trellis_mesh(
     from trellis.utils import postprocessing_utils as pu
 
     texture_mode = check_texture_mode(texture_mode)
+    images = [image] if isinstance(image, Image.Image) else list(image)
+    if not 1 <= len(images) <= MAX_IMAGES:
+        raise ValueError(f"Use 1 to {MAX_IMAGES} images, got {len(images)}.")
+    if multi_image_mode not in MULTI_IMAGE_MODES:
+        raise ValueError(f"Unknown multi-image mode '{multi_image_mode}'. Use one of: {', '.join(MULTI_IMAGE_MODES)}")
+    n = len(images)
     timer = timer or StageTimer()
     free_cuda()
     pipe = get_pipeline()
@@ -116,13 +141,21 @@ def generate_trellis_mesh(
         with torch.no_grad():
             if preprocess_image:
                 with timer.stage("Preprocess", 0.0):
-                    image = pipe.preprocess_image(image)
+                    images = [pipe.preprocess_image(im) for im in images]
+            ss_params = sparse_structure_sampler_params or {}
+            slat_params = slat_sampler_params or {}
             with timer.stage("Stage 1 sampling", 0.05):
-                cond = pipe.get_cond([image])
+                cond = pipe.get_cond(images)
+                if n > 1:
+                    cond["neg_cond"] = cond["neg_cond"][:1]
                 torch.manual_seed(seed)
-                coords = pipe.sample_sparse_structure(cond, 1, sparse_structure_sampler_params or {})
+                steps = {**pipe.sparse_structure_sampler_params, **ss_params}.get("steps")
+                with _sampler(pipe, "sparse_structure_sampler", n, steps, multi_image_mode):
+                    coords = pipe.sample_sparse_structure(cond, 1, ss_params)
             with timer.stage("Stage 2 sampling", 0.25):
-                slat = pipe.sample_slat(cond, coords, slat_sampler_params or {})
+                steps = {**pipe.slat_sampler_params, **slat_params}.get("steps")
+                with _sampler(pipe, "slat_sampler", n, steps, multi_image_mode):
+                    slat = pipe.sample_slat(cond, coords, slat_params)
             cond = coords = None
             with timer.stage("Decode", 0.5):
                 # No Gaussians needed without a texture: skip that decoder.

@@ -6,14 +6,14 @@ import os
 import shutil
 import tempfile
 import traceback
-from typing import Callable, Optional, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import trimesh
 from PIL import Image
 
 from .exporter import export_meshes
-from .model import generate_trellis_mesh, get_pipeline
+from .model import MAX_IMAGES, generate_trellis_mesh, get_pipeline
 from .runtime import StageTimer
 
 
@@ -100,7 +100,7 @@ def remove_small_components(
 
 
 def generate_mesh(
-    image: Image.Image,
+    image: Union[Image.Image, Sequence[Image.Image]],
     seed: int = 42,
     simplify: float = 0.95,
     texture_size: int = 1024,
@@ -108,8 +108,9 @@ def generate_mesh(
     slat_sampler_params: Optional[dict] = None,
     timer: Optional[StageTimer] = None,
     texture_mode: str = "fast",
+    multi_image_mode: str = "stochastic",
 ) -> trimesh.Trimesh:
-    """Run TRELLIS on an already preprocessed image and clean up the mesh."""
+    """Run TRELLIS on already preprocessed image(s) and clean up the mesh."""
     timer = timer or StageTimer()
     mesh = generate_trellis_mesh(
         image,
@@ -121,6 +122,7 @@ def generate_mesh(
         slat_sampler_params=slat_sampler_params,
         timer=timer,
         texture_mode=texture_mode,
+        multi_image_mode=multi_image_mode,
     )
 
     with timer.stage("Clean-up", 0.88):
@@ -140,7 +142,7 @@ def generate_mesh(
 
 
 def generate_and_export(
-    input_image: Image.Image,
+    input_image: Union[Image.Image, Sequence[Image.Image]],
     remove_bg: bool = True,
     formats: Tuple[str, ...] = ("glb", "obj", "stl", "ply"),
     seed: int = 42,
@@ -154,19 +156,29 @@ def generate_and_export(
     quad_faces: Optional[int] = 0,
     progress: Optional[Callable] = None,
     texture_mode: str = "fast",
-) -> Tuple[Image.Image, dict, str, str]:
-    """Image -> (image fed to TRELLIS, {format: path}, info text, raw mesh path).
+    multi_image_mode: str = "stochastic",
+) -> Tuple[Union[Image.Image, List[Image.Image]], dict, str, str]:
+    """Image(s) -> (image(s) fed to TRELLIS, {format: path}, info text, raw mesh path).
+
+    input_image is one image or a list of 1-6 views of the same object
+    (several views use TRELLIS multi-image conditioning, multi_image_mode
+    'stochastic' or 'multidiffusion'). The first return value is a list
+    when a list was given. Background removal applies to every image.
 
     The raw TRELLIS mesh is saved as raw.glb so export_from_raw() can
     re-export it at another size/triangle count without running TRELLIS.
     The info text ends with per-stage timings and peak VRAM; progress is an
     optional callable(fraction, description) told about each stage.
     """
+    images = [input_image] if isinstance(input_image, Image.Image) else list(input_image)
+    if not 1 <= len(images) <= MAX_IMAGES:
+        raise ValueError(f"Use 1 to {MAX_IMAGES} images, got {len(images)}.")
     timer = StageTimer(progress)
-    with timer.stage("Preprocess", 0.0):
-        processed = preprocess(input_image, remove_bg)
+    label = "Preprocess" if len(images) == 1 else f"Preprocess ({len(images)} images)"
+    with timer.stage(label, 0.0):
+        processed = [preprocess(im, remove_bg) for im in images]
     mesh = generate_mesh(
-        processed,
+        processed if len(processed) > 1 else processed[0],
         seed=seed,
         simplify=simplify,
         texture_size=texture_size,
@@ -174,6 +186,7 @@ def generate_and_export(
         slat_sampler_params=slat_sampler_params,
         timer=timer,
         texture_mode=texture_mode,
+        multi_image_mode=multi_image_mode,
     )
     with timer.stage("Exports", 0.92):
         raw_path = save_raw_mesh(mesh)
@@ -185,6 +198,10 @@ def generate_and_export(
             target_faces=target_faces,
             quad_faces=quad_faces,
         )
+    if len(images) > 1:
+        info = f"Input: {len(images)} images, multi-image mode '{multi_image_mode}' (experimental)\n" + info
+    if isinstance(input_image, Image.Image):
+        processed = processed[0]
     return processed, paths, info + "\n" + timer.summary(), raw_path
 
 
@@ -223,7 +240,7 @@ def export_from_raw(
 
 
 def process_image(
-    input_image: Image.Image,
+    input_image: Union[Image.Image, Sequence[Image.Image]],
     remove_bg: bool = True,
     foreground_ratio: float = 0.85,
     mc_resolution: int = 256,
@@ -237,7 +254,8 @@ def process_image(
     size_axis: str = "longest",
     target_faces: Optional[int] = 0,
     texture_mode: str = "fast",
-) -> Tuple[Image.Image, dict]:
+    multi_image_mode: str = "stochastic",
+) -> Tuple[Union[Image.Image, List[Image.Image]], dict]:
     """Image -> (image fed to TRELLIS, {format: path}).
 
     foreground_ratio and mc_resolution are TripoSR-era parameters kept for
@@ -257,6 +275,7 @@ def process_image(
         size_axis=size_axis,
         target_faces=target_faces,
         texture_mode=texture_mode,
+        multi_image_mode=multi_image_mode,
     )
     # No re-export from this entry point: drop the saved raw mesh.
     shutil.rmtree(os.path.dirname(raw_path), ignore_errors=True)
