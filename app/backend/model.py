@@ -11,6 +11,8 @@ from typing import Optional
 import torch
 from PIL import Image
 
+from .runtime import free_cuda
+
 # Make TRELLIS importable if it sits next to the project
 ROOT = Path(__file__).resolve().parent.parent.parent
 TRELLIS_PATH = ROOT / "TRELLIS"
@@ -58,33 +60,33 @@ def generate_trellis_mesh(
     import trimesh
     from trellis.utils import postprocessing_utils
 
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-
+    free_cuda()
     pipe = get_pipeline()
-    outputs = pipe.run(
-        image,
-        seed=seed,
-        formats=["mesh", "gaussian"],
-        preprocess_image=preprocess_image,
-        sparse_structure_sampler_params=sparse_structure_sampler_params or {},
-        slat_sampler_params=slat_sampler_params or {},
-    )
+    outputs = None
+    try:
+        outputs = pipe.run(
+            image,
+            seed=seed,
+            formats=["mesh", "gaussian"],
+            preprocess_image=preprocess_image,
+            sparse_structure_sampler_params=sparse_structure_sampler_params or {},
+            slat_sampler_params=slat_sampler_params or {},
+        )
 
-    # Convert to clean trimesh via official post-processor
-    glb_mesh = postprocessing_utils.to_glb(
-        outputs["gaussian"][0],
-        outputs["mesh"][0],
-        simplify=simplify,
-        texture_size=texture_size,
-        fill_holes=True,
-        verbose=False,
-    )
+        # Convert to clean trimesh via official post-processor
+        glb_mesh = postprocessing_utils.to_glb(
+            outputs["gaussian"][0],
+            outputs["mesh"][0],
+            simplify=simplify,
+            texture_size=texture_size,
+            fill_holes=True,
+            verbose=False,
+        )
+        outputs = None  # Gaussians + raw mesh (CUDA tensors)
 
-    # postprocessing_utils.to_glb already returns a trimesh.Trimesh
-    mesh = glb_mesh if isinstance(glb_mesh, trimesh.Trimesh) else trimesh.load(glb_mesh, file_type="glb")
-
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-
-    return mesh
+        # postprocessing_utils.to_glb already returns a trimesh.Trimesh
+        return glb_mesh if isinstance(glb_mesh, trimesh.Trimesh) else trimesh.load(glb_mesh, file_type="glb")
+    finally:
+        # Also on errors: nothing from this run may stay on the GPU.
+        outputs = None
+        free_cuda()

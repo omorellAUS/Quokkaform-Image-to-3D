@@ -10,6 +10,7 @@ if str(ROOT) not in sys.path:
 import gradio as gr
 from app.backend.exporter import check_target_faces
 from app.backend.processor import export_from_raw, generate_and_export
+from app.backend.runtime import free_cuda, release_exception
 
 
 MAX_SEED = 2**31 - 1
@@ -61,7 +62,13 @@ def run_pipeline(
     except Exception as e:
         # Full traceback to the console, readable message in the UI.
         traceback.print_exc()
-        raise gr.Error(f"Generation failed: {e}") from e
+        message = f"Generation failed: {e}"
+        if "out of memory" in str(e).lower():
+            message += " (GPU out of memory: try a smaller Texture size.)"
+        release_exception(e)  # the traceback would keep CUDA tensors alive
+        raise gr.Error(message) from None
+    finally:
+        free_cuda()
 
     return (
         processed,                  # Image fed to TRELLIS
@@ -97,7 +104,11 @@ def run_reexport(raw_path, target_size_mm, size_axis, target_faces, export_quads
         raise gr.Error("The last generated mesh is gone (app restarted?): generate again.") from e
     except Exception as e:
         traceback.print_exc()
-        raise gr.Error(f"Re-export failed: {e}") from e
+        message = f"Re-export failed: {e}"
+        release_exception(e)
+        raise gr.Error(message) from None
+    finally:
+        free_cuda()
     return (
         paths.get("glb"),
         paths.get("glb"),

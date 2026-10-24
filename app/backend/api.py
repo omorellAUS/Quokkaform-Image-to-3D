@@ -14,6 +14,7 @@ from starlette.background import BackgroundTask
 
 from .exporter import SIZE_AXES, check_target_faces
 from .processor import process_image
+from .runtime import free_cuda, release_exception
 
 app = FastAPI(title="Free Image-to-3D API", version="1.0")
 
@@ -86,7 +87,11 @@ def generate(
         )
     except Exception as e:
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"Generation failed: {e}") from e
+        detail = f"Generation failed: {e}"
+        release_exception(e)  # the traceback would keep CUDA tensors alive
+        raise HTTPException(status_code=500, detail=detail) from None
+    finally:
+        free_cuda()
 
     out_path = paths.get(format)
     if not out_path or not Path(out_path).exists():
