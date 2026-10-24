@@ -3,6 +3,7 @@ Model loader for TRELLIS (best free quality).
 Falls back gracefully if TRELLIS is not available.
 """
 
+import os
 import sys
 from pathlib import Path
 from typing import Optional
@@ -15,6 +16,11 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 TRELLIS_PATH = ROOT / "TRELLIS"
 if TRELLIS_PATH.exists() and str(TRELLIS_PATH) not in sys.path:
     sys.path.insert(0, str(TRELLIS_PATH))
+
+# TRELLIS reads these at import time. start.bat sets them; these are the
+# defaults for manual runs (TRELLIS README: SPCONV_ALGO=native for single
+# runs; ATTN_BACKEND is flash_attn unless overridden, e.g. xformers).
+os.environ.setdefault("SPCONV_ALGO", "native")
 
 _pipeline = None
 
