@@ -6,9 +6,11 @@ env/
 venv/
 .venv/
 output/
+outputs/
 *.glb
 *.obj
 *.stl
+*.ply
 *.mtl
 models/*.ckpt
 models/*.safetensors
@@ -19,3 +21,7 @@ huggingface/
 *.swp
 .DS_Store
 Thumbs.db
+
+# Cloned model repos (start.bat)
+TRELLIS/
+TripoSR/
