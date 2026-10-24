@@ -8,7 +8,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import gradio as gr
-from app.backend.processor import process_image
+from app.backend.processor import generate_and_export
 
 
 MAX_SEED = 2**31 - 1
@@ -24,12 +24,14 @@ def run_pipeline(
     slat_cfg,
     simplify,
     texture_size,
+    target_size_mm,
+    size_axis,
 ):
     if input_image is None:
-        return None, None, None, None, None, None
+        return None, None, None, None, None, None, ""
 
     try:
-        processed, paths = process_image(
+        processed, paths, info = generate_and_export(
             input_image,
             remove_bg=remove_bg,
             seed=int(seed),
@@ -43,6 +45,8 @@ def run_pipeline(
                 "steps": int(slat_steps),
                 "cfg_strength": float(slat_cfg),
             },
+            target_size_mm=float(target_size_mm or 0),
+            size_axis=size_axis,
         )
     except Exception as e:
         # Full traceback to the console, readable message in the UI.
@@ -56,6 +60,7 @@ def run_pipeline(
         paths.get("obj"),           # Download OBJ
         paths.get("stl"),           # Download STL
         paths.get("ply"),           # Download PLY
+        info,                       # Final size / triangle counts
     )
 
 
@@ -96,6 +101,26 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
                 simplify = gr.Slider(0.9, 0.98, value=0.95, step=0.01, label="Simplify (fraction of faces removed)")
                 texture_size = gr.Slider(512, 2048, value=1024, step=512, label="Texture size")
 
+            with gr.Accordion("Print size", open=True):
+                with gr.Row():
+                    target_size_mm = gr.Number(
+                        value=100, minimum=0, label="Target size (mm), 0 = keep raw size"
+                    )
+                    size_axis = gr.Dropdown(
+                        choices=[
+                            ("Longest side", "longest"),
+                            ("Width X", "x"),
+                            ("Depth Y", "y"),
+                            ("Height Z", "z"),
+                        ],
+                        value="longest",
+                        label="Applies to",
+                    )
+                gr.Markdown(
+                    "STL/OBJ/PLY are exported Z-up in millimetres, sitting on the build plate. "
+                    "GLB follows the glTF standard: Y-up and in metres, so 100 mm is 0.1 units."
+                )
+
             generate_btn = gr.Button("Generate 3D", variant="primary")
 
         with gr.Column():
@@ -105,6 +130,7 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
             obj_file = gr.File(label="Download OBJ")
             stl_file = gr.File(label="Download STL")
             ply_file = gr.File(label="Download PLY")
+            info_box = gr.Textbox(label="Export info", lines=3, interactive=False)
 
     generate_btn.click(
         fn=run_pipeline,
@@ -118,8 +144,10 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
             slat_cfg,
             simplify,
             texture_size,
+            target_size_mm,
+            size_axis,
         ],
-        outputs=[processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file],
+        outputs=[processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, info_box],
     )
 
     gr.Markdown("*Open-source · MIT · Powered by TRELLIS*")

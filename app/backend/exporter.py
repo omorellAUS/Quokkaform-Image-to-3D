@@ -13,11 +13,20 @@ them to Y-up for glTF (vertices @ [[1,0,0],[0,0,-1],[0,1,0]], i.e.
 
 Every export is also placed "on the build plate": centred in the two
 horizontal axes with the lowest point at 0 on the up axis.
+
+Units
+-----
+TRELLIS output has an arbitrary normalised size (about one unit). When a
+target size is given, the mesh is scaled uniformly so the chosen
+dimension (measured in the Z-up print frame) matches it:
+- STL / OBJ / PLY are written in millimetres (slicer convention),
+- GLB is written in metres (glTF spec), i.e. 100 mm -> 0.1 units.
+A target size of 0 / blank keeps the raw TRELLIS size for every format.
 """
 
 import os
 import tempfile
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import numpy as np
 import trimesh
@@ -35,6 +44,37 @@ Y_UP_TO_Z_UP = np.array(
 
 PRINT_FORMATS = ("stl", "obj", "ply")
 
+# Which dimension the target size applies to, as an index in the Z-up
+# print frame (None = longest side).
+SIZE_AXES = {"longest": None, "x": 0, "y": 1, "z": 2}
+SIZE_AXIS_LABELS = {
+    "longest": "Longest side",
+    "x": "Width X",
+    "y": "Depth Y",
+    "z": "Height Z",
+}
+
+
+def scale_factor(
+    extents_zup: np.ndarray, target_size_mm: Optional[float], size_axis: str = "longest"
+) -> float:
+    """Uniform factor that makes the chosen Z-up dimension target_size_mm.
+
+    Returns 1.0 (keep raw size) when target_size_mm is 0, blank or None.
+    """
+    if target_size_mm is None or not np.isfinite(target_size_mm) or target_size_mm <= 0:
+        return 1.0
+    key = (size_axis or "longest").lower()
+    if key not in SIZE_AXES:
+        raise ValueError(
+            f"Unknown size axis '{size_axis}'. Use one of: {', '.join(SIZE_AXES)}"
+        )
+    idx = SIZE_AXES[key]
+    current = float(np.max(extents_zup) if idx is None else extents_zup[idx])
+    if current <= 0:
+        raise ValueError("Cannot scale: the mesh has zero size along that axis.")
+    return float(target_size_mm) / current
+
 
 def place_on_plate(mesh: trimesh.Trimesh, up_axis: int) -> trimesh.Trimesh:
     """Centre the mesh on the two horizontal axes and put its lowest point at 0."""
@@ -45,16 +85,20 @@ def place_on_plate(mesh: trimesh.Trimesh, up_axis: int) -> trimesh.Trimesh:
     return mesh
 
 
-def gltf_mesh(raw: trimesh.Trimesh) -> trimesh.Trimesh:
-    """Mesh for GLB: Y-up (glTF spec), on the plate, texture kept."""
+def gltf_mesh(raw: trimesh.Trimesh, factor_m: float = 1.0) -> trimesh.Trimesh:
+    """Mesh for GLB: Y-up (glTF spec), scaled to metres, on the plate, texture kept."""
     mesh = raw.copy()
+    if factor_m != 1.0:
+        mesh.apply_scale(factor_m)
     return place_on_plate(mesh, up_axis=1)
 
 
-def print_mesh(raw: trimesh.Trimesh) -> trimesh.Trimesh:
-    """Mesh for STL/OBJ/PLY: rotated to Z-up and placed on the plate."""
+def print_mesh(raw: trimesh.Trimesh, factor_mm: float = 1.0) -> trimesh.Trimesh:
+    """Mesh for STL/OBJ/PLY: rotated to Z-up, scaled to mm and placed on the plate."""
     mesh = raw.copy()
     mesh.apply_transform(Y_UP_TO_Z_UP)
+    if factor_mm != 1.0:
+        mesh.apply_scale(factor_mm)
     return place_on_plate(mesh, up_axis=2)
 
 
@@ -62,23 +106,42 @@ def export_meshes(
     raw: trimesh.Trimesh,
     formats: List[str] = ("glb", "obj", "stl", "ply"),
     output_dir: Optional[str] = None,
-) -> dict:
-    """Export the raw (Y-up) TRELLIS mesh to the requested formats."""
+    target_size_mm: Optional[float] = 0.0,
+    size_axis: str = "longest",
+) -> Tuple[dict, str]:
+    """Export the raw (Y-up) TRELLIS mesh.
+
+    Returns ({format: path}, info text with final size and triangle counts).
+    """
     if output_dir is None:
         output_dir = tempfile.mkdtemp(prefix="mesh_")
     os.makedirs(output_dir, exist_ok=True)
 
+    zup_extents = print_mesh(raw).extents
+    factor = scale_factor(zup_extents, target_size_mm, size_axis)
+    scaled = factor != 1.0
+
     paths = {}
+    glb = gltf_mesh(raw, factor_m=factor / 1000.0 if scaled else 1.0)
     if "glb" in formats:
         path = os.path.join(output_dir, "model.glb")
-        gltf_mesh(raw).export(path)
+        glb.export(path)
         paths["glb"] = path
 
-    if any(fmt in PRINT_FORMATS for fmt in formats):
-        zmesh = print_mesh(raw)
-        for fmt in formats:
-            if fmt in PRINT_FORMATS:
-                path = os.path.join(output_dir, f"model.{fmt}")
-                zmesh.export(path)
-                paths[fmt] = path
-    return paths
+    zmesh = print_mesh(raw, factor_mm=factor)
+    for fmt in formats:
+        if fmt in PRINT_FORMATS:
+            path = os.path.join(output_dir, f"model.{fmt}")
+            zmesh.export(path)
+            paths[fmt] = path
+
+    x, y, z = zmesh.extents
+    unit = "mm" if scaled else "raw units (not scaled)"
+    lines = [
+        f"Size (STL/OBJ/PLY): {x:.1f} x {y:.1f} x {z:.1f} {unit}  (X x Y x Z, Z-up)",
+        f"Triangles: {len(zmesh.faces):,} (STL/OBJ/PLY), {len(glb.faces):,} (GLB)",
+    ]
+    if scaled:
+        label = SIZE_AXIS_LABELS[(size_axis or "longest").lower()]
+        lines.insert(1, f"Scaled so {label} = {float(target_size_mm):g} mm; GLB is in metres (Y-up).")
+    return paths, "\n".join(lines)

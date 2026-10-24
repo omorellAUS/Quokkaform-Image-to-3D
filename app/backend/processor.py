@@ -129,6 +129,34 @@ def generate_mesh(
     return mesh
 
 
+def generate_and_export(
+    input_image: Image.Image,
+    remove_bg: bool = True,
+    formats: Tuple[str, ...] = ("glb", "obj", "stl", "ply"),
+    seed: int = 42,
+    simplify: float = 0.95,
+    texture_size: int = 1024,
+    sparse_structure_sampler_params: Optional[dict] = None,
+    slat_sampler_params: Optional[dict] = None,
+    target_size_mm: Optional[float] = 100.0,
+    size_axis: str = "longest",
+) -> Tuple[Image.Image, dict, str]:
+    """Image -> (image fed to TRELLIS, {format: path}, info text)."""
+    processed = preprocess(input_image, remove_bg)
+    mesh = generate_mesh(
+        processed,
+        seed=seed,
+        simplify=simplify,
+        texture_size=texture_size,
+        sparse_structure_sampler_params=sparse_structure_sampler_params,
+        slat_sampler_params=slat_sampler_params,
+    )
+    paths, info = export_meshes(
+        mesh, list(formats), target_size_mm=target_size_mm, size_axis=size_axis
+    )
+    return processed, paths, info
+
+
 def process_image(
     input_image: Image.Image,
     remove_bg: bool = True,
@@ -140,6 +168,8 @@ def process_image(
     texture_size: int = 1024,
     sparse_structure_sampler_params: Optional[dict] = None,
     slat_sampler_params: Optional[dict] = None,
+    target_size_mm: Optional[float] = 100.0,
+    size_axis: str = "longest",
 ) -> Tuple[Image.Image, dict]:
     """Image -> (image fed to TRELLIS, {format: path}).
 
@@ -147,14 +177,16 @@ def process_image(
     API compatibility; TRELLIS ignores them (it crops with its own fixed
     margin and does not use marching-cubes resolution).
     """
-    processed = preprocess(input_image, remove_bg)
-    mesh = generate_mesh(
-        processed,
+    processed, paths, _ = generate_and_export(
+        input_image,
+        remove_bg=remove_bg,
+        formats=formats,
         seed=seed,
         simplify=simplify,
         texture_size=texture_size,
         sparse_structure_sampler_params=sparse_structure_sampler_params,
         slat_sampler_params=slat_sampler_params,
+        target_size_mm=target_size_mm,
+        size_axis=size_axis,
     )
-    paths = export_meshes(mesh, list(formats))
     return processed, paths
