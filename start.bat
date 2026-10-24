@@ -30,7 +30,15 @@ if not defined PY (
 if not defined PY (
     echo Python 3.10 was not found. Install Python 3.10 ^(64-bit^) from python.org
     echo and add it to PATH. Other versions are not supported by the TRELLIS wheels.
-    goto :fail
+    goto :no_cl
+echo.
+echo The Visual Studio C++ compiler (cl.exe) was not found.
+echo Install "Build Tools for Visual Studio 2022" with the
+echo "Desktop development with C++" workload, then run start.bat again:
+echo   https://visualstudio.microsoft.com/visual-cpp-build-tools/
+goto :fail
+
+:fail
 )
 
 echo Creating virtual environment with %PY% ...
@@ -68,8 +76,26 @@ echo First run: installing dependencies (this takes a while)...
 echo Building nvdiffrast / diffoctreerast / diff-gaussian-rasterization needs
 echo the CUDA 12.4 toolkit and Visual Studio 2022 C++ Build Tools.
 
-python -m pip install --upgrade pip setuptools wheel ninja
+rem setuptools is pinned: newer releases removed distutils._msvccompiler,
+rem which torch 2.5.1 needs to compile CUDA extensions on Windows.
+python -m pip install --upgrade pip wheel ninja "setuptools==69.5.1"
 if errorlevel 1 goto :fail
+
+rem ---- MSVC compiler (cl.exe) for the CUDA extensions ----
+where cl >nul 2>&1
+if not errorlevel 1 goto :have_cl
+set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+if not exist "%VSWHERE%" goto :no_cl
+set "VSPATH="
+for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSPATH=%%i"
+if not defined VSPATH goto :no_cl
+if not exist "%VSPATH%\VC\Auxiliary\Build\vcvars64.bat" goto :no_cl
+echo Loading Visual Studio C++ build environment...
+call "%VSPATH%\VC\Auxiliary\Build\vcvars64.bat" >nul
+where cl >nul 2>&1
+if errorlevel 1 goto :no_cl
+:have_cl
+set DISTUTILS_USE_SDK=1
 
 echo.
 echo Installing PyTorch 2.5.1 + CUDA 12.4...
