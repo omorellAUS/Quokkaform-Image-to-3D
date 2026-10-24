@@ -247,7 +247,8 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
                     value=DEFAULT_BG_MODEL,
                     label="Background model",
                     info="Downloaded once on first use (to ~/.u2net). Runs on the CPU: BiRefNet lite takes "
-                    "~10 s per photo, BiRefNet full ~15-20 s, U2-Net / IS-Net under 1 s.",
+                    "~10 s per photo, BiRefNet full ~15-20 s, U2-Net / IS-Net under 1 s. BiRefNet needs ~6-7 GB of RAM "
+                    "while it runs (freed before TRELLIS starts).",
                 )
                 with gr.Row():
                     clean_mask = gr.Checkbox(value=True, label="Clean up mask")

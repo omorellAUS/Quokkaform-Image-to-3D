@@ -35,6 +35,43 @@ DEFAULT_TOLERANCE = 30  # RGB distance to the background colour, 0-255 scale
 _session: Dict[str, object] = {}  # only the last model is kept (RAM)
 
 
+def _new_session(model: str):
+    """rembg session with onnxruntime's CPU memory arena off.
+
+    With the arena, BiRefNet's peak RAM grows from ~6.7 GB after the first
+    photo to ~11.4 GB after the second (measured, CPU onnxruntime 1.21);
+    without it, it stays at ~6.6 GB with identical masks and about the
+    same speed. Otherwise the same as rembg.new_session.
+    """
+    import os
+
+    import rembg
+
+    try:
+        import onnxruntime as ort
+        from rembg.sessions import sessions_class
+    except ImportError:  # other rembg layout: use rembg's own defaults
+        return rembg.new_session(model)
+    cls = next((c for c in sessions_class if c.name() == model), None)
+    if cls is None:
+        return rembg.new_session(model)
+    opts = ort.SessionOptions()
+    opts.enable_cpu_mem_arena = False
+    if "OMP_NUM_THREADS" in os.environ:
+        opts.inter_op_num_threads = int(os.environ["OMP_NUM_THREADS"])
+        opts.intra_op_num_threads = int(os.environ["OMP_NUM_THREADS"])
+    return cls(model, opts)
+
+
+def release_session() -> None:
+    """Drop the cached background model (frees its RAM, ~6 GB for BiRefNet)."""
+    import gc
+
+    if _session:
+        _session.clear()
+        gc.collect()
+
+
 def check_bg_model(model: Optional[str]) -> str:
     model = (model or DEFAULT_BG_MODEL).lower()
     if model not in BG_MODELS:
@@ -53,9 +90,9 @@ def remove_background(image: Image.Image, model: str = DEFAULT_BG_MODEL) -> Tupl
 
     model = check_bg_model(model)
     if model not in _session:
-        _session.clear()
+        release_session()
         print(f"Loading background model '{model}' (downloads on first use) ...", flush=True)
-        _session[model] = rembg.new_session(model)
+        _session[model] = _new_session(model)
     image = image.convert("RGB")
     scale = min(1.0, 1024 / max(image.size))
     if scale < 1:

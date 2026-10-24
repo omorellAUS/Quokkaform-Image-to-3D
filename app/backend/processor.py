@@ -261,6 +261,9 @@ def generate_and_export(
             preprocess_with_note(im, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance)
             for im in images
         ]
+        # Free the background model's RAM (~6 GB for BiRefNet on the CPU)
+        # before TRELLIS runs; it reloads in a few seconds next time.
+        background.release_session()
     processed = [r[0] for r in results]
     notes = [r[1] for r in results]
     video_path = os.path.join(tempfile.mkdtemp(prefix="video_"), "turntable.mp4") if render_video else None

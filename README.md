@@ -128,7 +128,7 @@ Settings (accordion **Background removal**):
 | IS-Net general | ~180 MB | < 1 s | Good on white backdrops, can keep a grey backdrop inside openings |
 | U2-Net | ~180 MB | < 1 s | What the app used before; leaves haze in openings |
 
-Models are downloaded once to `%USERPROFILE%\.u2net` (or `U2NET_HOME`) and run on the CPU with onnxruntime.
+Models are downloaded once to `%USERPROFILE%\.u2net` (or `U2NET_HOME`) and run on the CPU with onnxruntime. BiRefNet needs about 6-7 GB of system RAM while it runs (U2-Net / IS-Net about 1.5 GB); the app releases the model again before TRELLIS starts, so it reloads (a few seconds) on the next generation. If your PC has 16 GB of RAM or less and runs out of memory, use IS-Net or U2-Net with Clean up mask.
 
 - **Clean up mask** (on by default): mask values below 50 % become fully transparent, the rest fully opaque, with a slight feather on the edge. This alone removes the grey haze.
 - **Remove enclosed background** (on by default): areas inside the object that are large (at least 1 % of the object), smooth, close to the backdrop colour (sampled along the photo's border, which also handles a backdrop with a gradient) and not connected to the outside are made transparent. **Background colour tolerance** (default 30) sets how close is close. Teeth and other small or detailed light parts are kept; if a large, plain part of your object has exactly the backdrop's colour, switch this off.
