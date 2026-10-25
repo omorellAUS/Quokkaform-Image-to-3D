@@ -240,6 +240,10 @@ Watch the console: every stage prints `[stage] name ...` when it starts and its 
 - The usual culprit on 12 GB cards is **Texture bake: Quality**, which keeps about 4 GB of per-view buffers on the GPU for 2500 optimisation steps. Use **Fast** or **None**, or a smaller texture size.
 - To get a quick "out of memory" error instead of a crawl, set *NVIDIA Control Panel > Manage 3D settings > CUDA - Sysmem Fallback Policy* to *Prefer No Sysmem Fallback* (globally or for the venv's `python.exe`).
 
+## Remembered settings
+
+The app remembers the settings you last used (generation, background removal, export including Flatten base and cut height, target size in mm, triangle count, quad mesh, 360° video on/off and its length, auto-select, outputs folder) and loads them every time the page opens. They are saved when you press **Generate 3D**, **Re-export**, **Preview cutout** or **Start batch**, to `%APPDATA%\Image-to-3D\settings.json` on Windows (`~/.image-to-3d/settings.json` elsewhere; `IMG3D_CONFIG_DIR` changes the folder). **Reset settings to defaults** (under the Generate button) puts everything back. A damaged or hand-edited file never stops the app: invalid entries fall back to their defaults.
+
 ## Error messages and the system check
 
 Errors are shown in plain language with what to do next (the full technical traceback still goes to the console window):

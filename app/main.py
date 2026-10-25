@@ -10,7 +10,7 @@ if str(ROOT) not in sys.path:
 
 import gradio as gr
 from app import download_models, selection_ui
-from app.backend import envcheck
+from app.backend import envcheck, settings_store
 from app.backend.background import BG_MODELS, DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from app.backend.errors import check_image, friendly_message
 from app.backend.exporter import check_target_faces
@@ -279,6 +279,27 @@ def run_model_download(progress=gr.Progress(track_tqdm=True)):
             _refresh_banner())
 
 
+# ---- Remember settings (settings_store) ----
+SETTING_KEYS: list = []  # filled once the components exist (same order as their values)
+
+
+def ui_load_settings():
+    """Page load: the last used settings."""
+    saved = settings_store.load()
+    return [saved[k] for k in SETTING_KEYS]
+
+
+def ui_save_settings(*values):
+    """Generate / Re-export / Preview / Batch: remember what was used."""
+    settings_store.save({**settings_store.load(log=lambda *a, **k: None), **dict(zip(SETTING_KEYS, values))})
+
+
+def ui_reset_settings():
+    defaults = settings_store.reset()
+    return [defaults[k] for k in SETTING_KEYS] + [
+        f"Settings reset to the defaults (saved in `{settings_store.settings_path()}`)."]
+
+
 with gr.Blocks(title="Free Image-to-3D") as demo:
     gr.Markdown(
         """
@@ -467,6 +488,10 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
             reexport_btn = gr.Button(
                 "Re-export with these settings (no regeneration)", interactive=False
             )
+            with gr.Row():
+                reset_settings_btn = gr.Button("Reset settings to defaults", size="sm", scale=0)
+                settings_status = gr.Markdown(
+                    "Settings are remembered between sessions (saved when you generate).")
             raw_mesh = gr.State(None)  # path of the last raw TRELLIS mesh (per session)
 
         with gr.Column():
@@ -497,6 +522,22 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
             env_btn = gr.Button("Run the check again", size="sm")
     env_btn.click(run_env_check, outputs=[env_md, models_md, banner], api_name="env_check")
     models_btn.click(run_model_download, outputs=[models_md, models_result, banner], api_name="download_models")
+
+    setting_components = {
+        "multi_image_mode": multi_image_mode, "remove_bg": remove_bg, "bg_model": bg_model,
+        "clean_mask": clean_mask, "remove_enclosed": remove_enclosed, "bg_tolerance": bg_tolerance,
+        "seed": seed, "ss_steps": ss_steps, "ss_cfg": ss_cfg, "slat_steps": slat_steps, "slat_cfg": slat_cfg,
+        "simplify": simplify, "texture_size": texture_size, "texture_mode": texture_mode,
+        "target_faces": target_faces, "export_quads": export_quads, "quad_faces": quad_faces,
+        "render_video": render_video, "video_seconds": video_seconds, "target_size_mm": target_size_mm,
+        "size_axis": size_axis, "flatten": flatten, "cut_mm": cut_mm,
+    }
+    SETTING_KEYS[:] = [k for k in settings_store.KEYS if k in setting_components]
+    settings_inputs = [setting_components[k] for k in SETTING_KEYS]
+    demo.load(ui_load_settings, outputs=settings_inputs, api_name=False, queue=False)
+    for _btn in (generate_btn, reexport_btn, preview_btn):
+        _btn.click(ui_save_settings, inputs=settings_inputs, api_name=False, queue=False, show_progress="hidden")
+    reset_settings_btn.click(ui_reset_settings, outputs=settings_inputs + [settings_status], api_name=False)
 
     generate_btn.click(
         fn=run_pipeline,
