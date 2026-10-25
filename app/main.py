@@ -9,7 +9,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import gradio as gr
-from app import selection_ui
+from app import download_models, selection_ui
 from app.backend import envcheck
 from app.backend.background import BG_MODELS, DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from app.backend.errors import check_image, friendly_message
@@ -225,25 +225,58 @@ def run_reexport(
     )
 
 
-ENV_REPORT = envcheck.environment_report()
+def _env_report():
+    rows = download_models.status()
+    report = envcheck.environment_report(download_models.missing_mb(rows), download_models.hf_cache_dir())
+    report["models"] = rows
+    return report
+
+
+ENV_REPORT = _env_report()
 envcheck.log_report(ENV_REPORT)
+for _row in ENV_REPORT["models"]:
+    print(f"[models] {_row['label']}: {'downloaded' if _row['present'] else 'NOT downloaded'}", flush=True)
 
 
 def _banner_text() -> str:
-    """Startup problems shown above the tabs (empty = hidden)."""
+    """Startup problems and missing models, shown above the tabs (empty = hidden)."""
+    parts = []
     errors = [t for level, t in ENV_REPORT["problems"] if level == "error"]
-    if not errors:
-        return ""
-    return "### ⚠️ This PC cannot generate yet\n" + "\n".join(f"- {t}" for t in errors) + (
-        "\n\nSee the **Setup** tab for details.")
+    if errors:
+        parts.append("### ⚠️ This PC cannot generate yet\n" + "\n".join(f"- {t}" for t in errors)
+                     + "\n\nSee the **Setup** tab for details.")
+    missing = [r for r in ENV_REPORT["models"] if not r["present"]]
+    if missing:
+        gb = download_models.missing_mb(ENV_REPORT["models"]) / 1024
+        parts.append(
+            f"### ⬇️ Models not downloaded yet (about {gb:.1f} GB)\n"
+            f"Missing: {', '.join(r['label'] for r in missing)}. Without them the first generation (or the "
+            "first Select-object click) downloads them silently and looks stuck for many minutes. Open "
+            "**Setup > Models** and press **Download missing models** (progress shown), or close the app and "
+            "run `start.bat --download-models`."
+        )
+    return "\n\n".join(parts)
+
+
+def _refresh_banner():
+    text = _banner_text()
+    return gr.update(value=text, visible=bool(text))
 
 
 def run_env_check():
     global ENV_REPORT
-    ENV_REPORT = envcheck.environment_report()
+    ENV_REPORT = _env_report()
     envcheck.log_report(ENV_REPORT)
-    text = _banner_text()
-    return envcheck.format_report(ENV_REPORT), gr.update(value=text, visible=bool(text))
+    return envcheck.format_report(ENV_REPORT), download_models.status_markdown(ENV_REPORT["models"]), _refresh_banner()
+
+
+def run_model_download(progress=gr.Progress(track_tqdm=True)):
+    """Setup > Download missing models: everything not yet in the caches."""
+    global ENV_REPORT
+    results = download_models.download(progress=lambda frac, desc: progress(frac, desc=desc))
+    ENV_REPORT = _env_report()
+    return (download_models.status_markdown(ENV_REPORT["models"]), download_models.results_markdown(results),
+            _refresh_banner())
 
 
 with gr.Blocks(title="Free Image-to-3D") as demo:
@@ -449,10 +482,21 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
             info_box = gr.Textbox(label="Export info (size, triangles, timings, VRAM)", lines=6, interactive=False)
 
     with gr.Tab("Setup", id="setup"):
+        with gr.Accordion("Models", open=True):
+            gr.Markdown(
+                "All models the app uses, downloaded once (Hugging Face cache, torch hub cache and `~/.u2net`). "
+                "Downloading them here, or with `start.bat --download-models`, avoids a long silent wait on the "
+                "first generation. Other background models (BiRefNet full, IS-Net, U2-Net) download when first "
+                "chosen."
+            )
+            models_md = gr.Markdown(download_models.status_markdown(ENV_REPORT["models"]))
+            models_btn = gr.Button("Download missing models", variant="primary")
+            models_result = gr.Markdown()
         with gr.Accordion("System check", open=True):
             env_md = gr.Markdown(envcheck.format_report(ENV_REPORT))
             env_btn = gr.Button("Run the check again", size="sm")
-    env_btn.click(run_env_check, outputs=[env_md, banner], api_name="env_check")
+    env_btn.click(run_env_check, outputs=[env_md, models_md, banner], api_name="env_check")
+    models_btn.click(run_model_download, outputs=[models_md, models_result, banner], api_name="download_models")
 
     generate_btn.click(
         fn=run_pipeline,

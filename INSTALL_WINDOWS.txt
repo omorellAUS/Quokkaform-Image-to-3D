@@ -7,7 +7,9 @@ End user steps:
 3. First run creates the environment, clones TRELLIS (Git required) and
    installs packages. Later runs start straight away
    (use "start.bat --reinstall" to reinstall dependencies).
-4. Browser opens at http://127.0.0.1:7860
+4. Download the models (about 4.3 GB) up front: start.bat --download-models
+   (or Setup > Models > Download missing models in the app).
+5. Browser opens at http://127.0.0.1:7860
 
 User requirements:
 - Windows 10/11

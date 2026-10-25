@@ -54,7 +54,27 @@ Single-image and (experimental) multi-image modes use TRELLIS (`microsoft/TRELLI
    - Installs PyTorch 2.5.1 (CUDA 12.4) and the other dependencies (first run only; run `start.bat --reinstall` to force a reinstall)
    - Starts the Gradio app at http://localhost:7860
 
-First run takes longer while packages and the TRELLIS weights download.
+First run takes longer while packages download. Then download the models (about 4.3 GB) **before** the first generation, so it does not sit silently for many minutes:
+
+```bat
+start.bat --download-models
+```
+
+or, in the app, **Setup > Models > Download missing models** (with progress). If models are missing, a banner at the top of the app says so.
+
+## Models (download up front)
+
+| Model | Used for | Licence | Download | Stored in |
+|-------|----------|---------|----------|-----------|
+| TRELLIS-image-large (Microsoft) | 3D generation | MIT | ~2.8 GB | Hugging Face cache (`%USERPROFILE%\.cache\huggingface`, or `HF_HOME`) |
+| DINOv2 ViT-L/14 with registers (Meta) | Image encoder inside TRELLIS | Apache-2.0 | ~1.2 GB | torch hub cache (`%USERPROFILE%\.cache\torch\hub`, or `TORCH_HOME`) |
+| BiRefNet lite | Background removal (default) | MIT | ~214 MB | `%USERPROFILE%\.u2net` (or `U2NET_HOME`) |
+| SAM 2.1 Small (Meta) | Select object / Auto-select | Apache-2.0 | ~176 MB | Hugging Face cache |
+
+- `start.bat --download-models` downloads whatever is missing, shows progress and the size of each model, then exits (add `--no-pause` for installers; the exit code is 0 when everything is there, 1 if a download failed).
+- `python -m app.download_models --check` only reports (exit code 1 if anything is missing); `--only trellis,sam2` limits it to some models.
+- Downloads are written under a temporary name and renamed when complete, so an interrupted download never looks finished: just run it again, finished files are kept.
+- Other background models (BiRefNet full, IS-Net, U2-Net) still download the first time you choose them.
 
 `start.bat` sets `ATTN_BACKEND=flash_attn` and `SPCONV_ALGO=native`. If flash-attn does not work on your GPU, install xformers (`pip install xformers==0.0.28.post3 --index-url https://download.pytorch.org/whl/cu124`) and set `ATTN_BACKEND=xformers` before running `start.bat`.
 
@@ -76,6 +96,7 @@ python app/main.py
 ```text
 ├── app/
 │   ├── main.py                 # Gradio UI
+│   ├── download_models.py      # Model preload: python -m app.download_models
 │   ├── selection_ui.py         # Select-object editor callbacks
 │   └── backend/
 │       ├── model.py            # Model loading (TRELLIS)
@@ -85,6 +106,8 @@ python app/main.py
 │       ├── exporter.py         # Z-up, mm scaling, decimation, quad OBJ
 │       ├── texturing.py        # Texture bake modes (fast / quality / none)
 │       ├── runtime.py          # GPU memory clean-up, stage timings
+│       ├── errors.py           # Plain-language error messages
+│       ├── envcheck.py         # Startup system check (GPU, driver, RAM, disk)
 │       └── api.py              # Optional FastAPI backend
 ├── TRELLIS/                    # Cloned by start.bat (not committed)
 ├── start.bat                   # Windows launcher
