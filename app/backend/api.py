@@ -18,6 +18,7 @@ from .exporter import SIZE_AXES, check_target_faces
 from .model import MAX_IMAGES, MULTI_IMAGE_MODES
 from .processor import process_image
 from .runtime import free_cuda, release_exception
+from .selection import parse_selections
 from .texturing import check_texture_mode
 
 app = FastAPI(title="Free Image-to-3D API", version="1.0")
@@ -56,6 +57,7 @@ def generate(
     clean_mask: bool = Form(True),
     remove_enclosed: bool = Form(True),
     bg_tolerance: float = Form(DEFAULT_TOLERANCE),
+    selections: Optional[str] = Form(None),
 ):
     """Image(s) -> one mesh file.
 
@@ -73,6 +75,10 @@ def generate(
     thresholds the soft mask; remove_enclosed (default true) also clears
     enclosed backdrop-coloured areas within bg_tolerance (0-100, RGB
     distance). Neither applies to images that already have transparency.
+    selections (optional JSON, 'Select object' with SAM 2): one entry per
+    image in upload order, null = automatic background removal, e.g.
+    [{"points": [[x, y, 1], [x, y, 0]], "box": [x0, y0, x1, y1]}, null];
+    pixels of the original image, label 1 = keep, 0 = remove.
     """
     format = format.lower().lstrip(".")
     size_axis = size_axis.lower()
@@ -126,6 +132,19 @@ def generate(
             raise HTTPException(status_code=400, detail=f"Invalid image '{upload.filename}': {e}") from e
 
     try:
+        sels = parse_selections(selections, len(images))
+        for i, (sel, im) in enumerate(zip(sels, images), 1):
+            if sel is None:
+                continue
+            coords = [(p[0], p[1]) for p in sel["points"]]
+            if sel["box"] is not None:
+                coords += [tuple(sel["box"][:2]), tuple(sel["box"][2:])]
+            if any(not (0 <= x <= im.width and 0 <= y <= im.height) for x, y in coords):
+                raise ValueError(f"selections[{i}] has points outside the {im.width}x{im.height} image.")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    try:
         _, paths = process_image(
             images[0] if len(images) == 1 else images,
             multi_image_mode=multi_image_mode,
@@ -143,6 +162,7 @@ def generate(
             clean_mask=clean_mask,
             remove_enclosed=remove_enclosed,
             bg_tolerance=bg_tolerance,
+            selections=sels,
         )
     except Exception as e:
         traceback.print_exc()

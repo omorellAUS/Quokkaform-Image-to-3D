@@ -79,6 +79,15 @@ def check_bg_model(model: Optional[str]) -> str:
     return model
 
 
+def working_image(image: Image.Image) -> Image.Image:
+    """RGB, longest side <= 1024 (LANCZOS), as TRELLIS preprocess_image scales before rembg."""
+    image = image.convert("RGB")
+    scale = min(1.0, 1024 / max(image.size))
+    if scale < 1:
+        image = image.resize((int(image.width * scale), int(image.height * scale)), Image.Resampling.LANCZOS)
+    return image
+
+
 def remove_background(image: Image.Image, model: str = DEFAULT_BG_MODEL) -> Tuple[np.ndarray, np.ndarray]:
     """rembg mask -> (RGB uint8 HxWx3, alpha uint8 HxW).
 
@@ -93,10 +102,7 @@ def remove_background(image: Image.Image, model: str = DEFAULT_BG_MODEL) -> Tupl
         release_session()
         print(f"Loading background model '{model}' (downloads on first use) ...", flush=True)
         _session[model] = _new_session(model)
-    image = image.convert("RGB")
-    scale = min(1.0, 1024 / max(image.size))
-    if scale < 1:
-        image = image.resize((int(image.width * scale), int(image.height * scale)), Image.Resampling.LANCZOS)
+    image = working_image(image)
     alpha = rembg.remove(image, session=_session[model], only_mask=True)
     return np.array(image), np.array(alpha.convert("L") if isinstance(alpha, Image.Image) else alpha)
 

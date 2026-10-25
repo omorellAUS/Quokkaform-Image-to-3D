@@ -19,6 +19,7 @@ Single-image and (experimental) multi-image modes use TRELLIS (`microsoft/TRELLI
 - Multi-image (experimental): upload 2-6 photos of the same object; TRELLIS combines them into one model (see below)
 - Automatic background removal and cropping with a choice of model (BiRefNet lite by default, BiRefNet full, IS-Net, or TRELLIS's own U2-Net) and **Clean up mask**, which removes the grey haze/sheets rembg can leave in openings such as an open mouth (see below)
 - **Preview cutout** button: see exactly what TRELLIS will get before generating
+- **Select object** (SAM 2): click to keep the object and remove e.g. the hand holding it, per photo
 - Optional **360° preview video** (turntable MP4, colour + normals) shown in the UI and downloadable
 - Generate a textured 3D mesh with TRELLIS on the GPU
 - In-browser 3D preview
@@ -75,9 +76,11 @@ python app/main.py
 ```text
 ├── app/
 │   ├── main.py                 # Gradio UI
+│   ├── selection_ui.py         # Select-object editor callbacks
 │   └── backend/
 │       ├── model.py            # Model loading (TRELLIS)
 │       ├── background.py       # Background models, mask clean-up, TRELLIS framing
+│       ├── selection.py        # Select object: SAM 2 clicks -> mask
 │       ├── processor.py        # Preprocess, preview, generate, re-export
 │       ├── exporter.py         # Z-up, mm scaling, decimation, quad OBJ
 │       ├── texturing.py        # Texture bake modes (fast / quality / none)
@@ -135,6 +138,20 @@ Models are downloaded once to `%USERPROFILE%\.u2net` (or `U2NET_HOME`) and run o
 - Neither applies to a PNG that already has a transparent background: its alpha is used as is.
 - **Preview cutout** shows the processed image(s) and what the clean-up did, without running TRELLIS (works for single and multiple images).
 
+## Select object (SAM 2)
+
+When automatic background removal keeps something that is not part of the object, typically the **hand holding it**, open **Select object (click to keep / remove, SAM 2)**:
+
+1. Upload the photo(s). The editor shows them; with several photos pick one in **Photo**.
+2. With **Keep (+)** click once on the object. The mask appears at once (kept area normal with a blue outline, the rest dimmed).
+3. Switch to **Remove (−)** and click the hand (or whatever should go). Add points only where the mask is wrong; many points can make it worse (Undo helps). **Box (2 clicks)** draws a box around the object as an extra hint.
+4. **Undo** removes the last click, **Clear** returns that photo to automatic removal.
+5. **Preview cutout** / **Generate 3D** use the selection for that photo (Clean up mask still applies); photos without clicks use automatic removal. Selections stay with their photo when you add or reorder photos.
+
+The model is SAM 2.1 Hiera-Small from Meta (Apache-2.0), ~176 MB, downloaded on first use into the Hugging Face cache. It runs on the GPU (well under 1 GB VRAM; set `IMG3D_SAM_DEVICE=cpu` to force the CPU, ~4 s per photo, then under 1 s per click) and is unloaded before TRELLIS starts. Where a finger covers the object, the cut-out has a notch there and TRELLIS has to guess that part; hold the object by an edge you do not care about, or take one more photo from another side.
+
+API: send `selections` as JSON, one entry per image in upload order (`null` = automatic), points in original-image pixels with label 1 = keep, 0 = remove: `[{"points": [[150, 140, 1], [60, 300, 0]]}, null]`, optionally `"box": [x0, y0, x1, y1]`.
+
 ## 360° preview video
 
 Tick **Render 360° preview video** (off by default) to get a 4-second turntable MP4 (120 frames, 30 fps, 512 px per view, TRELLIS `render_utils.render_video` camera path) in the UI and as a download. It is rendered straight after decoding, while the decoded model is still on the GPU, and shows up in the timings as *Render 360° video* (a few seconds). With Texture bake Fast or Quality the video shows the colour Gaussians and the mesh normals side by side (1024 × 512); with **None** the Gaussians are not decoded (that is what makes None fast), so the video shows mesh normals only (512 × 512). If the video fails, generation still finishes and the Export info box says so. Re-export does not change the video.
@@ -169,6 +186,7 @@ Tips:
 | `clean_mask` | `true` | Threshold the soft mask (removes grey haze) |
 | `remove_enclosed` | `true` | Also clear enclosed backdrop-coloured areas |
 | `bg_tolerance` | `30` | Colour tolerance for `remove_enclosed`, 0-100 |
+| `selections` | – | Select object (SAM 2): JSON list, one entry per image (see above) |
 | `target_size_mm` | `100` | Target size in mm, `0` = raw size (GLB is in metres) |
 | `size_axis` | `longest` | `longest`, `x`, `y` or `z` (Z-up) |
 | `target_faces` | `0` | Triangle target for STL/OBJ/PLY, `0` = off, otherwise 500 to 500,000 |

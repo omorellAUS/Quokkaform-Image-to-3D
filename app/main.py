@@ -8,9 +8,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import gradio as gr
+from app import selection_ui
 from app.backend.background import BG_MODELS, DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from app.backend.exporter import check_target_faces
 from app.backend.model import MAX_IMAGES, MULTI_IMAGE_MODES
+from app.backend.selection import SAM_DOWNLOAD_MB
 from app.backend.processor import check_tolerance, export_from_raw, generate_and_export, preview_cutout
 from app.backend.runtime import free_cuda, release_exception
 from app.backend.texturing import DEFAULT_TEXTURE_MODE, TEXTURE_MODES, check_texture_mode
@@ -19,10 +21,13 @@ from app.backend.texturing import DEFAULT_TEXTURE_MODE, TEXTURE_MODES, check_tex
 MAX_SEED = 2**31 - 1
 
 
+_gallery_images = selection_ui._gallery_images
+
+
 def _collect_images(input_mode, input_image, multi_images):
     """Images to send to TRELLIS for the chosen input mode (1-6) or gr.Error."""
     if input_mode == "multi":
-        images = [item[0] if isinstance(item, (tuple, list)) else item for item in (multi_images or [])]
+        images = _gallery_images(multi_images)
         if not images:
             raise gr.Error("Multiple images: upload 2 to 6 photos of the same object first.")
         if len(images) > MAX_IMAGES:
@@ -59,6 +64,7 @@ def run_pipeline(
     remove_enclosed=True,
     bg_tolerance=DEFAULT_TOLERANCE,
     render_video=False,
+    sel_state=None,
     progress=gr.Progress(),
 ):
     images = _collect_images(input_mode, input_image, multi_images)
@@ -100,6 +106,7 @@ def run_pipeline(
             remove_enclosed=bool(remove_enclosed),
             bg_tolerance=bg_tolerance,
             render_video=bool(render_video),
+            selections=selection_ui.selections_for(images, sel_state),
             progress=lambda frac, desc: progress(frac, desc=desc),
         )
     except Exception as e:
@@ -131,6 +138,7 @@ def run_pipeline(
 
 def run_preview(
     input_image, input_mode, multi_images, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance,
+    sel_state=None,
 ):
     """Show the image(s) TRELLIS would get (background removal + clean-up + framing), no TRELLIS."""
     images = _collect_images(input_mode, input_image, multi_images)
@@ -143,6 +151,7 @@ def run_preview(
         processed, info = preview_cutout(
             images, remove_bg=remove_bg, bg_model=bg_model, clean_mask=bool(clean_mask),
             remove_enclosed=bool(remove_enclosed), bg_tolerance=bg_tolerance,
+            selections=selection_ui.selections_for(images, sel_state),
         )
     except Exception as e:
         traceback.print_exc()
@@ -267,6 +276,32 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
                 )
                 preview_btn = gr.Button("Preview cutout")
 
+            with gr.Accordion("Select object (click to keep / remove, SAM 2)", open=False):
+                gr.Markdown(
+                    "For photos where automatic removal keeps too much (e.g. the **hand holding the object**). "
+                    "Click the object to keep it; switch to *Remove* and click what should go (the hand). "
+                    "Start with one Keep click and add points only where the mask is wrong. A photo with a "
+                    "selection uses it instead of automatic background removal (Clean up mask still applies); "
+                    "photos without clicks are removed automatically. Uses SAM 2.1 Small "
+                    f"(~{SAM_DOWNLOAD_MB} MB download on first use); it is unloaded before TRELLIS runs."
+                )
+                with gr.Row():
+                    sel_photo = gr.Dropdown(choices=[], label="Photo", interactive=True, scale=1)
+                    sel_mode = gr.Radio(choices=selection_ui.MODES, value="keep", label="Click adds", scale=2)
+                sel_view = gr.Image(
+                    label="Click on the photo", type="pil", interactive=False, show_download_button=False,
+                    show_label=True,
+                )
+                with gr.Row():
+                    sel_undo = gr.Button("Undo")
+                    sel_clear = gr.Button("Clear (use automatic)")
+                sel_status = gr.Markdown("Upload a photo first.")
+                sel_state = gr.State(None)
+                # Hidden: same as clicking the image at (x, y); for scripted use / tests.
+                sel_x = gr.Number(visible=False)
+                sel_y = gr.Number(visible=False)
+                sel_click_btn = gr.Button(visible=False)
+
             with gr.Accordion("Generation settings", open=False):
                 # Defaults match TRELLIS-image-large's pipeline.json (25 steps,
                 # guidance 5.0), i.e. the same result as calling pipe.run()
@@ -385,6 +420,7 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
             remove_enclosed,
             bg_tolerance,
             render_video,
+            sel_state,
         ],
         outputs=[
             processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box,
@@ -394,7 +430,8 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
 
     preview_btn.click(
         fn=run_preview,
-        inputs=[input_image, input_mode, multi_images, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance],
+        inputs=[input_image, input_mode, multi_images, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance,
+                sel_state],
         outputs=[processed_image, info_box],
         api_name="preview_cutout",
     )
@@ -405,7 +442,23 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
         outputs=[model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box],
     )
 
-    gr.Markdown("*Open-source · MIT · Powered by TRELLIS*")
+    sel_outputs = [sel_state, sel_photo, sel_view, sel_status]
+    sel_load_inputs = [input_mode, input_image, multi_images, sel_state]
+    input_image.change(selection_ui.load, inputs=sel_load_inputs, outputs=sel_outputs, api_name="sel_load")
+    multi_images.change(selection_ui.load, inputs=sel_load_inputs, outputs=sel_outputs, api_name=False)
+    input_mode.change(selection_ui.load, inputs=sel_load_inputs, outputs=sel_outputs, api_name=False)
+    sel_photo.change(selection_ui.switch, inputs=[sel_state, sel_photo], outputs=[sel_view, sel_status],
+                     api_name="sel_switch")
+    sel_view.select(selection_ui.on_select, inputs=[sel_state, sel_photo, sel_mode],
+                    outputs=[sel_state, sel_view, sel_status], api_name=False)
+    sel_click_btn.click(selection_ui.click, inputs=[sel_state, sel_photo, sel_mode, sel_x, sel_y],
+                        outputs=[sel_state, sel_view, sel_status], api_name="sel_click")
+    sel_undo.click(selection_ui.undo, inputs=[sel_state, sel_photo], outputs=[sel_state, sel_view, sel_status],
+                   api_name="sel_undo")
+    sel_clear.click(selection_ui.clear, inputs=[sel_state, sel_photo], outputs=[sel_state, sel_view, sel_status],
+                    api_name="sel_clear")
+
+    gr.Markdown("*Open-source · MIT · Powered by TRELLIS · Select object: SAM 2 (Meta, Apache-2.0)*")
 
 
 if __name__ == "__main__":

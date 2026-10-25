@@ -12,7 +12,7 @@ import numpy as np
 import trimesh
 from PIL import Image
 
-from . import background
+from . import background, selection as sam
 from .background import DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from .exporter import export_meshes
 from .model import MAX_IMAGES, generate_trellis_mesh
@@ -34,6 +34,23 @@ def check_tolerance(tolerance) -> float:
     return t
 
 
+def _clean_note(st: dict, remove_enclosed: bool) -> str:
+    note = ", mask cleaned"
+    if remove_enclosed:
+        n = st.get("enclosed_regions", 0)
+        note += f", {n} enclosed background region(s) removed"
+        if n:
+            note += f" ({st.get('enclosed_pixels', 0):,} px)"
+    return note
+
+
+def _selections_for(images: list, selections) -> list:
+    sel = list(selections or [])
+    if len(sel) > len(images):
+        raise ValueError(f"{len(sel)} selections for {len(images)} image(s).")
+    return sel + [None] * (len(images) - len(sel))
+
+
 def preprocess_with_note(
     input_image: Image.Image,
     remove_bg: bool = True,
@@ -41,8 +58,15 @@ def preprocess_with_note(
     clean_mask: bool = True,
     remove_enclosed: bool = True,
     bg_tolerance: float = DEFAULT_TOLERANCE,
+    selection: Optional[dict] = None,
 ) -> Tuple[Image.Image, str]:
     """Return (the exact image that will be fed to TRELLIS, one-line note).
+
+    - selection (Select object, SAM 2): {"mask": bool array at working
+      resolution} from the UI, or {"points": [(x, y, 1|0)], "box": ...} in
+      original-photo pixels (API), turned into a mask with SAM 2 here. The
+      mask replaces automatic background removal (and a PNG's own alpha),
+      then goes through the same clean-up (if clean_mask) and framing.
 
     - remove_bg=True and no transparency: rembg with bg_model, then (if
       clean_mask) background.clean_alpha: soft alpha thresholded and, if
@@ -66,6 +90,28 @@ def preprocess_with_note(
         image = image.convert("RGBA")
 
     try:
+        if selection:
+            mask = selection.get("mask")
+            pts = selection.get("points") or []
+            if mask is None:
+                mask, _ = sam.predict_mask(image, pts, selection.get("box"))
+            work = background.working_image(image)
+            if mask is None or mask.shape != (work.height, work.width):
+                raise ValueError("the object selection does not match this photo (photo changed?)")
+            if not mask.any():
+                raise ValueError("the object selection is empty")
+            rgb = np.asarray(work)
+            alpha = mask.astype(np.uint8) * 255
+            n_keep = sum(1 for p in pts if int(p[2]) == 1)
+            note = f"selected object (SAM 2: {n_keep} keep, {len(pts) - n_keep} remove point(s)"
+            note += ", box)" if selection.get("box") is not None else ")"
+            if clean_mask:
+                alpha, st = background.clean_alpha(
+                    rgb, alpha, remove_enclosed=remove_enclosed, tolerance=bg_tolerance
+                )
+                note += _clean_note(st, remove_enclosed)
+            rgba = Image.fromarray(np.dstack([rgb, alpha]), "RGBA")
+            return background.frame_for_trellis(rgba), note
         if _has_transparency(image):
             return background.frame_for_trellis(image), "own transparency used (no background removal)"
         if remove_bg:
@@ -75,12 +121,7 @@ def preprocess_with_note(
             )
             note = f"background: {bg_model}"
             if clean_mask:
-                note += ", mask cleaned"
-                if remove_enclosed:
-                    n = st.get("enclosed_regions", 0)
-                    note += f", {n} enclosed background region(s) removed"
-                    if n:
-                        note += f" ({st.get('enclosed_pixels', 0):,} px)"
+                note += _clean_note(st, remove_enclosed)
             return background.frame_for_trellis(rgba), note
     except ImportError:
         raise
@@ -108,16 +149,22 @@ def preview_cutout(
     clean_mask: bool = True,
     remove_enclosed: bool = True,
     bg_tolerance: float = DEFAULT_TOLERANCE,
+    selections: Optional[Sequence[Optional[dict]]] = None,
 ) -> Tuple[List[Image.Image], str]:
-    """The image(s) TRELLIS would get, without loading TRELLIS or using the GPU."""
+    """The image(s) TRELLIS would get, without loading TRELLIS.
+
+    selections: one entry per image (None = automatic), see
+    preprocess_with_note. SAM 2 stays loaded (the user is still selecting).
+    """
     images = [input_image] if isinstance(input_image, Image.Image) else list(input_image)
     if not 1 <= len(images) <= MAX_IMAGES:
         raise ValueError(f"Use 1 to {MAX_IMAGES} images, got {len(images)}.")
+    sels = _selections_for(images, selections)
     timer = StageTimer()
     out, notes = [], []
     with timer.stage("Preview cutout", 0.0):
-        for i, im in enumerate(images, 1):
-            p, note = preprocess_with_note(im, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance)
+        for i, (im, sel) in enumerate(zip(images, sels), 1):
+            p, note = preprocess_with_note(im, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance, sel)
             out.append(p)
             notes.append(f"Image {i}: {note}" if len(images) > 1 else note)
     return out, "\n".join(notes) + "\n" + timer.summary(vram=False)
@@ -231,6 +278,7 @@ def generate_and_export(
     remove_enclosed: bool = True,
     bg_tolerance: float = DEFAULT_TOLERANCE,
     render_video: bool = False,
+    selections: Optional[Sequence[Optional[dict]]] = None,
 ) -> Tuple[Union[Image.Image, List[Image.Image]], dict, str, str]:
     """Image(s) -> (image(s) fed to TRELLIS, {format: path}, info text, raw mesh path).
 
@@ -247,20 +295,28 @@ def generate_and_export(
     bg_model / clean_mask / remove_enclosed / bg_tolerance: see
     preprocess_with_note. render_video=True adds paths['video'], a
     360-degree turntable MP4 rendered right after decoding (missing if the
-    render failed; the info text then says so).
+    render failed; the info text then says so). selections: per-image
+    Select-object (SAM 2) masks or prompts, see preprocess_with_note.
+
+    VRAM order: SAM 2 (used by the selection UI) is unloaded before
+    anything else, and again after preprocessing (API prompts load it),
+    so it is never on the GPU while TRELLIS loads or runs.
     """
     bg_model = check_bg_model(bg_model)
     bg_tolerance = check_tolerance(bg_tolerance)
     images = [input_image] if isinstance(input_image, Image.Image) else list(input_image)
     if not 1 <= len(images) <= MAX_IMAGES:
         raise ValueError(f"Use 1 to {MAX_IMAGES} images, got {len(images)}.")
+    sels = _selections_for(images, selections)
+    sam.release()
     timer = StageTimer(progress)
     label = "Preprocess" if len(images) == 1 else f"Preprocess ({len(images)} images)"
     with timer.stage(label, 0.0):
         results = [
-            preprocess_with_note(im, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance)
-            for im in images
+            preprocess_with_note(im, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance, sel)
+            for im, sel in zip(images, sels)
         ]
+        sam.release()
         # Free the background model's RAM (~6 GB for BiRefNet on the CPU)
         # before TRELLIS runs; it reloads in a few seconds next time.
         background.release_session()
@@ -367,6 +423,7 @@ def process_image(
     clean_mask: bool = True,
     remove_enclosed: bool = True,
     bg_tolerance: float = DEFAULT_TOLERANCE,
+    selections: Optional[Sequence[Optional[dict]]] = None,
 ) -> Tuple[Union[Image.Image, List[Image.Image]], dict]:
     """Image -> (image fed to TRELLIS, {format: path}).
 
@@ -394,6 +451,7 @@ def process_image(
         clean_mask=clean_mask,
         remove_enclosed=remove_enclosed,
         bg_tolerance=bg_tolerance,
+        selections=selections,
     )
     # No re-export from this entry point: drop the saved raw mesh.
     shutil.rmtree(os.path.dirname(raw_path), ignore_errors=True)

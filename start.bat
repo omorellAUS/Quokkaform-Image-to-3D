@@ -108,6 +108,8 @@ if errorlevel 1 (
 echo.
 echo Installing remaining dependencies...
 rem --no-build-isolation: the CUDA extensions import torch in their setup.py
+rem SAM2_BUILD_CUDA=0: install SAM 2 without compiling its optional CUDA extension
+set SAM2_BUILD_CUDA=0
 pip install --no-build-isolation -r requirements.txt
 if errorlevel 1 (
     echo requirements.txt install failed.
@@ -125,6 +127,16 @@ if errorlevel 1 (
 echo installed> "%MARKER%"
 
 :run
+rem ---- Packages added after the first install (no --reinstall needed) ----
+python -c "import sam2" >nul 2>&1
+if errorlevel 1 (
+    echo.
+    echo Installing SAM 2 for "Select object" ^(one time, small^)...
+    set SAM2_BUILD_CUDA=0
+    pip install --no-build-isolation sam2==1.1.0 hydra-core==1.3.7 iopath==0.1.10
+    if errorlevel 1 echo WARNING: SAM 2 install failed - "Select object" will not work, everything else will.
+)
+
 echo.
 echo Starting application (ATTN_BACKEND=%ATTN_BACKEND%, SPCONV_ALGO=%SPCONV_ALGO%)...
 python app\main.py
