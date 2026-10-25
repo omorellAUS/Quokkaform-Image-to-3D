@@ -30,15 +30,7 @@ if not defined PY (
 if not defined PY (
     echo Python 3.10 was not found. Install Python 3.10 ^(64-bit^) from python.org
     echo and add it to PATH. Other versions are not supported by the TRELLIS wheels.
-    goto :no_cl
-echo.
-echo The Visual Studio C++ compiler (cl.exe) was not found.
-echo Install "Build Tools for Visual Studio 2022" with the
-echo "Desktop development with C++" workload, then run start.bat again:
-echo   https://visualstudio.microsoft.com/visual-cpp-build-tools/
-goto :fail
-
-:fail
+    goto :fail
 )
 
 echo Creating virtual environment with %PY% ...
@@ -143,6 +135,14 @@ python app\main.py
 
 pause
 exit /b 0
+
+:no_cl
+echo.
+echo The Visual Studio C++ compiler (cl.exe) was not found.
+echo Install "Build Tools for Visual Studio 2022" with the
+echo "Desktop development with C++" workload, then run start.bat again:
+echo   https://visualstudio.microsoft.com/visual-cpp-build-tools/
+goto :fail
 
 :fail
 echo.
