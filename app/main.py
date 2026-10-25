@@ -11,7 +11,7 @@ import gradio as gr
 from app import selection_ui
 from app.backend.background import BG_MODELS, DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from app.backend.exporter import check_target_faces
-from app.backend.model import MAX_IMAGES, MULTI_IMAGE_MODES
+from app.backend.model import MAX_IMAGES, MULTI_IMAGE_MODES, check_video_seconds
 from app.backend.selection import SAM_DOWNLOAD_MB
 from app.backend.processor import check_tolerance, export_from_raw, generate_and_export, preview_cutout
 from app.backend.runtime import free_cuda, release_exception
@@ -64,6 +64,7 @@ def run_pipeline(
     remove_enclosed=True,
     bg_tolerance=DEFAULT_TOLERANCE,
     render_video=False,
+    video_seconds=12,
     sel_state=None,
     progress=gr.Progress(),
 ):
@@ -75,6 +76,7 @@ def run_pipeline(
             raise ValueError(f"Unknown multi-image mode '{multi_image_mode}'.")
         bg_model = check_bg_model(bg_model)
         bg_tolerance = check_tolerance(bg_tolerance)
+        check_video_seconds(video_seconds)
     except ValueError as e:
         raise gr.Error(str(e)) from e
 
@@ -106,6 +108,7 @@ def run_pipeline(
             remove_enclosed=bool(remove_enclosed),
             bg_tolerance=bg_tolerance,
             render_video=bool(render_video),
+            video_seconds=float(video_seconds or 12),
             selections=selection_ui.selections_for(images, sel_state),
             progress=lambda frac, desc: progress(frac, desc=desc),
         )
@@ -341,8 +344,12 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
 
             render_video = gr.Checkbox(
                 value=False, label="Render 360° preview video",
-                info="120-frame turntable MP4 (colour + normals; normals only with Texture bake None). "
-                "Adds a few seconds.",
+                info="Turntable MP4, one rotation (colour + normals; normals only with Texture bake None). "
+                "Adds about 30-50 s on an RTX 3060.",
+            )
+            video_seconds = gr.Slider(
+                4, 15, value=12, step=1, label="Video length (s)",
+                info="One slow rotation; longer videos spin slower (at most 120 frames are rendered).",
             )
 
             with gr.Accordion("Print size", open=True):
@@ -420,6 +427,7 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
             remove_enclosed,
             bg_tolerance,
             render_video,
+            video_seconds,
             sel_state,
         ],
         outputs=[

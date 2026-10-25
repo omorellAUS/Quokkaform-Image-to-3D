@@ -154,7 +154,9 @@ API: send `selections` as JSON, one entry per image in upload order (`null` = au
 
 ## 360° preview video
 
-Tick **Render 360° preview video** (off by default) to get a 4-second turntable MP4 (120 frames, 30 fps, 512 px per view, TRELLIS `render_utils.render_video` camera path) in the UI and as a download. It is rendered straight after decoding, while the decoded model is still on the GPU, and shows up in the timings as *Render 360° video* (a few seconds). With Texture bake Fast or Quality the video shows the colour Gaussians and the mesh normals side by side (1024 × 512); with **None** the Gaussians are not decoded (that is what makes None fast), so the video shows mesh normals only (512 × 512). If the video fails, generation still finishes and the Export info box says so. Re-export does not change the video.
+Tick **Render 360° preview video** (off by default) to get a turntable MP4 (one rotation, 512 px per view, TRELLIS `render_utils.render_video` camera path) in the UI and as a download. **Video length (s)** sets the length, 4-15 s, default 12 s. Longer videos spin slower instead of rendering more frames: 10 frames per second of video, at most 120 (12 s = 120 frames at 10 fps, 4 s = 60 frames at 15 fps, 15 s = 120 frames at 8 fps), which keeps the VRAM and time cost at the old 4-second level. It is rendered straight after decoding, while the decoded model is still on the GPU, and shows up in the timings as *Render 360° video* (a few seconds). With Texture bake Fast or Quality the video shows the colour Gaussians and the mesh normals side by side (1024 × 512); with **None** the Gaussians are not decoded (that is what makes None fast), so the video shows mesh normals only (512 × 512). If the video fails, generation still finishes and the Export info box says so. Re-export does not change the video.
+
+The video is protected against running out of VRAM (on Windows a full GPU does not fail, it spills into shared memory and crawls): the CUDA cache is emptied first; if less than 2.5 GB is free after decoding, the cached TRELLIS models are moved to system RAM for the rest of the run (they move back at the next generation, a few seconds); if VRAM is still short the video is reduced (half the frames at 384 px, or normals only at 256 px below 1 GB free; the length stays the same). Frames are rendered 10 at a time with the cache emptied in between, and the video is abandoned (the model still finishes) if it takes longer than 90 s or is on course to (set `IMG3D_VIDEO_TIMEOUT` to change the limit). Any of this is reported as a *Note* in the Export info box.
 
 ## Multi-image (experimental)
 
@@ -201,7 +203,7 @@ curl -F files=@front.jpg -F files=@side.jpg -F files=@back.jpg -F format=stl -o 
 
 ## Troubleshooting: a generation is very slow or seems stuck
 
-Watch the console: every stage prints `[stage] name ...` when it starts and its time and peak VRAM when it ends, and a warning every 120 s while one is still running. The Export info box repeats the timings.
+Watch the console: every stage prints `[stage] name ...` when it starts and its time and peak VRAM when it ends, and a warning every 120 s while one is still running. The warning fits the stage: for CPU stages (background removal, model downloads, exports) it says so; for GPU stages it reports the free VRAM and only suggests a VRAM spill when the GPU is nearly full. The Export info box repeats the timings.
 
 - On Windows a GPU that runs out of VRAM does not stop with an error: the NVIDIA driver spills into shared system memory and everything becomes many times slower. Task Manager > Performance > GPU shows "Shared GPU memory" rising when this happens.
 - The usual culprit on 12 GB cards is **Texture bake: Quality**, which keeps about 4 GB of per-view buffers on the GPU for 2500 optimisation steps. Use **Fast** or **None**, or a smaller texture size.

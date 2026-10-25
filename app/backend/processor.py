@@ -15,7 +15,7 @@ from PIL import Image
 from . import background, selection as sam
 from .background import DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from .exporter import export_meshes
-from .model import MAX_IMAGES, generate_trellis_mesh
+from .model import MAX_IMAGES, VIDEO_SECONDS, check_video_seconds, generate_trellis_mesh
 from .runtime import StageTimer
 
 
@@ -162,7 +162,7 @@ def preview_cutout(
     sels = _selections_for(images, selections)
     timer = StageTimer()
     out, notes = [], []
-    with timer.stage("Preview cutout", 0.0):
+    with timer.stage("Preview cutout", 0.0, kind="cpu"):
         for i, (im, sel) in enumerate(zip(images, sels), 1):
             p, note = preprocess_with_note(im, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance, sel)
             out.append(p)
@@ -219,6 +219,7 @@ def generate_mesh(
     texture_mode: str = "fast",
     multi_image_mode: str = "stochastic",
     video_path: Optional[str] = None,
+    video_seconds: float = VIDEO_SECONDS,
 ) -> trimesh.Trimesh:
     """Run TRELLIS on already preprocessed image(s) and clean up the mesh.
 
@@ -237,9 +238,10 @@ def generate_mesh(
         texture_mode=texture_mode,
         multi_image_mode=multi_image_mode,
         video_path=video_path,
+        video_seconds=video_seconds,
     )
 
-    with timer.stage("Clean-up", 0.88):
+    with timer.stage("Clean-up", 0.88, kind="cpu"):
         mesh = mesh.copy()
         mesh.remove_unreferenced_vertices()
 
@@ -279,6 +281,7 @@ def generate_and_export(
     bg_tolerance: float = DEFAULT_TOLERANCE,
     render_video: bool = False,
     selections: Optional[Sequence[Optional[dict]]] = None,
+    video_seconds: float = VIDEO_SECONDS,
 ) -> Tuple[Union[Image.Image, List[Image.Image]], dict, str, str]:
     """Image(s) -> (image(s) fed to TRELLIS, {format: path}, info text, raw mesh path).
 
@@ -304,6 +307,7 @@ def generate_and_export(
     """
     bg_model = check_bg_model(bg_model)
     bg_tolerance = check_tolerance(bg_tolerance)
+    video_seconds = check_video_seconds(video_seconds)
     images = [input_image] if isinstance(input_image, Image.Image) else list(input_image)
     if not 1 <= len(images) <= MAX_IMAGES:
         raise ValueError(f"Use 1 to {MAX_IMAGES} images, got {len(images)}.")
@@ -311,7 +315,7 @@ def generate_and_export(
     sam.release()
     timer = StageTimer(progress)
     label = "Preprocess" if len(images) == 1 else f"Preprocess ({len(images)} images)"
-    with timer.stage(label, 0.0):
+    with timer.stage(label, 0.0, kind="cpu"):
         results = [
             preprocess_with_note(im, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance, sel)
             for im, sel in zip(images, sels)
@@ -334,8 +338,9 @@ def generate_and_export(
         texture_mode=texture_mode,
         multi_image_mode=multi_image_mode,
         video_path=video_path,
+        video_seconds=video_seconds,
     )
-    with timer.stage("Exports", 0.92):
+    with timer.stage("Exports", 0.92, kind="cpu"):
         raw_path = save_raw_mesh(mesh)
         paths, info = export_meshes(
             mesh,
@@ -350,9 +355,9 @@ def generate_and_export(
     if video_path:
         if os.path.isfile(video_path):
             paths["video"] = video_path
-            info += "\n360° preview video: turntable.mp4"
+            info += f"\n360° preview video: turntable.mp4 ({video_seconds:g} s, one rotation)"
         else:
-            info += "\nWARNING: the 360° preview video could not be rendered (see console)."
+            info += "\nWARNING: no 360° preview video (see the notes below / the console); the model is fine."
     if len(images) > 1:
         notes = [f"Input: {len(images)} images, multi-image mode '{multi_image_mode}' (experimental)"] + [
             f"Image {i}: {n}" for i, n in enumerate(notes, 1)
@@ -385,9 +390,9 @@ def export_from_raw(
     if not raw_path or not os.path.isfile(raw_path):
         raise FileNotFoundError("No generated mesh to re-export; generate a model first.")
     timer = StageTimer(progress)
-    with timer.stage("Load saved mesh", 0.0):
+    with timer.stage("Load saved mesh", 0.0, kind="cpu"):
         mesh = trimesh.load(raw_path, force="mesh", process=False)
-    with timer.stage("Exports", 0.2):
+    with timer.stage("Exports", 0.2, kind="cpu"):
         paths, info = export_meshes(
             mesh,
             list(formats),
