@@ -107,6 +107,9 @@ python app/main.py
 │       ├── texturing.py        # Texture bake modes (fast / quality / none)
 │       ├── runtime.py          # GPU memory clean-up, stage timings
 │       ├── errors.py           # Plain-language error messages
+│       ├── history.py          # Output history: run folders, listing, loading
+│       ├── jobs.py             # One generation + its history folder (Create tab and Batch)
+│       ├── settings_store.py   # Remembered settings (JSON in the user config dir)
 │       ├── envcheck.py         # Startup system check (GPU, driver, RAM, disk)
 │       └── api.py              # Optional FastAPI backend
 ├── TRELLIS/                    # Cloned by start.bat (not committed)
@@ -239,6 +242,23 @@ Watch the console: every stage prints `[stage] name ...` when it starts and its 
 - On Windows a GPU that runs out of VRAM does not stop with an error: the NVIDIA driver spills into shared system memory and everything becomes many times slower. Task Manager > Performance > GPU shows "Shared GPU memory" rising when this happens.
 - The usual culprit on 12 GB cards is **Texture bake: Quality**, which keeps about 4 GB of per-view buffers on the GPU for 2500 optimisation steps. Use **Fast** or **None**, or a smaller texture size.
 - To get a quick "out of memory" error instead of a crawl, set *NVIDIA Control Panel > Manage 3D settings > CUDA - Sysmem Fallback Policy* to *Prefer No Sysmem Fallback* (globally or for the venv's `python.exe`).
+
+## Output history
+
+Every run is saved automatically (untick **Save every run to the outputs folder** under *Outputs folder and run name* to stop that) to
+
+`Documents\Image-to-3D\outputs\<date>_<time>_<name>\`
+
+(the real Windows Documents folder, also when OneDrive has moved it; change it with **Outputs folder** or `IMG3D_OUTPUT_DIR`). `<name>` is the optional **Run name** (batch mode uses the file name). Each folder holds:
+
+- `input_1.png` ... the photo(s) as uploaded, `processed_1.png` ... what TRELLIS got, `thumb.png`
+- `model.glb`, `model.obj` (+ material files), `model.stl`, `model.ply`, `model_quads.obj` (if asked for), `raw.glb` (the raw TRELLIS mesh, so Re-export works later)
+- `turntable.mp4` (if the 360° video was rendered)
+- `settings.json` (every setting, status ok / failed / cancelled, the error if any) and `log.txt` (the Export info text and the console output of that run)
+
+Failed and cancelled runs are kept too (inputs, settings and the error). **Re-export** writes into a `reexport_<time>` subfolder of the run it came from.
+
+The **History** tab lists the runs newest first with a thumbnail, name, date and status. Click one to see its folder and files; **Open folder** opens it in Explorer, **Load into viewer** puts its 3D preview, downloads, video and export info back on the Create tab (and Re-export then works on it).
 
 ## Remembered settings
 

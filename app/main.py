@@ -9,14 +9,16 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import gradio as gr
+from PIL import Image
 from app import download_models, selection_ui
-from app.backend import envcheck, settings_store
+from app.backend import envcheck, history, settings_store
 from app.backend.background import BG_MODELS, DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from app.backend.errors import check_image, friendly_message
 from app.backend.exporter import check_target_faces
-from app.backend.model import MAX_IMAGES, MULTI_IMAGE_MODES, check_simplify, check_video_seconds
+from app.backend.model import MAX_IMAGES, MULTI_IMAGE_MODES, check_video_seconds
 from app.backend.selection import SAM_DOWNLOAD_MB
-from app.backend.processor import check_tolerance, export_from_raw, finish_video, preview_cutout, run_generation
+from app.backend.jobs import GenerationJob, oom_context, validate_settings
+from app.backend.processor import check_tolerance, export_from_raw, preview_cutout
 from app.backend.runtime import free_cuda, release_exception
 from app.backend.texturing import DEFAULT_TEXTURE_MODE, TEXTURE_MODES, check_texture_mode
 
@@ -56,6 +58,11 @@ def _ui_error(e: BaseException, action: str, settings=None) -> gr.Error:
     return gr.Error(message)
 
 
+def _settings_dict(**kw) -> dict:
+    """UI values -> a settings_store dict (unknown keys dropped, missing ones default)."""
+    return {**settings_store.DEFAULTS, **{k: v for k, v in kw.items() if k in settings_store.SCHEMA}}
+
+
 def run_pipeline(
     input_image,
     input_mode,
@@ -84,60 +91,36 @@ def run_pipeline(
     render_video=False,
     video_seconds=12,
     sel_state=None,
+    run_name=None,
+    output_dir=None,
+    save_history=True,
     progress=gr.Progress(),
 ):
     images = _collect_images(input_mode, input_image, multi_images)
+    settings = _settings_dict(
+        multi_image_mode=multi_image_mode, remove_bg=remove_bg, seed=seed, ss_steps=ss_steps, ss_cfg=ss_cfg,
+        slat_steps=slat_steps, slat_cfg=slat_cfg, simplify=simplify, texture_size=texture_size,
+        texture_mode=texture_mode, target_size_mm=target_size_mm, size_axis=size_axis, target_faces=target_faces,
+        export_quads=export_quads, quad_faces=quad_faces, flatten=flatten, cut_mm=cut_mm, bg_model=bg_model,
+        clean_mask=clean_mask, remove_enclosed=remove_enclosed, bg_tolerance=bg_tolerance,
+        render_video=render_video, video_seconds=video_seconds, output_dir=output_dir or "",
+        save_history=bool(save_history),
+    )
     try:
-        check_target_faces(target_faces)
-        texture_mode = check_texture_mode(texture_mode)
-        if multi_image_mode not in MULTI_IMAGE_MODES:
-            raise ValueError(f"Unknown multi-image mode '{multi_image_mode}'.")
-        bg_model = check_bg_model(bg_model)
-        bg_tolerance = check_tolerance(bg_tolerance)
-        check_video_seconds(video_seconds)
-        check_simplify(simplify)
+        validate_settings(settings)
     except ValueError as e:
         raise gr.Error(str(e)) from e
 
+    def prog(frac, desc):
+        progress(frac, desc=desc)
+
+    job = GenerationJob(images, settings, name=(run_name or "").strip() or None, save=bool(save_history),
+                        output_dir=output_dir or "", kind="multi" if len(images) > 1 else "single")
     try:
-        result = run_generation(
-            images,
-            multi_image_mode=multi_image_mode,
-            remove_bg=remove_bg,
-            seed=int(seed),
-            simplify=float(simplify),
-            texture_size=int(texture_size),
-            texture_mode=texture_mode,
-            sparse_structure_sampler_params={
-                "steps": int(ss_steps),
-                "cfg_strength": float(ss_cfg),
-            },
-            slat_sampler_params={
-                "steps": int(slat_steps),
-                "cfg_strength": float(slat_cfg),
-            },
-            target_size_mm=float(target_size_mm or 0),
-            size_axis=size_axis,
-            target_faces=int(target_faces or 0),
-            quad_faces=int(quad_faces or 0) if export_quads else 0,
-            flatten=bool(flatten),
-            cut_mm=float(cut_mm or 0),
-            bg_model=bg_model,
-            clean_mask=bool(clean_mask),
-            remove_enclosed=bool(remove_enclosed),
-            bg_tolerance=bg_tolerance,
-            render_video=bool(render_video),
-            video_seconds=float(video_seconds or 12),
-            selections=selection_ui.selections_for(images, sel_state),
-            progress=lambda frac, desc: progress(frac, desc=desc),
-        )
+        result = job.generate(selection_ui.selections_for(images, sel_state), prog)
     except Exception as e:
         # Full traceback to the console, readable message in the UI.
-        raise _ui_error(e, "Generation", dict(
-            texture_mode=texture_mode, texture_size=texture_size, render_video=render_video,
-            n_images=len(images), multi_image_mode=multi_image_mode)) from None
-    finally:
-        free_cuda()
+        raise _ui_error(e, "Generation", oom_context(settings, len(images))) from None
 
     def outputs(video, info):
         return (
@@ -153,15 +136,18 @@ def run_pipeline(
             gr.update(interactive=True),  # Enable the re-export button
             video,                      # 360° preview video (player)
             video,                      # 360° preview video (download)
+            job.folder,                 # history folder of this run (re-exports go there too)
         )
 
     if result.video_job is None:
-        yield outputs(None, result.full_info)
+        job.finish()
+        yield outputs(None, job.info())
         return
     # Meshes first: the downloads are usable while the video renders.
-    yield outputs(None, result.info + "\n360° preview video: rendering ... (the downloads above are ready)")
-    video = finish_video(result, progress=lambda frac, desc: progress(frac, desc=desc))
-    yield outputs(video, result.full_info)
+    yield outputs(None, job.info(pending_video=True))
+    video = job.render_video(prog)
+    job.finish()
+    yield outputs(video, job.info())
 
 
 def run_preview(
@@ -188,7 +174,7 @@ def run_preview(
 
 def run_reexport(
     raw_path, target_size_mm, size_axis, target_faces, export_quads, quad_faces, flatten, cut_mm,
-    progress=gr.Progress(),
+    run_folder=None, progress=gr.Progress(),
 ):
     """Regenerate every download from the last raw mesh, without TRELLIS."""
     if not raw_path:
@@ -214,6 +200,11 @@ def run_reexport(
         raise _ui_error(e, "Re-export") from None
     finally:
         free_cuda()
+    if run_folder and os.path.isdir(run_folder):
+        try:
+            info += f"\nSaved to: {history.save_reexport(run_folder, paths)}"
+        except OSError as e:
+            info += f"\nWARNING: could not save the re-export to the outputs folder ({e})."
     return (
         paths.get("glb"),
         paths.get("glb"),
@@ -279,6 +270,77 @@ def run_model_download(progress=gr.Progress(track_tqdm=True)):
             _refresh_banner())
 
 
+# ---- History tab ----
+
+def history_list(output_dir=""):
+    root = history.output_root(output_dir)
+    runs = history.list_runs(root)
+    items, folders = [], []
+    for r in runs:
+        try:  # PIL, not paths: gradio only serves files from temp/cwd
+            with Image.open(r["thumb"]) as im:
+                thumb = im.convert("RGB").copy()
+        except (OSError, TypeError, AttributeError):
+            thumb = Image.new("RGB", (64, 64), (60, 60, 60))
+        thumb.thumbnail((256, 256))
+        items.append((thumb, history.run_caption(r)))
+        folders.append(r["folder"])
+    note = f"Outputs folder: `{root}` ({len(runs)} run{'s' if len(runs) != 1 else ''})"
+    return (items, folders, note, "Select a run." if runs else "No runs yet.", None,
+            gr.update(interactive=False), gr.update(interactive=False))
+
+
+def history_on_tab(output_dir, evt: gr.SelectData):
+    if evt.value != "History":
+        return (gr.update(),) * 7
+    return history_list(output_dir)
+
+
+def _run_details(folder: str) -> str:
+    runs = [r for r in history.list_runs(os.path.dirname(folder)) if r["folder"] == folder]
+    if not runs:
+        return f"Run folder not found: `{folder}`"
+    r = runs[0]
+    files = ", ".join(sorted(r["files"])) or "none"
+    lines = [f"**{history.run_caption(r)}**", f"- Folder: `{folder}`", f"- Status: {r['status']}",
+             f"- Files: {files}"]
+    if r.get("error"):
+        lines.append(f"- Error: {r['error']}")
+    return "\n".join(lines)
+
+
+def history_select(folders, evt: gr.SelectData):
+    i = evt.index if isinstance(evt.index, int) else evt.index[0]
+    if not folders or i >= len(folders):
+        return "Select a run.", None, gr.update(interactive=False), gr.update(interactive=False)
+    folder = folders[i]
+    return _run_details(folder), folder, gr.update(interactive=True), gr.update(interactive=True)
+
+
+def history_open(folder):
+    if not folder:
+        return "Select a run first."
+    return _run_details(folder) + "\n\n" + history.open_folder(folder)
+
+
+def history_load(folder):
+    """Load a past run into the Create tab's viewer and downloads."""
+    if not folder:
+        raise gr.Error("Select a run first.")
+    try:
+        run = history.load_run(folder)
+    except (OSError, ValueError) as e:
+        raise gr.Error(f"Could not load this run: {e}") from None
+    p = run["paths"]
+    status = run["meta"].get("status", "unknown")
+    info = (run["info"] or f"(no export info saved; status: {status})") + f"\nLoaded from: {folder}"
+    return (
+        run["processed"], p.get("glb"), p.get("glb"), p.get("obj"), p.get("stl"), p.get("ply"),
+        p.get("quad_obj"), info, p.get("raw"), gr.update(interactive=bool(p.get("raw"))),
+        p.get("video"), p.get("video"), folder, gr.Tabs(selected="create"),
+    )
+
+
 # ---- Remember settings (settings_store) ----
 SETTING_KEYS: list = []  # filled once the components exist (same order as their values)
 
@@ -317,209 +379,236 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
 
     banner = gr.Markdown(_banner_text(), visible=bool(_banner_text()), elem_id="setup-banner")
 
-    with gr.Tab("Create", id="create"), gr.Row():
-        with gr.Column():
-            input_mode = gr.Radio(
-                choices=[("Single image", "single"), (f"Multiple images (2-{MAX_IMAGES}, experimental)", "multi")],
-                value="single",
-                label="Input",
-            )
-            with gr.Group(visible=True) as single_group:
-                input_image = gr.Image(type="pil", image_mode="RGBA", label="Upload image")
-            with gr.Group(visible=False) as multi_group:
-                multi_images = gr.Gallery(
-                    label=f"Upload 2-{MAX_IMAGES} photos of the same object",
-                    type="pil", format="png", columns=3, height=300, interactive=True,
+    with gr.Tabs(selected="create") as tabs:
+        with gr.Tab("Create", id="create"), gr.Row():
+            with gr.Column():
+                input_mode = gr.Radio(
+                    choices=[("Single image", "single"), (f"Multiple images (2-{MAX_IMAGES}, experimental)", "multi")],
+                    value="single",
+                    label="Input",
                 )
-                multi_image_mode = gr.Dropdown(
-                    choices=[("Stochastic (default)", "stochastic"), ("Multidiffusion", "multidiffusion")],
-                    value="stochastic",
-                    label="Multi-image mode",
-                )
-                gr.Markdown(
-                    "**Experimental.** TRELLIS combines the photos without a model trained for it, so results "
-                    "vary, especially if the photos show different poses or inconsistent details. Use photos of "
-                    "the same object from different sides with the same lighting, background and distance. "
-                    "It is still AI generation: better guided, not measured.\n\n"
-                    "*Stochastic*: each sampling step uses one photo in turn, same speed as one image. "
-                    "*Multidiffusion*: every step averages all photos, usually more consistent but the two "
-                    "sampling stages take roughly N times longer for N photos."
-                )
-            input_mode.change(
-                lambda mode: (gr.update(visible=mode == "single"), gr.update(visible=mode == "multi")),
-                inputs=input_mode,
-                outputs=[single_group, multi_group],
-            )
-            remove_bg = gr.Checkbox(value=True, label="Remove background")
-            with gr.Accordion("Background removal", open=False):
-                bg_model = gr.Dropdown(
-                    choices=[(label, key) for key, (label, _) in BG_MODELS.items()],
-                    value=DEFAULT_BG_MODEL,
-                    label="Background model",
-                    info="Downloaded once on first use (to ~/.u2net). Runs on the CPU: BiRefNet lite takes "
-                    "~10 s per photo, BiRefNet full ~15-20 s, U2-Net / IS-Net under 1 s. BiRefNet needs ~6-7 GB of RAM "
-                    "while it runs (freed before TRELLIS starts).",
-                )
-                with gr.Row():
-                    clean_mask = gr.Checkbox(value=True, label="Clean up mask")
-                    remove_enclosed = gr.Checkbox(value=True, label="Remove enclosed background")
-                bg_tolerance = gr.Slider(
-                    0, 100, value=DEFAULT_TOLERANCE, step=1, label="Background colour tolerance",
-                    info="How close (RGB distance) an enclosed area must be to the backdrop colour to be removed.",
-                )
-                gr.Markdown(
-                    "*Clean up mask* makes half-transparent mask areas fully transparent or fully opaque, so no "
-                    "grey haze reaches TRELLIS. *Remove enclosed background* also clears large, smooth areas "
-                    "inside the object that match the backdrop seen at the photo's border (e.g. an open mouth "
-                    "or a handle gap). Small or detailed light parts (teeth) are kept; if a large plain part of "
-                    "your object has the backdrop's colour, switch it off. Neither applies to PNGs that already "
-                    "have a transparent background."
-                )
-                preview_btn = gr.Button("Preview cutout")
-
-            with gr.Accordion("Select object (click to keep / remove, SAM 2)", open=False):
-                gr.Markdown(
-                    "For photos where automatic removal keeps too much (e.g. the **hand holding the object**). "
-                    "Click the object to keep it; switch to *Remove* and click what should go (the hand). "
-                    "Start with one Keep click and add points only where the mask is wrong. A photo with a "
-                    "selection uses it instead of automatic background removal (Clean up mask still applies); "
-                    "photos without clicks are removed automatically. Uses SAM 2.1 Small "
-                    f"(~{SAM_DOWNLOAD_MB} MB download on first use); it is unloaded before TRELLIS runs."
-                )
-                with gr.Row():
-                    sel_photo = gr.Dropdown(choices=[], label="Photo", interactive=True, scale=1)
-                    sel_mode = gr.Radio(choices=selection_ui.MODES, value="keep", label="Click adds", scale=2)
-                sel_view = gr.Image(
-                    label="Click on the photo", type="pil", interactive=False, show_download_button=False,
-                    show_label=True,
-                )
-                with gr.Row():
-                    sel_undo = gr.Button("Undo")
-                    sel_clear = gr.Button("Clear (use automatic)")
-                sel_status = gr.Markdown("Upload a photo first.")
-                sel_refresh = gr.Button("Refresh photo list", size="sm")
-                sel_state = gr.State(None)
-                # Hidden: same as clicking the image at (x, y); for scripted use / tests.
-                sel_x = gr.Number(visible=False)
-                sel_y = gr.Number(visible=False)
-                sel_click_btn = gr.Button(visible=False)
-
-            with gr.Accordion("Generation settings", open=False):
-                # Defaults match TRELLIS-image-large's pipeline.json (25 steps,
-                # guidance 5.0), i.e. the same result as calling pipe.run()
-                # without sampler params.
-                seed = gr.Slider(0, MAX_SEED, value=42, step=1, label="Seed")
-                gr.Markdown("Stage 1: sparse structure")
-                with gr.Row():
-                    ss_steps = gr.Slider(1, 50, value=25, step=1, label="Sampling steps")
-                    ss_cfg = gr.Slider(0.0, 10.0, value=5.0, step=0.1, label="Guidance strength")
-                gr.Markdown("Stage 2: structured latent")
-                with gr.Row():
-                    slat_steps = gr.Slider(1, 50, value=25, step=1, label="Sampling steps")
-                    slat_cfg = gr.Slider(0.0, 10.0, value=5.0, step=0.1, label="Guidance strength")
-
-            with gr.Accordion("Mesh export settings", open=False):
-                simplify = gr.Slider(
-                    0.5, 0.98, value=0.95, step=0.01, label="Simplify (fraction of faces removed)",
-                    info="0.95 keeps 5% of TRELLIS's faces. Lower keeps more detail (0.5 keeps half, about 10x the "
-                         "faces of 0.95) but hole filling, UV unwrap and texture bake get slower and files bigger.",
-                )
-                texture_size = gr.Slider(512, 2048, value=1024, step=512, label="Texture size")
-                texture_mode = gr.Radio(
-                    choices=[(label, key) for key, label in TEXTURE_MODES.items()],
-                    value=DEFAULT_TEXTURE_MODE,
-                    label="Texture bake",
-                    info="Fast: one pass, seconds. Quality: TRELLIS optimisation, slower and needs "
-                    "~4 GB more VRAM. None: untextured GLB (STL printing does not use texture).",
-                )
-                target_faces = gr.Number(
-                    value=0, minimum=0, maximum=500000, precision=0,
-                    label="Target triangle count for STL/OBJ/PLY (0 = off, or 500 to 500,000)",
-                )
-                gr.Markdown(
-                    "Simplify and Texture size shape the textured GLB. The target triangle count "
-                    "then decimates the STL/OBJ/PLY further (quadric decimation); decimated OBJ/PLY "
-                    "have no texture, the GLB keeps it."
-                )
-                with gr.Row():
-                    export_quads = gr.Checkbox(value=False, label="Also export quad mesh (OBJ)")
-                    quad_faces = gr.Number(value=2000, minimum=100, precision=0, label="Target quad count")
-
-            render_video = gr.Checkbox(
-                value=False, label="Render 360° preview video",
-                info="Turntable MP4, one rotation (colour + normals; normals only with Texture bake None). "
-                "Adds about 30-50 s on an RTX 3060.",
-            )
-            video_seconds = gr.Slider(
-                4, 15, value=12, step=1, label="Video length (s)",
-                info="One slow rotation; longer videos spin slower (at most 120 frames are rendered).",
-            )
-
-            with gr.Accordion("Print size", open=True):
-                with gr.Row():
-                    target_size_mm = gr.Number(
-                        value=100, minimum=0, label="Target size (mm), 0 = keep raw size"
+                with gr.Group(visible=True) as single_group:
+                    input_image = gr.Image(type="pil", image_mode="RGBA", label="Upload image")
+                with gr.Group(visible=False) as multi_group:
+                    multi_images = gr.Gallery(
+                        label=f"Upload 2-{MAX_IMAGES} photos of the same object",
+                        type="pil", format="png", columns=3, height=300, interactive=True,
                     )
-                    size_axis = gr.Dropdown(
-                        choices=[
-                            ("Longest side", "longest"),
-                            ("Width X", "x"),
-                            ("Depth Y", "y"),
-                            ("Height Z", "z"),
-                        ],
-                        value="longest",
-                        label="Applies to",
+                    multi_image_mode = gr.Dropdown(
+                        choices=[("Stochastic (default)", "stochastic"), ("Multidiffusion", "multidiffusion")],
+                        value="stochastic",
+                        label="Multi-image mode",
                     )
-                with gr.Row():
-                    flatten = gr.Checkbox(value=False, label="Flatten base")
-                    cut_mm = gr.Number(value=1.0, minimum=0.1, label="Cut height (mm)")
-                gr.Markdown(
-                    "Flatten base slices the bottom cut height off STL/OBJ/PLY and closes it with a flat face "
-                    "at Z = 0 (size stays exact; the GLB is unchanged; flattened OBJ/PLY have no texture). Only "
-                    "the parts that cross the cut become flat, so use a cut height a bit larger than the "
-                    "unevenness of the bottom."
+                    gr.Markdown(
+                        "**Experimental.** TRELLIS combines the photos without a model trained for it, so results "
+                        "vary, especially if the photos show different poses or inconsistent details. Use photos of "
+                        "the same object from different sides with the same lighting, background and distance. "
+                        "It is still AI generation: better guided, not measured.\n\n"
+                        "*Stochastic*: each sampling step uses one photo in turn, same speed as one image. "
+                        "*Multidiffusion*: every step averages all photos, usually more consistent but the two "
+                        "sampling stages take roughly N times longer for N photos."
+                    )
+                input_mode.change(
+                    lambda mode: (gr.update(visible=mode == "single"), gr.update(visible=mode == "multi")),
+                    inputs=input_mode,
+                    outputs=[single_group, multi_group],
                 )
-                gr.Markdown(
-                    "STL/OBJ/PLY are exported Z-up in millimetres, sitting on the build plate. "
-                    "GLB follows the glTF standard: Y-up and in metres, so 100 mm is 0.1 units."
+                remove_bg = gr.Checkbox(value=True, label="Remove background")
+                with gr.Accordion("Background removal", open=False):
+                    bg_model = gr.Dropdown(
+                        choices=[(label, key) for key, (label, _) in BG_MODELS.items()],
+                        value=DEFAULT_BG_MODEL,
+                        label="Background model",
+                        info="Downloaded once on first use (to ~/.u2net). Runs on the CPU: BiRefNet lite takes "
+                        "~10 s per photo, BiRefNet full ~15-20 s, U2-Net / IS-Net under 1 s. BiRefNet needs ~6-7 GB of RAM "
+                        "while it runs (freed before TRELLIS starts).",
+                    )
+                    with gr.Row():
+                        clean_mask = gr.Checkbox(value=True, label="Clean up mask")
+                        remove_enclosed = gr.Checkbox(value=True, label="Remove enclosed background")
+                    bg_tolerance = gr.Slider(
+                        0, 100, value=DEFAULT_TOLERANCE, step=1, label="Background colour tolerance",
+                        info="How close (RGB distance) an enclosed area must be to the backdrop colour to be removed.",
+                    )
+                    gr.Markdown(
+                        "*Clean up mask* makes half-transparent mask areas fully transparent or fully opaque, so no "
+                        "grey haze reaches TRELLIS. *Remove enclosed background* also clears large, smooth areas "
+                        "inside the object that match the backdrop seen at the photo's border (e.g. an open mouth "
+                        "or a handle gap). Small or detailed light parts (teeth) are kept; if a large plain part of "
+                        "your object has the backdrop's colour, switch it off. Neither applies to PNGs that already "
+                        "have a transparent background."
+                    )
+                    preview_btn = gr.Button("Preview cutout")
+
+                with gr.Accordion("Select object (click to keep / remove, SAM 2)", open=False):
+                    gr.Markdown(
+                        "For photos where automatic removal keeps too much (e.g. the **hand holding the object**). "
+                        "Click the object to keep it; switch to *Remove* and click what should go (the hand). "
+                        "Start with one Keep click and add points only where the mask is wrong. A photo with a "
+                        "selection uses it instead of automatic background removal (Clean up mask still applies); "
+                        "photos without clicks are removed automatically. Uses SAM 2.1 Small "
+                        f"(~{SAM_DOWNLOAD_MB} MB download on first use); it is unloaded before TRELLIS runs."
+                    )
+                    with gr.Row():
+                        sel_photo = gr.Dropdown(choices=[], label="Photo", interactive=True, scale=1)
+                        sel_mode = gr.Radio(choices=selection_ui.MODES, value="keep", label="Click adds", scale=2)
+                    sel_view = gr.Image(
+                        label="Click on the photo", type="pil", interactive=False, show_download_button=False,
+                        show_label=True,
+                    )
+                    with gr.Row():
+                        sel_undo = gr.Button("Undo")
+                        sel_clear = gr.Button("Clear (use automatic)")
+                    sel_status = gr.Markdown("Upload a photo first.")
+                    sel_refresh = gr.Button("Refresh photo list", size="sm")
+                    sel_state = gr.State(None)
+                    # Hidden: same as clicking the image at (x, y); for scripted use / tests.
+                    sel_x = gr.Number(visible=False)
+                    sel_y = gr.Number(visible=False)
+                    sel_click_btn = gr.Button(visible=False)
+
+                with gr.Accordion("Generation settings", open=False):
+                    # Defaults match TRELLIS-image-large's pipeline.json (25 steps,
+                    # guidance 5.0), i.e. the same result as calling pipe.run()
+                    # without sampler params.
+                    seed = gr.Slider(0, MAX_SEED, value=42, step=1, label="Seed")
+                    gr.Markdown("Stage 1: sparse structure")
+                    with gr.Row():
+                        ss_steps = gr.Slider(1, 50, value=25, step=1, label="Sampling steps")
+                        ss_cfg = gr.Slider(0.0, 10.0, value=5.0, step=0.1, label="Guidance strength")
+                    gr.Markdown("Stage 2: structured latent")
+                    with gr.Row():
+                        slat_steps = gr.Slider(1, 50, value=25, step=1, label="Sampling steps")
+                        slat_cfg = gr.Slider(0.0, 10.0, value=5.0, step=0.1, label="Guidance strength")
+
+                with gr.Accordion("Mesh export settings", open=False):
+                    simplify = gr.Slider(0.9, 0.98, value=0.95, step=0.01, label="Simplify (fraction of faces removed)")
+                    texture_size = gr.Slider(512, 2048, value=1024, step=512, label="Texture size")
+                    texture_mode = gr.Radio(
+                        choices=[(label, key) for key, label in TEXTURE_MODES.items()],
+                        value=DEFAULT_TEXTURE_MODE,
+                        label="Texture bake",
+                        info="Fast: one pass, seconds. Quality: TRELLIS optimisation, slower and needs "
+                        "~4 GB more VRAM. None: untextured GLB (STL printing does not use texture).",
+                    )
+                    target_faces = gr.Number(
+                        value=0, minimum=0, maximum=500000, precision=0,
+                        label="Target triangle count for STL/OBJ/PLY (0 = off, or 500 to 500,000)",
+                    )
+                    gr.Markdown(
+                        "Simplify and Texture size shape the textured GLB. The target triangle count "
+                        "then decimates the STL/OBJ/PLY further (quadric decimation); decimated OBJ/PLY "
+                        "have no texture, the GLB keeps it."
+                    )
+                    with gr.Row():
+                        export_quads = gr.Checkbox(value=False, label="Also export quad mesh (OBJ)")
+                        quad_faces = gr.Number(value=2000, minimum=100, precision=0, label="Target quad count")
+
+                render_video = gr.Checkbox(
+                    value=False, label="Render 360° preview video",
+                    info="Turntable MP4, one rotation (colour + normals; normals only with Texture bake None). "
+                    "Adds about 30-50 s on an RTX 3060.",
+                )
+                video_seconds = gr.Slider(
+                    4, 15, value=12, step=1, label="Video length (s)",
+                    info="One slow rotation; longer videos spin slower (at most 120 frames are rendered).",
                 )
 
-            generate_btn = gr.Button("Generate 3D", variant="primary")
-            reexport_btn = gr.Button(
-                "Re-export with these settings (no regeneration)", interactive=False
+                with gr.Accordion("Print size", open=True):
+                    with gr.Row():
+                        target_size_mm = gr.Number(
+                            value=100, minimum=0, label="Target size (mm), 0 = keep raw size"
+                        )
+                        size_axis = gr.Dropdown(
+                            choices=[
+                                ("Longest side", "longest"),
+                                ("Width X", "x"),
+                                ("Depth Y", "y"),
+                                ("Height Z", "z"),
+                            ],
+                            value="longest",
+                            label="Applies to",
+                        )
+                    with gr.Row():
+                        flatten = gr.Checkbox(value=False, label="Flatten base")
+                        cut_mm = gr.Number(value=1.0, minimum=0.1, label="Cut height (mm)")
+                    gr.Markdown(
+                        "Flatten base slices the bottom cut height off STL/OBJ/PLY and closes it with a flat face "
+                        "at Z = 0 (size stays exact; the GLB is unchanged; flattened OBJ/PLY have no texture). Only "
+                        "the parts that cross the cut become flat, so use a cut height a bit larger than the "
+                        "unevenness of the bottom."
+                    )
+                    gr.Markdown(
+                        "STL/OBJ/PLY are exported Z-up in millimetres, sitting on the build plate. "
+                        "GLB follows the glTF standard: Y-up and in metres, so 100 mm is 0.1 units."
+                    )
+
+                with gr.Accordion("Outputs folder and run name", open=False):
+                    with gr.Row():
+                        run_name = gr.Textbox(label="Run name (optional)", placeholder="e.g. last-size-9",
+                                              max_lines=1, scale=1)
+                        save_history = gr.Checkbox(value=True, label="Save every run to the outputs folder", scale=1)
+                    output_dir = gr.Textbox(
+                        label="Outputs folder", max_lines=1,
+                        placeholder=f"empty = {history.default_output_root()}",
+                        info="Each run gets its own folder <date>_<time>_<name> with the photo(s), the processed "
+                        "input(s), all exports, the video, settings.json and log.txt. See the History tab.",
+                    )
+
+                generate_btn = gr.Button("Generate 3D", variant="primary")
+                reexport_btn = gr.Button(
+                    "Re-export with these settings (no regeneration)", interactive=False
+                )
+                with gr.Row():
+                    reset_settings_btn = gr.Button("Reset settings to defaults", size="sm", scale=0)
+                    settings_status = gr.Markdown(
+                        "Settings are remembered between sessions (saved when you generate).")
+                raw_mesh = gr.State(None)  # path of the last raw TRELLIS mesh (per session)
+                run_folder = gr.State(None)  # history folder of the shown result (re-exports go there)
+
+            with gr.Column():
+                processed_image = gr.Gallery(label="Processed input(s) (fed to TRELLIS)", columns=3, height=200)
+                model_viewer = gr.Model3D(label="3D Preview (GLB)")
+                glb_file = gr.File(label="Download GLB")
+                obj_file = gr.File(label="Download OBJ")
+                stl_file = gr.File(label="Download STL")
+                ply_file = gr.File(label="Download PLY")
+                quad_file = gr.File(label="Download quad mesh (OBJ)")
+                video_player = gr.Video(label="360° preview video", interactive=False)
+                video_file = gr.File(label="Download 360° video (MP4)")
+                info_box = gr.Textbox(label="Export info (size, triangles, timings, VRAM)", lines=6, interactive=False)
+
+        with gr.Tab("History", id="history"):
+            gr.Markdown(
+                "Every run saved to the outputs folder (newest first). Click a run, then **Load into viewer** to get "
+                "its 3D preview, downloads and video back on the Create tab (Re-export works on it too)."
             )
             with gr.Row():
-                reset_settings_btn = gr.Button("Reset settings to defaults", size="sm", scale=0)
-                settings_status = gr.Markdown(
-                    "Settings are remembered between sessions (saved when you generate).")
-            raw_mesh = gr.State(None)  # path of the last raw TRELLIS mesh (per session)
+                hist_refresh = gr.Button("Refresh", size="sm", scale=0)
+                hist_root = gr.Markdown()
+            hist_gallery = gr.Gallery(label="Past runs", columns=5, height=420, allow_preview=False,
+                                      show_label=False, object_fit="contain")
+            hist_details = gr.Markdown("Select a run.")
+            with gr.Row():
+                hist_load = gr.Button("Load into viewer", variant="primary", interactive=False)
+                hist_open = gr.Button("Open folder", interactive=False)
+            hist_runs = gr.State([])      # run folders in gallery order
+            hist_sel = gr.State(None)     # selected run folder
 
-        with gr.Column():
-            processed_image = gr.Gallery(label="Processed input(s) (fed to TRELLIS)", columns=3, height=200)
-            model_viewer = gr.Model3D(label="3D Preview (GLB)")
-            glb_file = gr.File(label="Download GLB")
-            obj_file = gr.File(label="Download OBJ")
-            stl_file = gr.File(label="Download STL")
-            ply_file = gr.File(label="Download PLY")
-            quad_file = gr.File(label="Download quad mesh (OBJ)")
-            video_player = gr.Video(label="360° preview video", interactive=False)
-            video_file = gr.File(label="Download 360° video (MP4)")
-            info_box = gr.Textbox(label="Export info (size, triangles, timings, VRAM)", lines=6, interactive=False)
-
-    with gr.Tab("Setup", id="setup"):
-        with gr.Accordion("Models", open=True):
-            gr.Markdown(
-                "All models the app uses, downloaded once (Hugging Face cache, torch hub cache and `~/.u2net`). "
-                "Downloading them here, or with `start.bat --download-models`, avoids a long silent wait on the "
-                "first generation. Other background models (BiRefNet full, IS-Net, U2-Net) download when first "
-                "chosen."
-            )
-            models_md = gr.Markdown(download_models.status_markdown(ENV_REPORT["models"]))
-            models_btn = gr.Button("Download missing models", variant="primary")
-            models_result = gr.Markdown()
-        with gr.Accordion("System check", open=True):
-            env_md = gr.Markdown(envcheck.format_report(ENV_REPORT))
-            env_btn = gr.Button("Run the check again", size="sm")
+        with gr.Tab("Setup", id="setup"):
+            with gr.Accordion("Models", open=True):
+                gr.Markdown(
+                    "All models the app uses, downloaded once (Hugging Face cache, torch hub cache and `~/.u2net`). "
+                    "Downloading them here, or with `start.bat --download-models`, avoids a long silent wait on the "
+                    "first generation. Other background models (BiRefNet full, IS-Net, U2-Net) download when first "
+                    "chosen."
+                )
+                models_md = gr.Markdown(download_models.status_markdown(ENV_REPORT["models"]))
+                models_btn = gr.Button("Download missing models", variant="primary")
+                models_result = gr.Markdown()
+            with gr.Accordion("System check", open=True):
+                env_md = gr.Markdown(envcheck.format_report(ENV_REPORT))
+                env_btn = gr.Button("Run the check again", size="sm")
     env_btn.click(run_env_check, outputs=[env_md, models_md, banner], api_name="env_check")
     models_btn.click(run_model_download, outputs=[models_md, models_result, banner], api_name="download_models")
 
@@ -531,6 +620,7 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
         "target_faces": target_faces, "export_quads": export_quads, "quad_faces": quad_faces,
         "render_video": render_video, "video_seconds": video_seconds, "target_size_mm": target_size_mm,
         "size_axis": size_axis, "flatten": flatten, "cut_mm": cut_mm,
+        "output_dir": output_dir, "save_history": save_history,
     }
     SETTING_KEYS[:] = [k for k in settings_store.KEYS if k in setting_components]
     settings_inputs = [setting_components[k] for k in SETTING_KEYS]
@@ -569,10 +659,13 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
             render_video,
             video_seconds,
             sel_state,
+            run_name,
+            output_dir,
+            save_history,
         ],
         outputs=[
             processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box,
-            raw_mesh, reexport_btn, video_player, video_file,
+            raw_mesh, reexport_btn, video_player, video_file, run_folder,
         ],
     )
 
@@ -586,7 +679,8 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
 
     reexport_btn.click(
         fn=run_reexport,
-        inputs=[raw_mesh, target_size_mm, size_axis, target_faces, export_quads, quad_faces, flatten, cut_mm],
+        inputs=[raw_mesh, target_size_mm, size_axis, target_faces, export_quads, quad_faces, flatten, cut_mm,
+                run_folder],
         outputs=[model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box],
     )
 
@@ -609,6 +703,19 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
                    api_name="sel_undo")
     sel_clear.click(selection_ui.clear, inputs=[sel_state, sel_photo], outputs=[sel_state, sel_view, sel_status],
                     api_name="sel_clear")
+
+    hist_outputs = [hist_gallery, hist_runs, hist_root, hist_details, hist_sel, hist_load, hist_open]
+    hist_refresh.click(history_list, inputs=[output_dir], outputs=hist_outputs, api_name="history_list")
+    tabs.select(history_on_tab, inputs=[output_dir], outputs=hist_outputs, api_name=False)
+    hist_gallery.select(history_select, inputs=[hist_runs], outputs=[hist_details, hist_sel, hist_load, hist_open],
+                        api_name=False)
+    hist_open.click(history_open, inputs=[hist_sel], outputs=[hist_details], api_name=False)
+    hist_load.click(
+        history_load, inputs=[hist_sel],
+        outputs=[processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box,
+                 raw_mesh, reexport_btn, video_player, video_file, run_folder, tabs],
+        api_name="history_load",
+    )
 
     gr.Markdown("*Open-source · MIT · Powered by TRELLIS · Select object: SAM 2 (Meta, Apache-2.0)*")
 
