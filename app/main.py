@@ -299,6 +299,7 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
                     sel_undo = gr.Button("Undo")
                     sel_clear = gr.Button("Clear (use automatic)")
                 sel_status = gr.Markdown("Upload a photo first.")
+                sel_refresh = gr.Button("Refresh photo list", size="sm")
                 sel_state = gr.State(None)
                 # Hidden: same as clicking the image at (x, y); for scripted use / tests.
                 sel_x = gr.Number(visible=False)
@@ -453,7 +454,11 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
     sel_outputs = [sel_state, sel_photo, sel_view, sel_status]
     sel_load_inputs = [input_mode, input_image, multi_images, sel_state]
     input_image.change(selection_ui.load, inputs=sel_load_inputs, outputs=sel_outputs, api_name="sel_load")
+    # gr.Gallery fires .upload (not .change) when photos are dropped into an empty gallery;
+    # .change covers the clear (x) button. Both, plus a manual refresh button as a fallback.
+    multi_images.upload(selection_ui.load, inputs=sel_load_inputs, outputs=sel_outputs, api_name=False)
     multi_images.change(selection_ui.load, inputs=sel_load_inputs, outputs=sel_outputs, api_name=False)
+    sel_refresh.click(selection_ui.load, inputs=sel_load_inputs, outputs=sel_outputs, api_name=False)
     input_mode.change(selection_ui.load, inputs=sel_load_inputs, outputs=sel_outputs, api_name=False)
     sel_photo.change(selection_ui.switch, inputs=[sel_state, sel_photo], outputs=[sel_view, sel_status],
                      api_name="sel_switch")

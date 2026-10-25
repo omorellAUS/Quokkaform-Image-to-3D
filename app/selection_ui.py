@@ -14,20 +14,59 @@ Coordinates in actions are original-photo pixels; the editor shows the
 working-resolution overlay (longest side <= 1024), so clicks are scaled.
 """
 
+import os
 from typing import List, Optional, Tuple
 
 import gradio as gr
 import numpy as np
+from PIL import Image
 
 from app.backend import selection as sam
 from app.backend.background import working_image
+from app.backend.model import MAX_IMAGES
 
 MODES = [("Keep (+)", "keep"), ("Remove (−)", "remove"), ("Box (2 clicks)", "box")]
 
 
+def _to_pil(item):
+    """One gallery item -> PIL image (None if it can't be read).
+
+    gradio 4.44 passes (PIL, caption) tuples for type="pil", but be lenient:
+    dicts ({"image": ...} / {"path": ...}), file paths, FileData-like objects
+    and numpy arrays are accepted too.
+    """
+    if item is None:
+        return None
+    if isinstance(item, Image.Image):
+        return item
+    if isinstance(item, (tuple, list)):
+        return _to_pil(item[0]) if item else None
+    if isinstance(item, dict):
+        for k in ("image", "path", "name", "url"):
+            if item.get(k) is not None:
+                return _to_pil(item[k])
+        return None
+    if isinstance(item, np.ndarray):
+        return Image.fromarray(item)
+    path = getattr(item, "path", None) or (item if isinstance(item, (str, os.PathLike)) else None)
+    if path is not None and os.path.isfile(str(path)):
+        try:
+            with Image.open(path) as im:
+                im.load()
+                return im.copy()
+        except OSError:
+            return None
+    return None
+
+
 def _gallery_images(multi_images):
-    """PIL images from a gr.Gallery value (items are (image, caption) pairs)."""
-    return [item[0] if isinstance(item, (tuple, list)) else item for item in (multi_images or [])]
+    """PIL images from a gr.Gallery value (unreadable items are skipped)."""
+    out = []
+    for item in multi_images or []:
+        im = _to_pil(item)
+        if im is not None:
+            out.append(im)
+    return out
 
 
 def _empty_state():
@@ -94,13 +133,28 @@ def _view(state, photo):
     sel = [str(k + 1) for k, key in enumerate(state["order"]) if state["items"][key]["mask"] is not None]
     if len(state["order"]) > 1:
         lines.append(f"Photos with a selection: {', '.join(sel) if sel else 'none'}.")
+    if len(state["order"]) > MAX_IMAGES:
+        lines.append(
+            f"**Too many photos: {len(state['order'])} uploaded, Generate uses at most {MAX_IMAGES}.** "
+            f"Clear the gallery (x) and upload your best {MAX_IMAGES}; selections you made are kept "
+            "for photos you upload again."
+        )
     return img, "\n\n".join(lines)
 
 
 def load(input_mode, input_image, multi_images, state):
-    """Rebuild the photo list after an upload; keeps selections of photos that are still there."""
-    images = _gallery_images(multi_images) if input_mode == "multi" else ([input_image] if input_image is not None else [])
-    old = (state or _empty_state())["items"]
+    """Rebuild the photo list after an upload; keeps selections of photos that are still there.
+
+    Bound to the upload and change events of both inputs, the Input radio and
+    the 'Refresh photo list' button (gr.Gallery only fires .upload, not
+    .change, when the user uploads into an empty gallery).
+    """
+    if input_mode == "multi":
+        images = _gallery_images(multi_images)
+    else:
+        single = _to_pil(input_image)
+        images = [single] if single is not None else []
+    old = dict((state or _empty_state())["items"])
     new = _empty_state()
     for im in images:
         key = sam.image_key(im)

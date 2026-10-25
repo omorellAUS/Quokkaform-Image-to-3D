@@ -142,7 +142,7 @@ Models are downloaded once to `%USERPROFILE%\.u2net` (or `U2NET_HOME`) and run o
 
 When automatic background removal keeps something that is not part of the object, typically the **hand holding it**, open **Select object (click to keep / remove, SAM 2)**:
 
-1. Upload the photo(s). The editor shows them; with several photos pick one in **Photo**.
+1. Upload the photo(s). The editor shows them; with several photos pick one in **Photo**. If the list ever stays empty after an upload, press **Refresh photo list**. With more than 6 photos all are listed with a warning, but Generate refuses them: clear the gallery (x) and upload your best 6 (selections are kept for photos you upload again).
 2. With **Keep (+)** click once on the object. The mask appears at once (kept area normal with a blue outline, the rest dimmed).
 3. Switch to **Remove (−)** and click the hand (or whatever should go). Add points only where the mask is wrong; many points can make it worse (Undo helps). **Box (2 clicks)** draws a box around the object as an extra hint.
 4. **Undo** removes the last click, **Clear** returns that photo to automatic removal.
