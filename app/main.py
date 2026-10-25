@@ -1,3 +1,4 @@
+import os
 import sys
 import traceback
 from pathlib import Path
@@ -9,7 +10,9 @@ if str(ROOT) not in sys.path:
 
 import gradio as gr
 from app import selection_ui
+from app.backend import envcheck
 from app.backend.background import BG_MODELS, DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
+from app.backend.errors import check_image, friendly_message
 from app.backend.exporter import check_target_faces
 from app.backend.model import MAX_IMAGES, MULTI_IMAGE_MODES, check_simplify, check_video_seconds
 from app.backend.selection import SAM_DOWNLOAD_MB
@@ -32,10 +35,25 @@ def _collect_images(input_mode, input_image, multi_images):
             raise gr.Error("Multiple images: upload 2 to 6 photos of the same object first.")
         if len(images) > MAX_IMAGES:
             raise gr.Error(f"Too many photos: {len(images)} uploaded, the maximum is {MAX_IMAGES}.")
-        return images
-    if input_image is None:
-        raise gr.Error("Upload an image first.")
-    return [input_image]
+        labels = [f"Photo {i}" for i in range(1, len(images) + 1)]
+    else:
+        if input_image is None:
+            raise gr.Error("Upload an image first.")
+        images, labels = [input_image], ["The image"]
+    try:
+        for im, label in zip(images, labels):
+            check_image(im, label)
+    except ValueError as e:
+        raise gr.Error(str(e)) from None
+    return images
+
+
+def _ui_error(e: BaseException, action: str, settings=None) -> gr.Error:
+    """Console traceback + plain-language gr.Error; frees what the traceback holds."""
+    traceback.print_exc()
+    message = friendly_message(e, action, settings)
+    release_exception(e)  # the traceback would keep CUDA tensors alive
+    return gr.Error(message)
 
 
 def run_pipeline(
@@ -115,12 +133,9 @@ def run_pipeline(
         )
     except Exception as e:
         # Full traceback to the console, readable message in the UI.
-        traceback.print_exc()
-        message = f"Generation failed: {e}"
-        if "out of memory" in str(e).lower():
-            message += " (GPU out of memory: try Texture bake 'Fast' or 'None', or a smaller Texture size.)"
-        release_exception(e)  # the traceback would keep CUDA tensors alive
-        raise gr.Error(message) from None
+        raise _ui_error(e, "Generation", dict(
+            texture_mode=texture_mode, texture_size=texture_size, render_video=render_video,
+            n_images=len(images), multi_image_mode=multi_image_mode)) from None
     finally:
         free_cuda()
 
@@ -167,8 +182,7 @@ def run_preview(
             selections=selection_ui.selections_for(images, sel_state),
         )
     except Exception as e:
-        traceback.print_exc()
-        raise gr.Error(f"Preview failed: {e}") from None
+        raise _ui_error(e, "Preview") from None
     return processed, "Preview only (TRELLIS not run)\n" + info
 
 
@@ -197,10 +211,7 @@ def run_reexport(
     except FileNotFoundError as e:
         raise gr.Error("The last generated mesh is gone (app restarted?): generate again.") from e
     except Exception as e:
-        traceback.print_exc()
-        message = f"Re-export failed: {e}"
-        release_exception(e)
-        raise gr.Error(message) from None
+        raise _ui_error(e, "Re-export") from None
     finally:
         free_cuda()
     return (
@@ -212,6 +223,27 @@ def run_reexport(
         paths.get("quad_obj"),
         info,
     )
+
+
+ENV_REPORT = envcheck.environment_report()
+envcheck.log_report(ENV_REPORT)
+
+
+def _banner_text() -> str:
+    """Startup problems shown above the tabs (empty = hidden)."""
+    errors = [t for level, t in ENV_REPORT["problems"] if level == "error"]
+    if not errors:
+        return ""
+    return "### ⚠️ This PC cannot generate yet\n" + "\n".join(f"- {t}" for t in errors) + (
+        "\n\nSee the **Setup** tab for details.")
+
+
+def run_env_check():
+    global ENV_REPORT
+    ENV_REPORT = envcheck.environment_report()
+    envcheck.log_report(ENV_REPORT)
+    text = _banner_text()
+    return envcheck.format_report(ENV_REPORT), gr.update(value=text, visible=bool(text))
 
 
 with gr.Blocks(title="Free Image-to-3D") as demo:
@@ -229,7 +261,9 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
         """
     )
 
-    with gr.Row():
+    banner = gr.Markdown(_banner_text(), visible=bool(_banner_text()), elem_id="setup-banner")
+
+    with gr.Tab("Create", id="create"), gr.Row():
         with gr.Column():
             input_mode = gr.Radio(
                 choices=[("Single image", "single"), (f"Multiple images (2-{MAX_IMAGES}, experimental)", "multi")],
@@ -414,6 +448,12 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
             video_file = gr.File(label="Download 360° video (MP4)")
             info_box = gr.Textbox(label="Export info (size, triangles, timings, VRAM)", lines=6, interactive=False)
 
+    with gr.Tab("Setup", id="setup"):
+        with gr.Accordion("System check", open=True):
+            env_md = gr.Markdown(envcheck.format_report(ENV_REPORT))
+            env_btn = gr.Button("Run the check again", size="sm")
+    env_btn.click(run_env_check, outputs=[env_md, banner], api_name="env_check")
+
     generate_btn.click(
         fn=run_pipeline,
         inputs=[
@@ -489,4 +529,7 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
 
 
 if __name__ == "__main__":
-    demo.launch(server_name="0.0.0.0", server_port=7860)
+    # Local only by default (the app reads and writes local folders: outputs,
+    # batch folders). IMG3D_HOST=0.0.0.0 makes it reachable from the network.
+    demo.launch(server_name=os.environ.get("IMG3D_HOST", "127.0.0.1"),
+                server_port=int(os.environ.get("IMG3D_PORT", "7860")))

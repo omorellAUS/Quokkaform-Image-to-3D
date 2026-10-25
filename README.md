@@ -217,6 +217,23 @@ Watch the console: every stage prints `[stage] name ...` when it starts and its 
 - The usual culprit on 12 GB cards is **Texture bake: Quality**, which keeps about 4 GB of per-view buffers on the GPU for 2500 optimisation steps. Use **Fast** or **None**, or a smaller texture size.
 - To get a quick "out of memory" error instead of a crawl, set *NVIDIA Control Panel > Manage 3D settings > CUDA - Sysmem Fallback Policy* to *Prefer No Sysmem Fallback* (globally or for the venv's `python.exe`).
 
+## Error messages and the system check
+
+Errors are shown in plain language with what to do next (the full technical traceback still goes to the console window):
+
+| Problem | What the app tells you |
+|---------|------------------------|
+| GPU out of memory | Which settings to lower, based on what you used (Texture bake Fast/None, Texture size 1024/512, untick the 360° video, fewer photos / Stochastic), and to close other GPU programs |
+| No NVIDIA GPU / CUDA not available / CPU-only PyTorch | That an NVIDIA card with a current driver is needed, or to run `start.bat --reinstall` |
+| Driver too old | Install NVIDIA driver 551.61 or newer (CUDA 12.4) |
+| GPU too old for flash-attn | Set `ATTN_BACKEND=xformers` |
+| Model download failed or was interrupted | Check the connection and retry (finished files are kept), or run `start.bat --download-models` |
+| Damaged model file | Repair with `start.bat --download-models` |
+| Bad image (not an image, under 64 px, nothing left after background removal) | Use a normal JPG/PNG, try another background model or Select object |
+| System RAM or disk full | What to close / free |
+
+At startup the app checks the PC (GPU, VRAM, NVIDIA driver, PyTorch/CUDA build, Python, RAM, free disk for the models) and prints the result in the console (`[env]` lines). The **Setup** tab shows it (**System check**, with a button to run it again), and if something stops generation from working at all (no GPU, CPU-only PyTorch, driver too old) a red banner at the top says so straight away.
+
 ## Notes
 
 - TripoSR (alpha) is single-image only and relatively fast/low-VRAM.

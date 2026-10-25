@@ -23,6 +23,7 @@ from PIL import Image
 
 from app.backend import selection as sam
 from app.backend.background import working_image
+from app.backend.errors import friendly_message
 from app.backend.model import MAX_IMAGES
 
 MODES = [("Keep (+)", "keep"), ("Remove (−)", "remove"), ("Box (2 clicks)", "box")]
@@ -97,6 +98,11 @@ def _recompute(item) -> None:
         raise gr.Error(
             f"SAM 2 is not installed ({e}). Close the app and run start.bat again to install it."
         ) from None
+    except Exception as e:  # e.g. the first-use SAM 2 download failed
+        import traceback
+
+        traceback.print_exc()
+        raise gr.Error(friendly_message(e, "Select object")) from None
 
 
 def _photo_index(state, photo) -> int:

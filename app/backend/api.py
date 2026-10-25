@@ -14,6 +14,7 @@ from PIL import Image
 from starlette.background import BackgroundTask
 
 from .background import BG_MODELS, DEFAULT_BG_MODEL, DEFAULT_TOLERANCE
+from .errors import check_image, friendly_message
 from .exporter import SIZE_AXES, check_target_faces
 from .model import MAX_IMAGES, MULTI_IMAGE_MODES
 from .processor import process_image
@@ -128,6 +129,7 @@ def generate(
     for upload in uploads:
         try:
             images.append(Image.open(io.BytesIO(upload.file.read())).convert("RGBA"))
+            check_image(images[-1], f"Image '{upload.filename}'")
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Invalid image '{upload.filename}': {e}") from e
 
@@ -166,7 +168,8 @@ def generate(
         )
     except Exception as e:
         traceback.print_exc()
-        detail = f"Generation failed: {e}"
+        detail = friendly_message(e, "Generation", dict(texture_mode=texture_mode, n_images=len(images),
+                                                        multi_image_mode=multi_image_mode))
         release_exception(e)  # the traceback would keep CUDA tensors alive
         raise HTTPException(status_code=500, detail=detail) from None
     finally:
