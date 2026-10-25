@@ -6,6 +6,7 @@ import os
 import shutil
 import tempfile
 import traceback
+from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -15,8 +16,8 @@ from PIL import Image
 from . import background, selection as sam
 from .background import DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from .exporter import export_meshes
-from .model import MAX_IMAGES, VIDEO_SECONDS, check_video_seconds, generate_trellis_mesh
-from .runtime import StageTimer
+from .model import MAX_IMAGES, VIDEO_SECONDS, TurntableJob, check_video_seconds, generate_trellis_mesh
+from .runtime import StageTimer, free_cuda
 
 
 def _has_transparency(image: Image.Image) -> bool:
@@ -220,10 +221,11 @@ def generate_mesh(
     multi_image_mode: str = "stochastic",
     video_path: Optional[str] = None,
     video_seconds: float = VIDEO_SECONDS,
+    video_job: Optional[TurntableJob] = None,
 ) -> trimesh.Trimesh:
     """Run TRELLIS on already preprocessed image(s) and clean up the mesh.
 
-    video_path: optional 360-degree turntable MP4 (see generate_trellis_mesh).
+    video_path / video_job: optional 360-degree turntable MP4 (see generate_trellis_mesh).
     """
     timer = timer or StageTimer()
     mesh = generate_trellis_mesh(
@@ -239,6 +241,7 @@ def generate_mesh(
         multi_image_mode=multi_image_mode,
         video_path=video_path,
         video_seconds=video_seconds,
+        video_job=video_job,
     )
 
     with timer.stage("Clean-up", 0.88, kind="cpu"):
@@ -255,6 +258,164 @@ def generate_mesh(
 
         mesh.fix_normals()
     return mesh
+
+
+@dataclass
+class RunResult:
+    """One generation, before (and after) its optional 360° video.
+
+    run_generation() fills everything but the video; finish_video() then
+    renders it, so the UI can hand out the meshes first.
+    """
+    processed: List[Image.Image]
+    paths: dict
+    info: str                       # input notes + export info + timings (without the video)
+    raw_path: str
+    timer: StageTimer
+    single: bool = True             # one image given (not a list)
+    video_job: Optional[TurntableJob] = None
+    video_seconds: float = VIDEO_SECONDS
+    video_info: str = ""           # filled by finish_video
+    extra: dict = field(default_factory=dict)
+
+    @property
+    def processed_out(self):
+        return self.processed[0] if self.single else self.processed
+
+    @property
+    def full_info(self) -> str:
+        return self.info + (("\n" + self.video_info) if self.video_info else "")
+
+
+def run_generation(
+    input_image: Union[Image.Image, Sequence[Image.Image]],
+    remove_bg: bool = True,
+    formats: Tuple[str, ...] = ("glb", "obj", "stl", "ply"),
+    seed: int = 42,
+    simplify: float = 0.95,
+    texture_size: int = 1024,
+    sparse_structure_sampler_params: Optional[dict] = None,
+    slat_sampler_params: Optional[dict] = None,
+    target_size_mm: Optional[float] = 100.0,
+    size_axis: str = "longest",
+    target_faces: Optional[int] = 0,
+    quad_faces: Optional[int] = 0,
+    progress: Optional[Callable] = None,
+    texture_mode: str = "fast",
+    flatten: bool = False,
+    cut_mm: Optional[float] = 1.0,
+    multi_image_mode: str = "stochastic",
+    bg_model: str = DEFAULT_BG_MODEL,
+    clean_mask: bool = True,
+    remove_enclosed: bool = True,
+    bg_tolerance: float = DEFAULT_TOLERANCE,
+    render_video: bool = False,
+    selections: Optional[Sequence[Optional[dict]]] = None,
+    video_seconds: float = VIDEO_SECONDS,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> RunResult:
+    """Preprocess, TRELLIS, exports; the 360° video (if asked for) is left
+    pending in result.video_job for finish_video(). See generate_and_export.
+
+    should_stop: optional callable checked at every stage start; True
+    raises runtime.Cancelled (batch cancel).
+    """
+    bg_model = check_bg_model(bg_model)
+    bg_tolerance = check_tolerance(bg_tolerance)
+    video_seconds = check_video_seconds(video_seconds)
+    images = [input_image] if isinstance(input_image, Image.Image) else list(input_image)
+    if not 1 <= len(images) <= MAX_IMAGES:
+        raise ValueError(f"Use 1 to {MAX_IMAGES} images, got {len(images)}.")
+    sels = _selections_for(images, selections)
+    sam.release()
+    timer = StageTimer(progress, should_stop=should_stop)
+    label = "Preprocess" if len(images) == 1 else f"Preprocess ({len(images)} images)"
+    with timer.stage(label, 0.0, kind="cpu"):
+        results = [
+            preprocess_with_note(im, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance, sel)
+            for im, sel in zip(images, sels)
+        ]
+        sam.release()
+        # Free the background model's RAM (~6 GB for BiRefNet on the CPU)
+        # before TRELLIS runs; it reloads in a few seconds next time.
+        background.release_session()
+    processed = [r[0] for r in results]
+    notes = [r[1] for r in results]
+    job = None
+    if render_video:
+        job = TurntableJob(os.path.join(tempfile.mkdtemp(prefix="video_"), "turntable.mp4"), video_seconds)
+    try:
+        mesh = generate_mesh(
+            processed if len(processed) > 1 else processed[0],
+            seed=seed,
+            simplify=simplify,
+            texture_size=texture_size,
+            sparse_structure_sampler_params=sparse_structure_sampler_params,
+            slat_sampler_params=slat_sampler_params,
+            timer=timer,
+            texture_mode=texture_mode,
+            multi_image_mode=multi_image_mode,
+            video_job=job,
+            video_seconds=video_seconds,
+        )
+        with timer.stage("Exports", 0.92, kind="cpu"):
+            raw_path = save_raw_mesh(mesh)
+            paths, info = export_meshes(
+                mesh,
+                list(formats),
+                target_size_mm=target_size_mm,
+                size_axis=size_axis,
+                target_faces=target_faces,
+                quad_faces=quad_faces,
+                flatten=flatten,
+                cut_mm=cut_mm,
+            )
+        mesh = None
+    except BaseException:
+        if job is not None:
+            job.discard()
+        raise
+    if len(images) > 1:
+        notes = [f"Input: {len(images)} images, multi-image mode '{multi_image_mode}' (experimental)"] + [
+            f"Image {i}: {n}" for i, n in enumerate(notes, 1)
+        ]
+    info = "\n".join(notes) + "\n" + info + "\n" + timer.summary()
+    return RunResult(
+        processed=processed, paths=paths, info=info, raw_path=raw_path, timer=timer,
+        single=isinstance(input_image, Image.Image), video_job=job, video_seconds=video_seconds,
+    )
+
+
+def finish_video(result: RunResult, progress: Optional[Callable] = None,
+                 should_stop: Optional[Callable[[], bool]] = None) -> Optional[str]:
+    """Render the pending 360° video of run_generation(); its path or None.
+
+    Sets result.video_info (shown under the export info) and
+    result.paths['video'] when written. Never raises for a video problem.
+    """
+    job = result.video_job
+    if job is None:
+        return None
+    result.video_job = None
+    timer = StageTimer(progress, should_stop=None)
+    notes: List[str] = []
+    try:
+        with timer.stage("Render 360° video", 0.95):
+            ok = job.render(notes, should_stop=should_stop)
+    finally:
+        job.discard()
+        free_cuda()
+    lines = []
+    if ok and os.path.isfile(job.video_path):
+        result.paths["video"] = job.video_path
+        lines.append(f"360° preview video: turntable.mp4 ({result.video_seconds:g} s, one rotation)")
+    else:
+        lines.append("WARNING: no 360° preview video (see the notes below / the console); the model is fine.")
+    name, dt, _ = timer.stages[-1]
+    lines.append(f"Timings: {name} {dt:.1f} s")
+    lines += [f"Note: {n}" for n in notes]
+    result.video_info = "\n".join(lines)
+    return result.paths.get("video")
 
 
 def generate_and_export(
@@ -297,75 +458,29 @@ def generate_and_export(
 
     bg_model / clean_mask / remove_enclosed / bg_tolerance: see
     preprocess_with_note. render_video=True adds paths['video'], a
-    360-degree turntable MP4 rendered right after decoding (missing if the
-    render failed; the info text then says so). selections: per-image
-    Select-object (SAM 2) masks or prompts, see preprocess_with_note.
+    360-degree turntable MP4 rendered AFTER the meshes are exported
+    (missing if the render failed or ran out of time; the info text then
+    says so). selections: per-image Select-object (SAM 2) masks or
+    prompts, see preprocess_with_note.
+
+    One-call form of run_generation() + finish_video(); the UI uses those
+    two directly so the downloads appear before the video is rendered.
 
     VRAM order: SAM 2 (used by the selection UI) is unloaded before
     anything else, and again after preprocessing (API prompts load it),
     so it is never on the GPU while TRELLIS loads or runs.
     """
-    bg_model = check_bg_model(bg_model)
-    bg_tolerance = check_tolerance(bg_tolerance)
-    video_seconds = check_video_seconds(video_seconds)
-    images = [input_image] if isinstance(input_image, Image.Image) else list(input_image)
-    if not 1 <= len(images) <= MAX_IMAGES:
-        raise ValueError(f"Use 1 to {MAX_IMAGES} images, got {len(images)}.")
-    sels = _selections_for(images, selections)
-    sam.release()
-    timer = StageTimer(progress)
-    label = "Preprocess" if len(images) == 1 else f"Preprocess ({len(images)} images)"
-    with timer.stage(label, 0.0, kind="cpu"):
-        results = [
-            preprocess_with_note(im, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance, sel)
-            for im, sel in zip(images, sels)
-        ]
-        sam.release()
-        # Free the background model's RAM (~6 GB for BiRefNet on the CPU)
-        # before TRELLIS runs; it reloads in a few seconds next time.
-        background.release_session()
-    processed = [r[0] for r in results]
-    notes = [r[1] for r in results]
-    video_path = os.path.join(tempfile.mkdtemp(prefix="video_"), "turntable.mp4") if render_video else None
-    mesh = generate_mesh(
-        processed if len(processed) > 1 else processed[0],
-        seed=seed,
-        simplify=simplify,
-        texture_size=texture_size,
-        sparse_structure_sampler_params=sparse_structure_sampler_params,
-        slat_sampler_params=slat_sampler_params,
-        timer=timer,
-        texture_mode=texture_mode,
-        multi_image_mode=multi_image_mode,
-        video_path=video_path,
-        video_seconds=video_seconds,
+    result = run_generation(
+        input_image, remove_bg=remove_bg, formats=formats, seed=seed, simplify=simplify,
+        texture_size=texture_size, sparse_structure_sampler_params=sparse_structure_sampler_params,
+        slat_sampler_params=slat_sampler_params, target_size_mm=target_size_mm, size_axis=size_axis,
+        target_faces=target_faces, quad_faces=quad_faces, progress=progress, texture_mode=texture_mode,
+        flatten=flatten, cut_mm=cut_mm, multi_image_mode=multi_image_mode, bg_model=bg_model,
+        clean_mask=clean_mask, remove_enclosed=remove_enclosed, bg_tolerance=bg_tolerance,
+        render_video=render_video, selections=selections, video_seconds=video_seconds,
     )
-    with timer.stage("Exports", 0.92, kind="cpu"):
-        raw_path = save_raw_mesh(mesh)
-        paths, info = export_meshes(
-            mesh,
-            list(formats),
-            target_size_mm=target_size_mm,
-            size_axis=size_axis,
-            target_faces=target_faces,
-            quad_faces=quad_faces,
-            flatten=flatten,
-            cut_mm=cut_mm,
-        )
-    if video_path:
-        if os.path.isfile(video_path):
-            paths["video"] = video_path
-            info += f"\n360° preview video: turntable.mp4 ({video_seconds:g} s, one rotation)"
-        else:
-            info += "\nWARNING: no 360° preview video (see the notes below / the console); the model is fine."
-    if len(images) > 1:
-        notes = [f"Input: {len(images)} images, multi-image mode '{multi_image_mode}' (experimental)"] + [
-            f"Image {i}: {n}" for i, n in enumerate(notes, 1)
-        ]
-    info = "\n".join(notes) + "\n" + info
-    if isinstance(input_image, Image.Image):
-        processed = processed[0]
-    return processed, paths, info + "\n" + timer.summary(), raw_path
+    finish_video(result, progress)
+    return result.processed_out, result.paths, result.full_info, result.raw_path
 
 
 def save_raw_mesh(mesh: trimesh.Trimesh) -> str:

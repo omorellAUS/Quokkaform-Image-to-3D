@@ -110,17 +110,24 @@ def _gb(n_bytes: float) -> str:
     return f"{n_bytes / 1024 ** 3:.1f} GB"
 
 
+class Cancelled(Exception):
+    """The user cancelled (batch mode); raised at the next stage boundary."""
+
+
 class StageTimer:
     """Times named stages, logs them to the console and reports progress.
 
     progress: optional callable(fraction or None, description), e.g. a
     wrapper around gr.Progress. A watchdog thread prints a warning every
     warn_after seconds while a stage is still running; it never interrupts
-    the stage.
+    the stage. should_stop: optional callable; when it returns True a new
+    stage raises Cancelled instead of starting.
     """
 
     def __init__(self, progress: Optional[Callable] = None,
-                 warn_after: Optional[float] = None, log: Callable = print):
+                 warn_after: Optional[float] = None, log: Callable = print,
+                 should_stop: Optional[Callable[[], bool]] = None):
+        self.should_stop = should_stop
         self.progress = progress
         self.warn_after = STAGE_WARN_SECONDS if warn_after is None else warn_after
         self.log = log
@@ -139,6 +146,8 @@ class StageTimer:
     def stage(self, name: str, fraction: Optional[float] = None, kind: str = "gpu"):
         """kind: 'gpu' (default) or 'cpu' (CPU work, downloads, file I/O); picks the
         watchdog hint so a slow CPU stage is not blamed on VRAM."""
+        if self.should_stop is not None and self.should_stop():
+            raise Cancelled(f"Cancelled before '{name}'.")
         if self.progress is not None:
             try:
                 self.progress(fraction, name)

@@ -13,7 +13,7 @@ from app.backend.background import BG_MODELS, DEFAULT_BG_MODEL, DEFAULT_TOLERANC
 from app.backend.exporter import check_target_faces
 from app.backend.model import MAX_IMAGES, MULTI_IMAGE_MODES, check_simplify, check_video_seconds
 from app.backend.selection import SAM_DOWNLOAD_MB
-from app.backend.processor import check_tolerance, export_from_raw, generate_and_export, preview_cutout
+from app.backend.processor import check_tolerance, export_from_raw, finish_video, preview_cutout, run_generation
 from app.backend.runtime import free_cuda, release_exception
 from app.backend.texturing import DEFAULT_TEXTURE_MODE, TEXTURE_MODES, check_texture_mode
 
@@ -82,7 +82,7 @@ def run_pipeline(
         raise gr.Error(str(e)) from e
 
     try:
-        processed, paths, info, raw_path = generate_and_export(
+        result = run_generation(
             images,
             multi_image_mode=multi_image_mode,
             remove_bg=remove_bg,
@@ -124,20 +124,29 @@ def run_pipeline(
     finally:
         free_cuda()
 
-    return (
-        processed,                  # Image(s) fed to TRELLIS (gallery)
-        paths.get("glb"),           # 3D Preview
-        paths.get("glb"),           # Download GLB
-        paths.get("obj"),           # Download OBJ
-        paths.get("stl"),           # Download STL
-        paths.get("ply"),           # Download PLY
-        paths.get("quad_obj"),      # Download quad OBJ (optional)
-        info,                       # Final size / triangle counts
-        raw_path,                   # Raw mesh kept for re-export
-        gr.update(interactive=True),  # Enable the re-export button
-        paths.get("video"),         # 360° preview video (player)
-        paths.get("video"),         # 360° preview video (download)
-    )
+    def outputs(video, info):
+        return (
+            result.processed,           # Image(s) fed to TRELLIS (gallery)
+            result.paths.get("glb"),    # 3D Preview
+            result.paths.get("glb"),    # Download GLB
+            result.paths.get("obj"),    # Download OBJ
+            result.paths.get("stl"),    # Download STL
+            result.paths.get("ply"),    # Download PLY
+            result.paths.get("quad_obj"),  # Download quad OBJ (optional)
+            info,                       # Final size / triangle counts
+            result.raw_path,            # Raw mesh kept for re-export
+            gr.update(interactive=True),  # Enable the re-export button
+            video,                      # 360° preview video (player)
+            video,                      # 360° preview video (download)
+        )
+
+    if result.video_job is None:
+        yield outputs(None, result.full_info)
+        return
+    # Meshes first: the downloads are usable while the video renders.
+    yield outputs(None, result.info + "\n360° preview video: rendering ... (the downloads above are ready)")
+    video = finish_video(result, progress=lambda frac, desc: progress(frac, desc=desc))
+    yield outputs(video, result.full_info)
 
 
 def run_preview(

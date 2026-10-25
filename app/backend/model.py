@@ -97,7 +97,8 @@ VIDEO_SECONDS_RANGE = (4.0, 15.0)
 VIDEO_MAX_FRAMES = 120
 VIDEO_MIN_FRAMES = 60
 VIDEO_RESOLUTION = 512
-VIDEO_CHUNK = 10                    # frames per render call; CUDA cache emptied in between
+VIDEO_CHUNK = 10                    # most frames per render call; CUDA cache emptied in between
+VIDEO_CHUNK_SECONDS = 2.0           # ...and fewer if a chunk would take longer (time-limit checks)
 VIDEO_FULL_FREE_GB = 2.5            # below this much free VRAM: offload TRELLIS models, then reduce
 VIDEO_LOW_FREE_GB = 1.0             # below this: normals only, 256 px
 VIDEO_TIME_CAP_S = float(os.environ.get("IMG3D_VIDEO_TIMEOUT", "90"))
@@ -138,33 +139,86 @@ def video_plan(free_bytes: Optional[int], has_gaussian: bool, seconds: float = V
     return plan
 
 
+def _smaller_plans(plan: dict, seconds: float) -> list:
+    """Cheaper fallbacks for a plan that would not finish in time, best first."""
+    out = []
+    for res, frames, colour in (
+        (384, max(30, plan["frames"] // 2), plan["colour"]),
+        (256, max(30, plan["frames"] // 2), False),
+        (256, 30, False),
+    ):
+        if res <= plan["resolution"] and frames <= plan["frames"] and (colour, res, frames) != (
+                plan["colour"], plan["resolution"], plan["frames"]):
+            out.append(dict(resolution=res, frames=frames, colour=colour, reduced=True, fps=frames / seconds))
+    return out
+
+
+def _plan_cost(plan: dict, per_frame: dict, measured_res: int) -> float:
+    """Seconds to render a plan, from the measured seconds per frame per pass."""
+    scale = (plan["resolution"] / measured_res) ** 2
+    keys = ["normal"] + (["color"] if plan["colour"] else [])
+    return sum(plan["frames"] * per_frame[k] * scale for k in keys)
+
+
+def to_device(obj, device):
+    """Move every tensor attribute of a TRELLIS result (MeshExtractResult,
+    Gaussian) to `device` in place; returns obj. None passes through."""
+    if obj is None:
+        return None
+    for k, v in list(vars(obj).items()):
+        if isinstance(v, torch.Tensor):
+            setattr(obj, k, v.to(device))
+    if isinstance(getattr(obj, "device", None), (str, torch.device)):
+        obj.device = device
+    return obj
+
+
+class VideoAbandoned(Exception):
+    pass
+
+
 def render_turntable(mesh_result, gaussian, video_path: str, notes: Optional[list] = None,
-                     time_cap: Optional[float] = None, seconds: float = VIDEO_SECONDS) -> bool:
+                     time_cap: Optional[float] = None, seconds: float = VIDEO_SECONDS,
+                     should_stop=None) -> bool:
     """Write a 360-degree turntable MP4 of the decoded TRELLIS result; True if written.
 
     Full plan: colour (Gaussians) left, mesh normals right, 1024 x 512,
     one rotation lasting `seconds` (default 12 s = 120 frames at 10 fps,
     see video_plan); texture mode none (no Gaussians decoded): normals
-    only. Before rendering the CUDA cache is emptied; with less than
-    VIDEO_FULL_FREE_GB free the TRELLIS models are moved to system RAM, and
-    if VRAM is still short the video is reduced (video_plan). Frames are
-    rendered VIDEO_CHUNK at a time with the cache emptied in between. If
-    the elapsed time passes time_cap, or the projected total exceeds 1.5x
-    the cap, the video is abandoned; generation carries on. Reasons go to
-    notes (shown in the info box).
+    only.
+
+    VRAM / time guard (the video must never hang a generation):
+    1. The CUDA cache is emptied; with less than VIDEO_FULL_FREE_GB free
+       the cached TRELLIS models are moved to system RAM, and if VRAM is
+       still short the plan is reduced (video_plan).
+    2. Probe: the first two frames of each pass are rendered on their own
+       and timed. If the plan would not finish within the time cap
+       (IMG3D_VIDEO_TIMEOUT, 90 s) it is reduced further (fewer frames,
+       384/256 px, normals only); if even the smallest plan would not fit,
+       the video is skipped straight away.
+    3. Frames are rendered in chunks of at most VIDEO_CHUNK frames and at
+       most ~VIDEO_CHUNK_SECONDS each, with the cache emptied in between;
+       after every chunk the clock is checked and the video abandoned as
+       soon as the cap is passed or the projection says it will be. The
+       chunk size follows the latest measured speed, so a GPU that starts
+       spilling mid-video is caught within a few seconds. A single CUDA
+       call cannot be interrupted, so the cap can be exceeded by at most
+       one chunk (about 2 s at the measured speed).
+    should_stop: optional callable; True abandons the video (batch cancel).
+    Reasons go to notes (shown in the info box).
     """
     import imageio
-    import torch
     from trellis.utils import render_utils as ru
 
     notes = notes if notes is not None else []
     cap = VIDEO_TIME_CAP_S if time_cap is None else time_cap
+    t0 = time.perf_counter()
     free_cuda()
     free = free_vram_bytes()
     if free is not None and free < VIDEO_FULL_FREE_GB * 1024 ** 3 and offload_pipeline():
         before, free = free, free_vram_bytes()
         notes.append(
-            f"360° video: only {before / 1024 ** 3:.1f} GB VRAM free after decoding, so the TRELLIS models were "
+            f"360° video: only {before / 1024 ** 3:.1f} GB VRAM free, so the TRELLIS models were "
             f"moved to system RAM ({free / 1024 ** 3:.1f} GB free now); they move back for the next generation."
         )
     plan = video_plan(free, gaussian is not None, seconds)
@@ -173,37 +227,163 @@ def render_turntable(mesh_result, gaussian, video_path: str, notes: Optional[lis
             f"360° video reduced to {plan['resolution']} px, {plan['frames']} frames"
             f"{'' if plan['colour'] else ', normals only'} ({free / 1024 ** 3:.1f} GB VRAM free)."
         )
-    n, res = plan["frames"], plan["resolution"]
-    yaws = torch.linspace(0, 2 * 3.1415, n).tolist()
-    pitch = (0.25 + 0.5 * torch.sin(torch.linspace(0, 2 * 3.1415, n))).tolist()
-    extr, intr = ru.yaw_pitch_r_fov_to_extrinsics_intrinsics(yaws, pitch, 2, 40)
-    passes = [("normal", mesh_result)] + ([("color", gaussian)] if plan["colour"] else [])
-    total, done, t0 = n * len(passes), 0, time.perf_counter()
-    rendered = {}
-    for key, sample in passes:
-        frames = []
-        for i in range(0, n, VIDEO_CHUNK):
-            out = ru.render_frames(sample, extr[i:i + VIDEO_CHUNK], intr[i:i + VIDEO_CHUNK],
-                                   {"resolution": res, "bg_color": (0, 0, 0)}, verbose=False)
-            frames += out[key]
-            done += len(out[key])
-            out = None
-            free_cuda()
-            elapsed = time.perf_counter() - t0
-            projected = elapsed / done * total
-            if elapsed > cap or (done >= 2 * VIDEO_CHUNK and done < total and projected > 1.5 * cap):
-                notes.append(
-                    f"360° video abandoned after {elapsed:.0f} s ({done}/{total} frames, projected {projected:.0f} s, "
-                    f"time limit {cap:.0f} s; IMG3D_VIDEO_TIMEOUT changes it). The model itself is not affected."
+    samples = {"normal": mesh_result, "color": gaussian}
+
+    def cameras(n):
+        yaws = torch.linspace(0, 2 * 3.1415, n).tolist()
+        pitch = (0.25 + 0.5 * torch.sin(torch.linspace(0, 2 * 3.1415, n))).tolist()
+        return ru.yaw_pitch_r_fov_to_extrinsics_intrinsics(yaws, pitch, 2, 40)
+
+    timing = {"render": 0.0, "free": 0.0}
+
+    def render(key, extr, intr, res):
+        t = time.perf_counter()
+        out = ru.render_frames(samples[key], extr, intr, {"resolution": res, "bg_color": (0, 0, 0)}, verbose=False)
+        frames = out[key]
+        out = None
+        t1 = time.perf_counter()
+        free_cuda()
+        timing["render"], timing["free"] = t1 - t, time.perf_counter() - t1
+        return frames
+
+    def check(done, total):
+        elapsed = time.perf_counter() - t0
+        if should_stop is not None and should_stop():
+            raise VideoAbandoned(f"360° video cancelled after {elapsed:.0f} s.")
+        projected = elapsed / max(done, 1) * total if done else elapsed
+        if elapsed > cap or (done >= 2 * VIDEO_CHUNK and done < total and projected > 1.5 * cap):
+            raise VideoAbandoned(
+                f"360° video abandoned after {elapsed:.0f} s ({done}/{total} frames, projected {projected:.0f} s, "
+                f"time limit {cap:.0f} s; IMG3D_VIDEO_TIMEOUT changes it). The model itself is not affected."
+            )
+
+    try:
+        # ---- probe: frame 0 (warm-up) and frame 1 (timed) of each pass ----
+        passes = ["normal"] + (["color"] if plan["colour"] else [])
+        extr, intr = cameras(plan["frames"])
+        rendered = {k: [] for k in passes}
+        per_frame = {}
+        for key in passes:
+            rendered[key] += render(key, extr[:1], intr[:1], plan["resolution"])
+            check(0, 1)
+            t = time.perf_counter()
+            rendered[key] += render(key, extr[1:2], intr[1:2], plan["resolution"])
+            per_frame[key] = timing["render"]
+            check(0, 1)
+        per_frame.setdefault("color", per_frame["normal"])
+        overhead = timing["free"]  # cache clean-up after every chunk
+        remaining = cap - (time.perf_counter() - t0)
+        measured_res = plan["resolution"]
+
+        def cost_of(p):
+            chunks = -(-p["frames"] // VIDEO_CHUNK) * (2 if p["colour"] else 1)
+            return _plan_cost(p, per_frame, measured_res) + chunks * overhead
+
+        cost = cost_of(plan)
+        if cost > 0.85 * remaining:
+            smaller = [p for p in _smaller_plans(plan, seconds) if cost_of(p) <= 0.85 * remaining]
+            if not smaller:
+                raise VideoAbandoned(
+                    f"360° video abandoned after a test frame: rendering it would take about {cost:.0f} s at the "
+                    f"measured speed "
+                    f"({per_frame['normal']:.2f} s per frame), more than the {cap:.0f} s time limit "
+                    "(the GPU is probably short of VRAM). The model itself is not affected."
                 )
-                return False
-        rendered[key] = frames
-    if "color" in rendered:
+            new = smaller[0]
+            notes.append(
+                f"360° video reduced to {new['resolution']} px, {new['frames']} frames"
+                f"{'' if new['colour'] else ', normals only'} to fit the {cap:.0f} s time limit "
+                f"(full plan estimated at {cost:.0f} s)."
+            )
+            plan, passes = new, ["normal"] + (["color"] if new["colour"] else [])
+            extr, intr = cameras(plan["frames"])
+            rendered = {k: [] for k in passes}
+        n, res = plan["frames"], plan["resolution"]
+        total = n * len(passes)
+        done = sum(len(v) for v in rendered.values())
+        for key in passes:
+            # Chunk size follows the latest measured speed (and starts small,
+            # doubling), so a GPU that slows down mid-video (VRAM spill) is
+            # noticed within about VIDEO_CHUNK_SECONDS.
+            speed, step = per_frame[key], 1
+            i = len(rendered[key])
+            while i < n:
+                step = max(1, min(VIDEO_CHUNK, 2 * step, int(VIDEO_CHUNK_SECONDS / max(speed, 1e-3))))
+                frames = render(key, extr[i:i + step], intr[i:i + step], res)
+                rendered[key] += frames
+                i += len(frames) or step
+                done += len(frames)
+                speed = timing["render"] / max(len(frames), 1)
+                check(done, total)
+    except VideoAbandoned as e:
+        notes.append(str(e))
+        print(f"WARNING: {e}", flush=True)
+        return False
+    finally:
+        free_cuda()
+    if "color" in passes:
         frames = [np.concatenate([c, m], axis=1) for c, m in zip(rendered["color"], rendered["normal"])]
     else:
         frames = rendered["normal"]
     imageio.mimsave(video_path, frames, fps=plan["fps"])
     return True
+
+
+class TurntableJob:
+    """A 360° video rendered AFTER the meshes have been exported.
+
+    generate_trellis_mesh() captures the decoded mesh and Gaussians into
+    system RAM (capture_*), so neither holds VRAM during hole filling and
+    texture baking; render() moves them back to the GPU, renders the
+    turntable (render_turntable: VRAM check, probe, time cap) and drops
+    them again whatever happens.
+    """
+
+    def __init__(self, video_path: str, seconds: float = VIDEO_SECONDS):
+        self.video_path = video_path
+        self.seconds = check_video_seconds(seconds)
+        self.mesh = None
+        self.gaussian = None
+        self.notes: list = []
+
+    @property
+    def ready(self) -> bool:
+        return self.mesh is not None
+
+    def capture_mesh(self, mesh_result):
+        self.mesh = to_device(mesh_result, "cpu")
+        return self.mesh
+
+    def capture_gaussian(self, gaussian):
+        self.gaussian = to_device(gaussian, "cpu")
+
+    def discard(self) -> None:
+        self.mesh = self.gaussian = None
+
+    def render(self, notes: Optional[list] = None, time_cap: Optional[float] = None, should_stop=None) -> bool:
+        notes = self.notes if notes is None else notes
+        if not self.ready:
+            notes.append("360° video: nothing to render (generation did not finish).")
+            return False
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        mesh, gaussian = self.mesh, self.gaussian
+        self.discard()
+        try:
+            to_device(mesh, device)
+            to_device(gaussian, device)
+            return render_turntable(mesh, gaussian, self.video_path, notes, time_cap=time_cap,
+                                    seconds=self.seconds, should_stop=should_stop)
+        except Exception as e:  # the mesh is still worth having
+            print(f"WARNING: 360° preview video failed: {type(e).__name__}: {e}", flush=True)
+            notes.append(f"360° video failed: {type(e).__name__}: {e}")
+            if os.path.exists(self.video_path):
+                os.remove(self.video_path)
+            return False
+        finally:
+            mesh = gaussian = None
+            free_cuda()
+
+
 MAX_IMAGES = 6
 # Simplify = fraction of TRELLIS's faces removed before hole filling (pyvista
 # decimate). 0.95 is TRELLIS's default; 0.5 keeps half (~10x the faces of 0.95).
@@ -216,6 +396,15 @@ def check_simplify(value) -> float:
     if not lo <= v <= hi:
         raise ValueError(f"Simplify must be between {lo} and {hi}, got {v}.")
     return v
+
+
+def _finish_own_video(mesh, job: Optional[TurntableJob], timer: StageTimer):
+    """generate_trellis_mesh(video_path=...): render the video now, at the end."""
+    if job is not None:
+        free_cuda()
+        with timer.stage("Render 360° video", 0.86):
+            job.render(timer.notes)
+    return mesh
 
 
 def _sampler(pipe, name: str, n_images: int, steps, mode: str):
@@ -238,6 +427,7 @@ def generate_trellis_mesh(
     multi_image_mode: str = "stochastic",
     video_path: Optional[str] = None,
     video_seconds: float = VIDEO_SECONDS,
+    video_job: Optional[TurntableJob] = None,
 ) -> "trimesh.Trimesh":
     """Run TRELLIS and build the (textured) Y-up mesh.
 
@@ -261,13 +451,18 @@ def generate_trellis_mesh(
        Adam steps on the texture. 'fast' = texturing.bake_texture_fast, one
        pass. 'none' skips steps 3-5 and returns an untextured mesh.
 
-    video_path: if given, a 360-degree turntable MP4 is written there right
-    after decoding (stage 'Render 360° video'), while the decoded mesh and
-    Gaussians are still in memory (see render_turntable: low-VRAM offload /
-    reduction and a time limit, reasons in timer.notes). For texture mode
-    'none' the Gaussians are not decoded and the video shows mesh normals
-    only. A failure to render or encode the video is reported as a warning
-    and does not stop the mesh generation; check os.path.isfile(video_path).
+    video_job: a TurntableJob; the decoded mesh (and the Gaussians once
+    the texture views are rendered) are kept in system RAM for it and the
+    caller renders the video later, after exporting the meshes
+    (processor.run_generation / finish_video).
+    video_path: older one-call form: a 360-degree turntable MP4 is written
+    there at the end of this function (stage 'Render 360° video', after
+    the texture bake, so only the cached TRELLIS models are on the GPU;
+    see render_turntable: VRAM check, probe, time cap, reasons in
+    timer.notes). For texture mode 'none' the Gaussians are not decoded
+    and the video shows mesh normals only. A failure to render or encode
+    the video is reported as a note and never stops the mesh generation;
+    check os.path.isfile(video_path).
     """
     from trellis.utils import postprocessing_utils as pu
 
@@ -280,6 +475,9 @@ def generate_trellis_mesh(
         raise ValueError(f"Unknown multi-image mode '{multi_image_mode}'. Use one of: {', '.join(MULTI_IMAGE_MODES)}")
     n = len(images)
     timer = timer or StageTimer()
+    own_job = None
+    if video_job is None and video_path:
+        video_job = own_job = TurntableJob(video_path, video_seconds)
     free_cuda()
     pipe = get_pipeline()
     cond = coords = slat = outputs = gaussian = mesh_result = None
@@ -313,16 +511,10 @@ def generate_trellis_mesh(
             gaussian = outputs["gaussian"][0] if "gaussian" in outputs else None
             outputs = None
 
-            if video_path:
-                with timer.stage("Render 360° video", 0.52):
-                    try:
-                        render_turntable(mesh_result, gaussian, video_path, timer.notes, seconds=video_seconds)
-                    except Exception as e:  # the mesh is still worth having
-                        print(f"WARNING: 360° preview video failed: {type(e).__name__}: {e}", flush=True)
-                        timer.notes.append(f"360° video failed: {type(e).__name__}: {e}")
-                        if os.path.exists(video_path):
-                            os.remove(video_path)
-                free_cuda()
+            if video_job is not None:
+                # Kept in system RAM for the video, rendered after the exports.
+                mesh_result = video_job.capture_mesh(mesh_result)
+            free_cuda()
 
         with timer.stage("Simplify + fill holes", 0.55):
             vertices = mesh_result.vertices.cpu().numpy()
@@ -343,13 +535,16 @@ def generate_trellis_mesh(
         print(f"[stage] GLB mesh: {len(vertices):,} vertices, {len(faces):,} faces", flush=True)
 
         if texture_mode == "none":
-            return _untextured_trimesh(vertices, faces)
+            result = _untextured_trimesh(vertices, faces)
+            return _finish_own_video(result, own_job, timer)
 
         with timer.stage("UV unwrap", 0.65, kind="cpu"):
             vertices, faces, uvs = pu.parametrize_mesh(vertices, faces)
 
         with timer.stage("Render 100 views", 0.7):
             observations, extrinsics, intrinsics = pu.render_multiview(gaussian, resolution=1024, nviews=100)
+        if video_job is not None:
+            video_job.capture_gaussian(gaussian)
         gaussian = None
         free_cuda()  # the Gaussians are no longer needed: give the bake the room
 
@@ -370,7 +565,13 @@ def generate_trellis_mesh(
                     texture_size=texture_size,
                 )
         observations = extrinsics = intrinsics = None
-        return _textured_trimesh(vertices, faces, uvs, texture)
+        result = _textured_trimesh(vertices, faces, uvs, texture)
+        texture = None
+        return _finish_own_video(result, own_job, timer)
+    except BaseException:
+        if own_job is not None:
+            own_job.discard()
+        raise
     finally:
         # Also on errors: nothing from this run may stay on the GPU.
         cond = coords = slat = outputs = gaussian = mesh_result = None
