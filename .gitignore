@@ -25,3 +25,8 @@ Thumbs.db
 # Cloned model repos (start.bat)
 TRELLIS/
 TripoSR/
+
+# Installer build output (installer/build_zip.py, QuokkaForm.iss)
+dist/
+installer/wheels/*.whl
+installer/Output/
