@@ -24,6 +24,12 @@ TRELLIS_PATH = ROOT / "TRELLIS"
 if TRELLIS_PATH.exists() and str(TRELLIS_PATH) not in sys.path:
     sys.path.insert(0, str(TRELLIS_PATH))
 
+# Stand-ins for packages TRELLIS imports but barely uses (kaolin: only
+# check_tensor). Appended, so a real installed package always wins.
+STUBS_PATH = ROOT / "app" / "stubs"
+if str(STUBS_PATH) not in sys.path:
+    sys.path.append(str(STUBS_PATH))
+
 # TRELLIS reads these at import time. start.bat sets them; these are the
 # defaults for manual runs (TRELLIS README: SPCONV_ALGO=native for single
 # runs; ATTN_BACKEND is flash_attn unless overridden, e.g. xformers).
