@@ -345,14 +345,32 @@ def history_load(folder):
 
 
 # ---- Batch ----
-BATCH_HEADERS = ["#", "Photo", "Status", "Seconds", "Saved to", "Message"]
 _last_batch = {"b": None}
+
+
+def _rows_md(rows) -> str:
+    """Queue table as Markdown (gr.Dataframe in gradio 4.44 does not redraw
+    streamed updates, so the UI shows this; the rows go to the API as JSON)."""
+    if not rows:
+        return ""
+    icon = {"done": "✅ done", "failed": "❌ failed", "running": "⏳ running", "cancelled": "⏹ cancelled",
+            "skipped": "skipped", "queued": "queued"}
+
+    def cell(v):
+        return str(v).replace("|", "\\|").replace("\n", " ")
+
+    lines = ["| # | Photo | Status | Seconds | Saved to | Message |", "|---|---|---|---|---|---|"]
+    for n, name, status, secs, folder, msg in rows:
+        lines.append(f"| {n} | {cell(name)} | {icon.get(status, status)} | {secs} | "
+                     f"{cell(os.path.basename(folder)) if folder else ''} | {cell(msg)} |")
+    return "\n".join(lines)
 
 
 def _batch_view(b):
     if b is None:
-        return "No batch run yet.", []
-    return b.summary(), b.rows()
+        return "No batch run yet.", "", []
+    rows = b.rows()
+    return b.summary(), _rows_md(rows), rows
 
 
 def batch_run(files, folder, recursive, *values):
@@ -379,12 +397,14 @@ def batch_run(files, folder, recursive, *values):
     note = ("\n\n" + " ".join(notes)) if notes else ""
     last = None
     while b.running:
-        view = (b.summary() + note, b.rows())
+        rows = b.rows()
+        view = (b.summary() + note, _rows_md(rows), rows)
         if view != last:
             last = view
             yield view
         _time.sleep(0.5)
-    yield b.summary() + note, b.rows()
+    rows = b.rows()
+    yield b.summary() + note, _rows_md(rows), rows
 
 
 def _batch_api_fn():
@@ -680,8 +700,8 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
                 batch_refresh = gr.Button("Show progress", size="sm", scale=0)
             batch_msg = gr.Markdown()
             batch_summary = gr.Markdown("No batch run yet.")
-            batch_table = gr.Dataframe(headers=BATCH_HEADERS, value=[], interactive=False, wrap=True,
-                                       label="Queue")
+            batch_table = gr.Markdown(elem_id="batch-queue")
+            batch_rows = gr.JSON(visible=False, label="Queue")  # API: [[#, photo, status, s, folder, message]]
             gr.Markdown(
                 "*Cancel stops the current photo at its next step (a running TRELLIS sampling stage finishes "
                 "first, up to a minute) and skips the rest. Closing this page does not stop a batch; open it "
@@ -818,9 +838,9 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
                     api_name="sel_clear")
 
     batch_start.click(_batch_api_fn(), inputs=[batch_files, batch_folder, batch_recursive] + settings_inputs,
-                      outputs=[batch_summary, batch_table], api_name="batch_run", concurrency_limit=None)
+                      outputs=[batch_summary, batch_table, batch_rows], api_name="batch_run", concurrency_limit=None)
     batch_stop.click(batch_cancel, outputs=[batch_msg], api_name="batch_cancel", queue=False)
-    batch_refresh.click(batch_status, outputs=[batch_summary, batch_table], api_name="batch_status", queue=False)
+    batch_refresh.click(batch_status, outputs=[batch_summary, batch_table, batch_rows], api_name="batch_status", queue=False)
 
     hist_outputs = [hist_gallery, hist_runs, hist_root, hist_details, hist_sel, hist_load, hist_open]
     hist_refresh.click(history_list, inputs=[output_dir], outputs=hist_outputs, api_name="history_list")
