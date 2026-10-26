@@ -21,6 +21,7 @@ import gradio as gr
 import numpy as np
 from PIL import Image
 
+from app.backend import paths
 from app.backend import selection as sam
 from app.backend.background import working_image
 from app.backend.errors import friendly_message
@@ -96,7 +97,7 @@ def _recompute(item) -> None:
         item["mask"], item["score"] = sam.predict_mask(item["image"], points, box)
     except ImportError as e:
         raise gr.Error(
-            f"SAM 2 is not installed ({e}). Close the app and run start.bat again to install it."
+            f"SAM 2 is not installed ({e}). Close the app and run {paths.repair_command()} to install it."
         ) from None
     except Exception as e:  # e.g. the first-use SAM 2 download failed
         import traceback
@@ -229,7 +230,7 @@ def auto(state, photo, bg_model=None):
         sel, note = sam.auto_select(item["image"], bg_model or None)
     except ImportError as e:
         raise gr.Error(
-            f"SAM 2 is not installed ({e}). Close the app and run start.bat again to install it."
+            f"SAM 2 is not installed ({e}). Close the app and run {paths.repair_command()} to install it."
         ) from None
     except Exception as e:
         import traceback

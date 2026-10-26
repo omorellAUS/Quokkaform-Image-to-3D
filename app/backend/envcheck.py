@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 from typing import List, Optional, Tuple
 
+from . import paths
 from .errors import MIN_DRIVER, MIN_DRIVER_TEXT
 
 RECOMMENDED_VRAM_GB = 12
@@ -118,14 +119,14 @@ def environment_report(models_missing_mb: float = 0.0, model_dir: Optional[Path]
             r["capability"] = f"{p.major}.{p.minor}"
     except Exception as e:  # broken torch install
         problems.append(("error", f"PyTorch could not be loaded ({type(e).__name__}: {e}). Run "
-                                  "'start.bat --reinstall'."))
+                                  f"{paths.repair_command()}."))
     smi = _nvidia_smi()
     if smi:
         r["driver"] = smi["driver"]
         r["gpu"] = r["gpu"] or smi["name"]
         r["vram_gb"] = r["vram_gb"] or smi["vram_gb"]
     if r["torch"] and not r["torch_cuda"]:
-        problems.append(("error", "PyTorch is a CPU-only build, so TRELLIS cannot run. Run 'start.bat --reinstall' "
+        problems.append(("error", f"PyTorch is a CPU-only build, so TRELLIS cannot run. Run {paths.repair_command()} "
                                   "to install the CUDA 12.4 build."))
     elif r["torch"] and not r["cuda_available"]:
         if smi is None:

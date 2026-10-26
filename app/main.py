@@ -254,7 +254,7 @@ def _banner_text() -> str:
             f"Missing: {', '.join(r['label'] for r in missing)}. Without them the first generation (or the "
             "first Select-object click) downloads them silently and looks stuck for many minutes. Open "
             "**Setup > Models** and press **Download missing models** (progress shown), or close QuokkaForm and "
-            "run `start.bat --download-models`."
+            f"run {paths.download_command()}."
         )
     return "\n\n".join(parts)
 
@@ -745,7 +745,7 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
             with gr.Accordion("Models", open=True):
                 gr.Markdown(
                     "All models QuokkaForm uses, downloaded once into the QuokkaForm models folder (`%LOCALAPPDATA%\\QuokkaForm\\models`; models already in the old Hugging Face / torch / `~/.u2net` caches are used from there). "
-                    "Downloading them here, or with `start.bat --download-models`, avoids a long silent wait on the "
+                    f"Downloading them here, or with {paths.download_command()}, avoids a long silent wait on the "
                     "first generation. Other background models (BiRefNet full, IS-Net, U2-Net) download when first "
                     "chosen."
                 )

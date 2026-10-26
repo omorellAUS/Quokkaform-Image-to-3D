@@ -97,3 +97,17 @@ def test_main_applies_env_before_gradio_import():
     assert src.index("paths.apply_env()") < src.index("import gradio")
     src = (paths.app_root() / "app" / "download_models.py").read_text(encoding="utf-8")
     assert "paths.apply_env()" in src
+
+
+def test_message_wording_dev_vs_installed(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "app_root", lambda: tmp_path)
+    monkeypatch.setenv("IMG3D_DATA_DIR", str(tmp_path / "data"))
+    assert not paths.is_dev_checkout()
+    assert "QuokkaForm Setup (repair)" in paths.repair_command()
+    assert "QuokkaForm Setup (repair)" in paths.download_command()
+    assert str(tmp_path / "data" / "logs") in paths.details_hint()
+    (tmp_path / "start.bat").write_text("@echo off")
+    assert paths.is_dev_checkout()
+    assert paths.repair_command() == "'start.bat --reinstall'"
+    assert paths.download_command() == "'start.bat --download-models'"
+    assert paths.details_hint() == "Details are in the console window."

@@ -13,11 +13,13 @@ text. The full traceback always goes to the console.
 import errno
 from typing import Optional
 
+from . import paths
+
 # CUDA 12.4 needs at least these NVIDIA driver versions (CUDA 12.4 release notes).
 MIN_DRIVER = {"win32": (551, 61), "linux": (550, 54, 14)}
 MIN_DRIVER_TEXT = "551.61 (Windows) / 550.54 (Linux)"
 
-CONSOLE = "Details are in the console window."
+CONSOLE = paths.details_hint()  # console window (start.bat) or log file (installed app)
 
 
 def _chain(exc: BaseException):
@@ -134,19 +136,19 @@ def friendly_message(exc: BaseException, action: str = "Generation", settings: O
         return (f"{action} failed: no usable NVIDIA GPU was found (CUDA is not available). QuokkaForm needs an "
                 "NVIDIA graphics card with an up-to-date driver. If you have one, update the driver from "
                 "https://www.nvidia.com/drivers; if the console says PyTorch is a CPU-only build, run "
-                f"'start.bat --reinstall'. {CONSOLE}")
+                f"{paths.repair_command()}. {CONSOLE}")
     if kind == "old_gpu":
         return (f"{action} failed: this graphics card is too old for a GPU feature in use (flash-attn needs an "
                 "RTX 30xx or newer). Close QuokkaForm, set ATTN_BACKEND=xformers (see README) and start again. "
                 f"{CONSOLE}")
     if kind == "corrupt":
         return (f"{action} failed: a downloaded model file is damaged (probably an interrupted download). "
-                "Run 'start.bat --download-models' (or Setup > Download models) to repair it; if that does not "
+                f"Run {paths.download_command()} (or Setup > Download models) to repair it; if that does not "
                 "help, delete the file named in the console and download again. " + CONSOLE)
     if kind == "download":
         return (f"{action} failed: a model download did not complete ({_short(raw)}). Check the internet "
                 "connection and try again: finished files are kept and the download continues where it "
-                "stopped. You can also download everything up front with 'start.bat --download-models' "
+                f"stopped. You can also download everything up front with {paths.download_command()} "
                 f"or Setup > Download models. {CONSOLE}")
     if kind == "image":
         return (f"{action} failed: the image could not be used ({_short(raw)}). Use a normal JPG or PNG photo "

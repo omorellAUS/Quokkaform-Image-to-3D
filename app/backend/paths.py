@@ -141,3 +141,29 @@ def describe(env: Optional[Mapping[str, str]] = None) -> str:
         if env.get(key):
             rows.append((key, env[key]))
     return "\n".join(f"{k}: {v}" for k, v in rows)
+
+
+# ------------------------------------------------- wording for messages
+
+def is_dev_checkout() -> bool:
+    """True when running from the source folder (start.bat next to app/),
+    False for the installed / portable app."""
+    return (app_root() / "start.bat").is_file()
+
+
+def repair_command() -> str:
+    """How to reinstall the Python packages, for error messages."""
+    return "'start.bat --reinstall'" if is_dev_checkout() else "'QuokkaForm Setup (repair)' from the Start menu"
+
+
+def download_command() -> str:
+    """How to download the models outside the app, for messages."""
+    return ("'start.bat --download-models'" if is_dev_checkout()
+            else "'QuokkaForm Setup (repair)' from the Start menu (it offers the model download)")
+
+
+def details_hint() -> str:
+    """Where the full error text is."""
+    if is_dev_checkout():
+        return "Details are in the console window."
+    return f"Details are in the newest log file in {logs_dir()}."
