@@ -33,13 +33,20 @@ pymeshfix==0.17.0
 igraph==0.11.8
 transformers==4.50.3
 open3d==0.19.0
+# Imported by TRELLIS's Gaussian code (GPL-3.0-or-later); was missing.
+plyfile==1.1.2
 git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8
 https://github.com/bdashore3/flash-attention/releases/download/v2.7.1.post1/flash_attn-2.7.1.post1+cu124torch2.5.1cxx11abiFALSE-cp310-cp310-win_amd64.whl; sys_platform == 'win32' and python_version == '3.10'
 --find-links https://nvidia-kaolin.s3.us-east-2.amazonaws.com/torch-2.5.1_cu124.html
 kaolin==0.17.0
-git+https://github.com/NVlabs/nvdiffrast.git
-git+https://github.com/JeffreyXiang/diffoctreerast.git
-git+https://github.com/autonomousvision/mip-splatting.git#subdirectory=submodules/diff-gaussian-rasterization/
+# nvdiffrast pinned to the v0.4.0 release (was the moving default branch).
+git+https://github.com/NVlabs/nvdiffrast.git@v0.4.0
+# diffoctreerast is not installed any more: TRELLIS only uses it for the
+# radiance-field (octree) renderer, which this app never decodes, and
+# TRELLIS's OctreeRenderer just prints a warning when it is missing.
+# Mip-splatting's diff-gaussian-rasterization (needs kernel_size /
+# subpixel_offset; the original graphdeco rasteriser does not fit), pinned.
+git+https://github.com/autonomousvision/mip-splatting.git@dda02ab5ecf45d6edb8c540d9bb65c7e451345a9#subdirectory=submodules/diff-gaussian-rasterization/
 spconv-cu124==2.3.8
 gradio==4.44.1
 fastapi==0.115.6

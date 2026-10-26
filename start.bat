@@ -77,7 +77,7 @@ if exist "%MARKER%" goto :run
 
 echo.
 echo First run: installing dependencies (this takes a while)...
-echo Building nvdiffrast / diffoctreerast / diff-gaussian-rasterization needs
+echo Building nvdiffrast / diff-gaussian-rasterization needs
 echo the CUDA 12.4 toolkit and Visual Studio 2022 C++ Build Tools.
 
 rem setuptools is pinned: newer releases removed distutils._msvccompiler,
@@ -139,6 +139,16 @@ if errorlevel 1 (
     set SAM2_BUILD_CUDA=0
     pip install --no-build-isolation sam2==1.1.0 hydra-core==1.3.7 iopath==0.1.10
     if errorlevel 1 echo WARNING: SAM 2 install failed - "Select object" will not work, everything else will.
+)
+
+rem plyfile (TRELLIS Gaussian code) and pywebview (desktop window) were added
+rem to requirements.txt later; install them into older venvs once.
+python -c "import plyfile, webview" >nul 2>&1
+if errorlevel 1 (
+    echo.
+    echo Installing plyfile and pywebview ^(one time, small^)...
+    pip install plyfile==1.1.2 pywebview==6.2.1
+    if errorlevel 1 echo WARNING: plyfile / pywebview install failed.
 )
 
 if not defined DOWNLOAD_ONLY goto :start_app
