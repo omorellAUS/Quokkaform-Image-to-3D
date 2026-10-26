@@ -3,6 +3,7 @@ Image preprocessing, mesh generation (TRELLIS), and export helpers.
 """
 
 import os
+import re
 import shutil
 import tempfile
 import traceback
@@ -60,6 +61,7 @@ def preprocess_with_note(
     remove_enclosed: bool = True,
     bg_tolerance: float = DEFAULT_TOLERANCE,
     selection: Optional[dict] = None,
+    auto_select: bool = False,
 ) -> Tuple[Image.Image, str]:
     """Return (the exact image that will be fed to TRELLIS, one-line note).
 
@@ -68,6 +70,10 @@ def preprocess_with_note(
       original-photo pixels (API), turned into a mask with SAM 2 here. The
       mask replaces automatic background removal (and a PNG's own alpha),
       then goes through the same clean-up (if clean_mask) and framing.
+
+    - auto_select=True (and no selection): after the automatic removal,
+      selection.auto_select looks for a hand / sleeve / other parts in that
+      mask and, if found, cuts the object with SAM 2 instead (see there).
 
     - remove_bg=True and no transparency: rembg with bg_model, then (if
       clean_mask) background.clean_alpha: soft alpha thresholded and, if
@@ -123,6 +129,22 @@ def preprocess_with_note(
             note = f"background: {bg_model}"
             if clean_mask:
                 note += _clean_note(st, remove_enclosed)
+            if auto_select:
+                fg = np.asarray(rgba)[..., 3] >= 128
+                try:
+                    sel, anote = sam.auto_select(image, bg_model, fg=fg)
+                except ImportError:
+                    raise
+                except Exception as e:  # never lose the automatic cutout over this
+                    traceback.print_exc()
+                    sel, anote = None, f"failed ({e}), automatic background removal used"
+                if sel is not None:
+                    p, snote = preprocess_with_note(
+                        image, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance, sel
+                    )
+                    # "selected object (SAM 2: ...)" -> the auto-select note + the clean-up part
+                    return p, anote + re.sub(r"^selected object \(SAM 2: .*?point\(s\)(, box)?\)", "", snote)
+                note += f"; auto-select: {anote}"
             return background.frame_for_trellis(rgba), note
     except ImportError:
         raise
@@ -151,6 +173,7 @@ def preview_cutout(
     remove_enclosed: bool = True,
     bg_tolerance: float = DEFAULT_TOLERANCE,
     selections: Optional[Sequence[Optional[dict]]] = None,
+    auto_select: bool = False,
 ) -> Tuple[List[Image.Image], str]:
     """The image(s) TRELLIS would get, without loading TRELLIS.
 
@@ -165,7 +188,9 @@ def preview_cutout(
     out, notes = [], []
     with timer.stage("Preview cutout", 0.0, kind="cpu"):
         for i, (im, sel) in enumerate(zip(images, sels), 1):
-            p, note = preprocess_with_note(im, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance, sel)
+            p, note = preprocess_with_note(
+                im, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance, sel, auto_select
+            )
             out.append(p)
             notes.append(f"Image {i}: {note}" if len(images) > 1 else note)
     return out, "\n".join(notes) + "\n" + timer.summary(vram=False)
@@ -313,6 +338,7 @@ def run_generation(
     selections: Optional[Sequence[Optional[dict]]] = None,
     video_seconds: float = VIDEO_SECONDS,
     should_stop: Optional[Callable[[], bool]] = None,
+    auto_select: bool = False,
 ) -> RunResult:
     """Preprocess, TRELLIS, exports; the 360° video (if asked for) is left
     pending in result.video_job for finish_video(). See generate_and_export.
@@ -332,7 +358,7 @@ def run_generation(
     label = "Preprocess" if len(images) == 1 else f"Preprocess ({len(images)} images)"
     with timer.stage(label, 0.0, kind="cpu"):
         results = [
-            preprocess_with_note(im, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance, sel)
+            preprocess_with_note(im, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance, sel, auto_select)
             for im, sel in zip(images, sels)
         ]
         sam.release()
@@ -443,6 +469,7 @@ def generate_and_export(
     render_video: bool = False,
     selections: Optional[Sequence[Optional[dict]]] = None,
     video_seconds: float = VIDEO_SECONDS,
+    auto_select: bool = False,
 ) -> Tuple[Union[Image.Image, List[Image.Image]], dict, str, str]:
     """Image(s) -> (image(s) fed to TRELLIS, {format: path}, info text, raw mesh path).
 
@@ -478,6 +505,7 @@ def generate_and_export(
         flatten=flatten, cut_mm=cut_mm, multi_image_mode=multi_image_mode, bg_model=bg_model,
         clean_mask=clean_mask, remove_enclosed=remove_enclosed, bg_tolerance=bg_tolerance,
         render_video=render_video, selections=selections, video_seconds=video_seconds,
+        auto_select=auto_select,
     )
     finish_video(result, progress)
     return result.processed_out, result.paths, result.full_info, result.raw_path
@@ -544,6 +572,7 @@ def process_image(
     remove_enclosed: bool = True,
     bg_tolerance: float = DEFAULT_TOLERANCE,
     selections: Optional[Sequence[Optional[dict]]] = None,
+    auto_select: bool = False,
 ) -> Tuple[Union[Image.Image, List[Image.Image]], dict]:
     """Image -> (image fed to TRELLIS, {format: path}).
 
@@ -572,6 +601,7 @@ def process_image(
         remove_enclosed=remove_enclosed,
         bg_tolerance=bg_tolerance,
         selections=selections,
+        auto_select=auto_select,
     )
     # No re-export from this entry point: drop the saved raw mesh.
     shutil.rmtree(os.path.dirname(raw_path), ignore_errors=True)

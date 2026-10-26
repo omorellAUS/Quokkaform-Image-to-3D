@@ -58,6 +58,7 @@ def generation_kwargs(s: dict) -> dict:
         bg_tolerance=check_tolerance(s["bg_tolerance"]),
         render_video=bool(s["render_video"]),
         video_seconds=float(s["video_seconds"] or 12),
+        auto_select=bool(s.get("auto_select")),
     )
 
 

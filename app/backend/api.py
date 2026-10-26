@@ -59,6 +59,7 @@ def generate(
     remove_enclosed: bool = Form(True),
     bg_tolerance: float = Form(DEFAULT_TOLERANCE),
     selections: Optional[str] = Form(None),
+    auto_select: bool = Form(False),
 ):
     """Image(s) -> one mesh file.
 
@@ -80,6 +81,9 @@ def generate(
     image in upload order, null = automatic background removal, e.g.
     [{"points": [[x, y, 1], [x, y, 0]], "box": [x0, y0, x1, y1]}, null];
     pixels of the original image, label 1 = keep, 0 = remove.
+    auto_select (default false): for images without a selection, look for a
+    hand / sleeve / other parts in the automatic mask and cut the object
+    out with SAM 2 instead (falls back to automatic removal).
     """
     format = format.lower().lstrip(".")
     size_axis = size_axis.lower()
@@ -165,6 +169,7 @@ def generate(
             remove_enclosed=remove_enclosed,
             bg_tolerance=bg_tolerance,
             selections=sels,
+            auto_select=auto_select,
         )
     except Exception as e:
         traceback.print_exc()

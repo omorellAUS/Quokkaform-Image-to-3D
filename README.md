@@ -19,7 +19,7 @@ Single-image and (experimental) multi-image modes use TRELLIS (`microsoft/TRELLI
 - Multi-image (experimental): upload 2-6 photos of the same object; TRELLIS combines them into one model (see below)
 - Automatic background removal and cropping with a choice of model (BiRefNet lite by default, BiRefNet full, IS-Net, or TRELLIS's own U2-Net) and **Clean up mask**, which removes the grey haze/sheets rembg can leave in openings such as an open mouth (see below)
 - **Preview cutout** button: see exactly what TRELLIS will get before generating
-- **Select object** (SAM 2): click to keep the object and remove e.g. the hand holding it, per photo
+- **Select object** (SAM 2): click to keep the object and remove e.g. the hand holding it, per photo, or let **Auto-select** find and remove the hand
 - Optional **360° preview video** (turntable MP4, colour + normals) shown in the UI and downloadable
 - Generate a textured 3D mesh with TRELLIS on the GPU
 - In-browser 3D preview
@@ -101,7 +101,7 @@ python app/main.py
 │   └── backend/
 │       ├── model.py            # Model loading (TRELLIS)
 │       ├── background.py       # Background models, mask clean-up, TRELLIS framing
-│       ├── selection.py        # Select object: SAM 2 clicks -> mask
+│       ├── selection.py        # Select object: SAM 2 clicks -> mask, auto-select
 │       ├── processor.py        # Preprocess, preview, generate, re-export
 │       ├── exporter.py         # Z-up, mm scaling, decimation, quad OBJ
 │       ├── texturing.py        # Texture bake modes (fast / quality / none)
@@ -178,6 +178,30 @@ The model is SAM 2.1 Hiera-Small from Meta (Apache-2.0), ~176 MB, downloaded on 
 
 API: send `selections` as JSON, one entry per image in upload order (`null` = automatic), points in original-image pixels with label 1 = keep, 0 = remove: `[{"points": [[150, 140, 1], [60, 300, 0]]}, null]`, optionally `"box": [x0, y0, x1, y1]`.
 
+### Auto-select (no clicks)
+
+Tick **Auto-select the object (remove hand / sleeve)** in the same accordion (remembered like the other settings). For every photo **without clicks**, Preview cutout, Generate and Batch then:
+
+1. run the automatic background removal as usual (BiRefNet);
+2. look in that cut-out for a **hand**: skin-coloured parts that come in from the photo edge, plus other parts reaching the edge (sleeve, arm) or a second separate object;
+3. if found, place Keep points on the object, Remove points on the hand / sleeve and a box around the object, and let SAM 2 cut the object out;
+4. if nothing needs removing, or SAM's cut does not look like the object found in step 2, keep the automatic cut-out. The Export info line says which happened (`auto-selected (hand/skin removed ...)` or `auto-select: nothing to remove found ...`).
+
+**Auto-select this photo** does the same for the photo in the editor and shows the points and box, which you can then fix like a manual selection (more clicks, Undo, Clear).
+
+Tested on the four shoe-last photos used for Select object (object held in a hand, outdoors). Share of the last kept / share of the hand kept, against a colour-based reference mask:
+
+| Photo | Automatic (BiRefNet) | Auto-select | Manual clicks (3 keep + 3 remove) |
+|---|---|---|---|
+| last 1 | 100 % / 100 % | 98.5 % / 0.0 % | 98.3 % / 0.0 % |
+| last 2 | 100 % / 100 % | 99.4 % / 1.5 % | 99.1 % / 1.6 % |
+| last 3 | 100 % / 100 % | 99.2 % / 0.2 % | 99.2 % / 0.2 % |
+| last 4 | 100 % / 100 % | 99.4 % / 0.0 % | 98.8 % / 0.0 % |
+
+Seven more hand-held last photos were also cut correctly (checked by eye). On photos without a hand (a chair, figures, product renders, transparent PNGs) auto-select changes nothing. Limits: a skin-coloured, beige or bone-coloured object held in a hand may not be separated (then automatic removal is used); with several objects in one photo it keeps the biggest one; a very dark or gloved hand is not recognised as a hand (but a sleeve or arm reaching the edge still is). Cost: one SAM 2 run per photo (under a second on the GPU, ~10 s on a CPU).
+
+API: `auto_select=true` (form field) does the same for images without `selections`.
+
 ## 360° preview video
 
 Tick **Render 360° preview video** (off by default) to get a turntable MP4 (one rotation, 512 px per view, TRELLIS `render_utils.render_video` camera path) in the UI and as a download. **Video length (s)** sets the length, 4-15 s, default 12 s. Longer videos spin slower instead of rendering more frames: 10 frames per second of video, at most 120 (12 s = 120 frames at 10 fps, 4 s = 60 frames at 15 fps, 15 s = 120 frames at 8 fps). With Texture bake Fast or Quality the video shows the colour Gaussians and the mesh normals side by side (1024 × 512); with **None** the Gaussians are not decoded (that is what makes None fast), so the video shows mesh normals only (512 × 512). Re-export does not change the video.
@@ -223,6 +247,7 @@ Tips:
 | `remove_enclosed` | `true` | Also clear enclosed backdrop-coloured areas |
 | `bg_tolerance` | `30` | Colour tolerance for `remove_enclosed`, 0-100 |
 | `selections` | – | Select object (SAM 2): JSON list, one entry per image (see above) |
+| `auto_select` | false | Auto-select: remove a hand / sleeve with SAM 2 for images without `selections` |
 | `target_size_mm` | `100` | Target size in mm, `0` = raw size (GLB is in metres) |
 | `size_axis` | `longest` | `longest`, `x`, `y` or `z` (Z-up) |
 | `target_faces` | `0` | Triangle target for STL/OBJ/PLY, `0` = off, otherwise 500 to 500,000 |

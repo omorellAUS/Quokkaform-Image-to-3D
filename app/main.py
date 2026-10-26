@@ -94,6 +94,7 @@ def run_pipeline(
     run_name=None,
     output_dir=None,
     save_history=True,
+    auto_select=None,
     progress=gr.Progress(),
 ):
     images = _collect_images(input_mode, input_image, multi_images)
@@ -104,7 +105,7 @@ def run_pipeline(
         export_quads=export_quads, quad_faces=quad_faces, flatten=flatten, cut_mm=cut_mm, bg_model=bg_model,
         clean_mask=clean_mask, remove_enclosed=remove_enclosed, bg_tolerance=bg_tolerance,
         render_video=render_video, video_seconds=video_seconds, output_dir=output_dir or "",
-        save_history=bool(save_history),
+        save_history=bool(save_history), auto_select=bool(auto_select),
     )
     try:
         validate_settings(settings)
@@ -152,7 +153,7 @@ def run_pipeline(
 
 def run_preview(
     input_image, input_mode, multi_images, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance,
-    sel_state=None,
+    sel_state=None, auto_select=None,
 ):
     """Show the image(s) TRELLIS would get (background removal + clean-up + framing), no TRELLIS."""
     images = _collect_images(input_mode, input_image, multi_images)
@@ -165,7 +166,7 @@ def run_preview(
         processed, info = preview_cutout(
             images, remove_bg=remove_bg, bg_model=bg_model, clean_mask=bool(clean_mask),
             remove_enclosed=bool(remove_enclosed), bg_tolerance=bg_tolerance,
-            selections=selection_ui.selections_for(images, sel_state),
+            selections=selection_ui.selections_for(images, sel_state), auto_select=bool(auto_select),
         )
     except Exception as e:
         raise _ui_error(e, "Preview") from None
@@ -450,6 +451,14 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
                         f"(~{SAM_DOWNLOAD_MB} MB download on first use); it is unloaded before TRELLIS runs."
                     )
                     with gr.Row():
+                        auto_select = gr.Checkbox(
+                            value=False, label="Auto-select the object (remove hand / sleeve)", scale=2,
+                            info="Photos without clicks: if the automatic cutout contains a hand, arm or other "
+                                 "parts coming in from the photo edge, SAM 2 cuts the object out instead. "
+                                 "Used by Generate, Preview cutout and Batch.",
+                        )
+                        sel_auto_btn = gr.Button("Auto-select this photo", scale=1)
+                    with gr.Row():
                         sel_photo = gr.Dropdown(choices=[], label="Photo", interactive=True, scale=1)
                         sel_mode = gr.Radio(choices=selection_ui.MODES, value="keep", label="Click adds", scale=2)
                     sel_view = gr.Image(
@@ -620,7 +629,7 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
         "target_faces": target_faces, "export_quads": export_quads, "quad_faces": quad_faces,
         "render_video": render_video, "video_seconds": video_seconds, "target_size_mm": target_size_mm,
         "size_axis": size_axis, "flatten": flatten, "cut_mm": cut_mm,
-        "output_dir": output_dir, "save_history": save_history,
+        "output_dir": output_dir, "save_history": save_history, "auto_select": auto_select,
     }
     SETTING_KEYS[:] = [k for k in settings_store.KEYS if k in setting_components]
     settings_inputs = [setting_components[k] for k in SETTING_KEYS]
@@ -662,6 +671,7 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
             run_name,
             output_dir,
             save_history,
+            auto_select,
         ],
         outputs=[
             processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box,
@@ -672,7 +682,7 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
     preview_btn.click(
         fn=run_preview,
         inputs=[input_image, input_mode, multi_images, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance,
-                sel_state],
+                sel_state, auto_select],
         outputs=[processed_image, info_box],
         api_name="preview_cutout",
     )
@@ -701,6 +711,8 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
                         outputs=[sel_state, sel_view, sel_status], api_name="sel_click")
     sel_undo.click(selection_ui.undo, inputs=[sel_state, sel_photo], outputs=[sel_state, sel_view, sel_status],
                    api_name="sel_undo")
+    sel_auto_btn.click(selection_ui.auto, inputs=[sel_state, sel_photo, bg_model],
+                       outputs=[sel_state, sel_view, sel_status], api_name="sel_auto")
     sel_clear.click(selection_ui.clear, inputs=[sel_state, sel_photo], outputs=[sel_state, sel_view, sel_status],
                     api_name="sel_clear")
 

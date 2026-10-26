@@ -219,6 +219,35 @@ def undo(state, photo):
     return (state, *_view(state, photo))
 
 
+def auto(state, photo, bg_model=None):
+    """'Auto-select this photo': BiRefNet mask -> SAM 2 prompts, shown as
+    normal (editable) Keep / Remove points and a box."""
+    if not state or not state["order"]:
+        raise gr.Error("Upload a photo first.")
+    item = state["items"][state["order"][_photo_index(state, photo)]]
+    try:
+        sel, note = sam.auto_select(item["image"], bg_model or None)
+    except ImportError as e:
+        raise gr.Error(
+            f"SAM 2 is not installed ({e}). Close the app and run start.bat again to install it."
+        ) from None
+    except Exception as e:
+        import traceback
+
+        traceback.print_exc()
+        raise gr.Error(friendly_message(e, "Auto-select")) from None
+    if sel is None:
+        img, status = _view(state, photo)
+        return state, img, f"**Auto-select:** {note}.\n\n" + status
+    item["actions"] = [("pt", x, y, lab) for x, y, lab in sel["points"]]
+    if sel["box"] is not None:
+        item["actions"].append(("box", *sel["box"]))
+    item["mask"], item["score"] = sel["mask"], sel["score"]
+    img, status = _view(state, photo)
+    return state, img, (f"**Auto-select:** {note}. Fix it with more clicks or Undo, like a manual "
+                        "selection.\n\n" + status)
+
+
 def clear(state, photo):
     if state and state["order"]:
         item = state["items"][state["order"][_photo_index(state, photo)]]
