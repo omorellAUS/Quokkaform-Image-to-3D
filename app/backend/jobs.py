@@ -12,6 +12,7 @@ that cannot be written never stops the generation itself: the reason is
 added to the info text instead.
 """
 
+import threading
 from typing import Callable, List, Optional
 
 from . import history
@@ -22,6 +23,11 @@ from .model import MULTI_IMAGE_MODES, check_video_seconds
 from .processor import RunResult, check_tolerance, finish_video, run_generation
 from .runtime import Cancelled, free_cuda
 from .texturing import check_texture_mode
+
+
+# One GPU job at a time (Create tab and Batch share the GPU). Held only inside
+# generate() / render_video(), never across a UI yield.
+GPU_LOCK = threading.Lock()
 
 
 def validate_settings(s: dict) -> None:
@@ -79,6 +85,7 @@ class GenerationJob:
         self.history_note = ""
         self.files: dict = {}
         self.console: List[str] = []
+        self.recorded = False  # final status written to the run folder
         if save:
             try:
                 self.run = history.Run(history.output_root(output_dir), name, kind=kind)
@@ -93,8 +100,9 @@ class GenerationJob:
         return str(self.run.folder) if self.run else None
 
     def _fail(self, e: BaseException, action: str) -> None:
-        if self.run is None:
+        if self.run is None or self.recorded:
             return
+        self.recorded = True
         status = "cancelled" if isinstance(e, Cancelled) else "failed"
         try:
             self.run.finish(status, self.settings, info=self.result.full_info if self.result else "",
@@ -105,7 +113,7 @@ class GenerationJob:
 
     def generate(self, selections=None, progress: Optional[Callable] = None,
                  should_stop: Optional[Callable[[], bool]] = None) -> RunResult:
-        with history.capture_console() as cap:
+        with GPU_LOCK, history.capture_console() as cap:
             try:
                 self.result = run_generation(
                     self.images if len(self.images) > 1 else self.images[0],
@@ -141,7 +149,7 @@ class GenerationJob:
                      should_stop: Optional[Callable[[], bool]] = None) -> Optional[str]:
         if self.result is None or self.result.video_job is None:
             return None
-        with history.capture_console() as cap:
+        with GPU_LOCK, history.capture_console() as cap:
             try:
                 path = finish_video(self.result, progress, should_stop=should_stop)
             finally:
@@ -154,6 +162,7 @@ class GenerationJob:
         return path
 
     def finish(self) -> None:
+        self.recorded = True
         if self.run is not None:
             try:
                 self.run.finish("ok", self.settings, info=self.result.full_info, console="\n".join(self.console))

@@ -19,6 +19,7 @@ Single-image and (experimental) multi-image modes use TRELLIS (`microsoft/TRELLI
 - Multi-image (experimental): upload 2-6 photos of the same object; TRELLIS combines them into one model (see below)
 - Automatic background removal and cropping with a choice of model (BiRefNet lite by default, BiRefNet full, IS-Net, or TRELLIS's own U2-Net) and **Clean up mask**, which removes the grey haze/sheets rembg can leave in openings such as an open mouth (see below)
 - **Preview cutout** button: see exactly what TRELLIS will get before generating
+- **Batch**: one model per photo for a list of photos or a whole folder, saved to the output history
 - **Select object** (SAM 2): click to keep the object and remove e.g. the hand holding it, per photo, or let **Auto-select** find and remove the hand
 - Optional **360° preview video** (turntable MP4, colour + normals) shown in the UI and downloadable
 - Generate a textured 3D mesh with TRELLIS on the GPU
@@ -35,6 +36,9 @@ Single-image and (experimental) multi-image modes use TRELLIS (`microsoft/TRELLI
 - Texture bake: **Fast** (default, one pass, seconds), **Quality** (TRELLIS optimisation, slower, about 4 GB more VRAM) or **None** (untextured GLB, fastest; STL printing does not use texture)
 - Per-stage timings and peak VRAM in the console and the Export info box; the UI shows which stage is running
 - Windows launcher (`start.bat`) that sets up a virtual environment and dependencies on first run
+- **Output history**: every run saved to `Documents\Image-to-3D\outputs\<date>_<time>_<name>\` (photos, cut-outs, all exports, video, settings, log) and browsable in the **History** tab
+- **Remembered settings** (with **Reset settings to defaults**), plain-language error messages and a **System check** / **Models** download page (**Setup** tab, or `start.bat --download-models`)
+- The 360° video adapts to the free VRAM and time limit, so it cannot make a generation hang
 
 ## Requirements
 
@@ -107,6 +111,7 @@ python app/main.py
 │       ├── texturing.py        # Texture bake modes (fast / quality / none)
 │       ├── runtime.py          # GPU memory clean-up, stage timings
 │       ├── errors.py           # Plain-language error messages
+│       ├── batch.py            # Batch mode: queue, per-photo jobs, cancel
 │       ├── history.py          # Output history: run folders, listing, loading
 │       ├── jobs.py             # One generation + its history folder (Create tab and Batch)
 │       ├── settings_store.py   # Remembered settings (JSON in the user config dir)
@@ -267,6 +272,17 @@ Watch the console: every stage prints `[stage] name ...` when it starts and its 
 - On Windows a GPU that runs out of VRAM does not stop with an error: the NVIDIA driver spills into shared system memory and everything becomes many times slower. Task Manager > Performance > GPU shows "Shared GPU memory" rising when this happens.
 - The usual culprit on 12 GB cards is **Texture bake: Quality**, which keeps about 4 GB of per-view buffers on the GPU for 2500 optimisation steps. Use **Fast** or **None**, or a smaller texture size.
 - To get a quick "out of memory" error instead of a crawl, set *NVIDIA Control Panel > Manage 3D settings > CUDA - Sysmem Fallback Policy* to *Prefer No Sysmem Fallback* (globally or for the venv's `python.exe`).
+
+## Batch mode
+
+The **Batch** tab makes one model per photo for many photos:
+
+1. Add photos (drag several files in) and/or type a **folder** (tick **Include subfolders** to go deeper). JPG, PNG, WEBP, BMP and TIFF are used; uploads come first, then the folder's photos by name; at most 500.
+2. Set everything on the **Create** tab as for a single photo (background, **Auto-select**, generation, size, export, 360° video, outputs folder). Batch uses those settings; Select-object clicks are not used (tick Auto-select to remove hands automatically).
+3. **Start batch**. The table shows each photo's status (queued / running / done / failed / cancelled / skipped), time, run folder and, for failures, the same plain-language message as the Create tab. A failing photo (unreadable file, too small, out of memory, ...) does not stop the batch.
+4. **Cancel batch** stops the photo being worked on at its next step (a TRELLIS sampling stage that is already running finishes first, up to about a minute; a 360° video stops within a couple of seconds and the 3D files of that photo are kept) and skips the rest.
+
+Every photo is saved like a normal run (its own folder, `"kind": "batch"` in settings.json) and shows up in **History**. Between photos the app frees the GPU memory it does not need (SAM 2, the background model, CUDA cache); TRELLIS stays loaded so the next photo starts at once. While a batch runs, Generate on the Create tab is refused (one GPU job at a time). Closing the browser does not stop a batch: open the page again, go to Batch and press **Show progress**.
 
 ## Output history
 

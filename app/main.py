@@ -11,7 +11,7 @@ if str(ROOT) not in sys.path:
 import gradio as gr
 from PIL import Image
 from app import download_models, selection_ui
-from app.backend import envcheck, history, settings_store
+from app.backend import batch, envcheck, history, settings_store
 from app.backend.background import BG_MODELS, DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from app.backend.errors import check_image, friendly_message
 from app.backend.exporter import check_target_faces
@@ -97,6 +97,8 @@ def run_pipeline(
     auto_select=None,
     progress=gr.Progress(),
 ):
+    if batch.active() is not None:
+        raise gr.Error("A batch is running (Batch tab). Wait for it to finish or cancel it first.")
     images = _collect_images(input_mode, input_image, multi_images)
     settings = _settings_dict(
         multi_image_mode=multi_image_mode, remove_bg=remove_bg, seed=seed, ss_steps=ss_steps, ss_cfg=ss_cfg,
@@ -340,6 +342,77 @@ def history_load(folder):
         p.get("quad_obj"), info, p.get("raw"), gr.update(interactive=bool(p.get("raw"))),
         p.get("video"), p.get("video"), folder, gr.Tabs(selected="create"),
     )
+
+
+# ---- Batch ----
+BATCH_HEADERS = ["#", "Photo", "Status", "Seconds", "Saved to", "Message"]
+_last_batch = {"b": None}
+
+
+def _batch_view(b):
+    if b is None:
+        return "No batch run yet.", []
+    return b.summary(), b.rows()
+
+
+def batch_run(files, folder, recursive, *values):
+    """Queue photos / a folder and run them one by one with the current settings
+    (API callers may leave settings out: None = the remembered setting)."""
+    import time as _time
+
+    saved = settings_store.load(log=lambda *a, **k: None)
+    given = {k: v for k, v in zip(SETTING_KEYS, values) if v is not None}
+    settings = _settings_dict(**{**saved, **given})
+    try:
+        validate_settings(settings)
+    except ValueError as e:
+        raise gr.Error(str(e)) from e
+    paths, notes = batch.collect(files, folder, bool(recursive))
+    if not paths:
+        raise gr.Error(" ".join(notes) or "Add photos or enter a folder first.")
+    b = batch.Batch(paths, settings, output_dir=settings.get("output_dir") or "")
+    try:
+        b.start()
+    except RuntimeError as e:
+        raise gr.Error(str(e)) from None
+    _last_batch["b"] = b
+    note = ("\n\n" + " ".join(notes)) if notes else ""
+    last = None
+    while b.running:
+        view = (b.summary() + note, b.rows())
+        if view != last:
+            last = view
+            yield view
+        _time.sleep(0.5)
+    yield b.summary() + note, b.rows()
+
+
+def _batch_api_fn():
+    """batch_run with named, optional parameters for the API page / gradio_client
+    (the setting components are only known once the UI is built)."""
+    import inspect
+
+    def batch(files=None, folder=None, recursive=False, *values):
+        yield from batch_run(files, folder, recursive, *values)
+
+    P = inspect.Parameter
+    batch.__signature__ = inspect.Signature(
+        [P("files", P.POSITIONAL_OR_KEYWORD, default=None), P("folder", P.POSITIONAL_OR_KEYWORD, default=None),
+         P("recursive", P.POSITIONAL_OR_KEYWORD, default=False)]
+        + [P(k, P.POSITIONAL_OR_KEYWORD, default=None) for k in SETTING_KEYS])
+    return batch
+
+
+def batch_cancel():
+    b = batch.active()
+    if b is None:
+        return "No batch is running."
+    b.cancel()
+    return "Cancelling: the current photo stops at its next step, the rest are skipped."
+
+
+def batch_status():
+    return _batch_view(_last_batch["b"])
 
 
 # ---- Remember settings (settings_store) ----
@@ -587,6 +660,34 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
                 video_file = gr.File(label="Download 360° video (MP4)")
                 info_box = gr.Textbox(label="Export info (size, triangles, timings, VRAM)", lines=6, interactive=False)
 
+        with gr.Tab("Batch", id="batch"):
+            gr.Markdown(
+                "Make one 3D model **per photo** for many photos, using the current settings from the Create tab "
+                "(background, Auto-select, generation, size, export and video settings; the Select-object clicks "
+                "are not used). Each model is saved to its own folder in the outputs folder and appears in "
+                "**History**. A photo that fails is noted and the batch carries on."
+            )
+            with gr.Row():
+                batch_files = gr.File(label="Photos", file_count="multiple", file_types=["image"], scale=2,
+                                      height=180)
+                with gr.Column(scale=1):
+                    batch_folder = gr.Textbox(label="...and/or a folder of photos",
+                                              placeholder=r"e.g. C:\Users\me\Pictures\lasts")
+                    batch_recursive = gr.Checkbox(value=False, label="Include subfolders")
+            with gr.Row():
+                batch_start = gr.Button("Start batch", variant="primary")
+                batch_stop = gr.Button("Cancel batch", variant="stop")
+                batch_refresh = gr.Button("Show progress", size="sm", scale=0)
+            batch_msg = gr.Markdown()
+            batch_summary = gr.Markdown("No batch run yet.")
+            batch_table = gr.Dataframe(headers=BATCH_HEADERS, value=[], interactive=False, wrap=True,
+                                       label="Queue")
+            gr.Markdown(
+                "*Cancel stops the current photo at its next step (a running TRELLIS sampling stage finishes "
+                "first, up to a minute) and skips the rest. Closing this page does not stop a batch; open it "
+                "again and press **Show progress**.*"
+            )
+
         with gr.Tab("History", id="history"):
             gr.Markdown(
                 "Every run saved to the outputs folder (newest first). Click a run, then **Load into viewer** to get "
@@ -634,7 +735,7 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
     SETTING_KEYS[:] = [k for k in settings_store.KEYS if k in setting_components]
     settings_inputs = [setting_components[k] for k in SETTING_KEYS]
     demo.load(ui_load_settings, outputs=settings_inputs, api_name=False, queue=False)
-    for _btn in (generate_btn, reexport_btn, preview_btn):
+    for _btn in (generate_btn, reexport_btn, preview_btn, batch_start):
         _btn.click(ui_save_settings, inputs=settings_inputs, api_name=False, queue=False, show_progress="hidden")
     reset_settings_btn.click(ui_reset_settings, outputs=settings_inputs + [settings_status], api_name=False)
 
@@ -715,6 +816,11 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
                        outputs=[sel_state, sel_view, sel_status], api_name="sel_auto")
     sel_clear.click(selection_ui.clear, inputs=[sel_state, sel_photo], outputs=[sel_state, sel_view, sel_status],
                     api_name="sel_clear")
+
+    batch_start.click(_batch_api_fn(), inputs=[batch_files, batch_folder, batch_recursive] + settings_inputs,
+                      outputs=[batch_summary, batch_table], api_name="batch_run", concurrency_limit=None)
+    batch_stop.click(batch_cancel, outputs=[batch_msg], api_name="batch_cancel", queue=False)
+    batch_refresh.click(batch_status, outputs=[batch_summary, batch_table], api_name="batch_status", queue=False)
 
     hist_outputs = [hist_gallery, hist_runs, hist_root, hist_details, hist_sel, hist_load, hist_open]
     hist_refresh.click(history_list, inputs=[output_dir], outputs=hist_outputs, api_name="history_list")
