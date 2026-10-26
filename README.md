@@ -31,7 +31,7 @@ Single-image and (experimental) multi-image modes use TRELLIS (`microsoft/TRELLI
 - Optional quad-mesh OBJ (Instant Meshes) with a target quad count, for sculpting / retopology
 - Flatten base (optional): slice the bottom 1 mm (adjustable) off STL/OBJ/PLY and close it with a flat face at Z = 0 so the model sits flat on the bed
 - Re-export button: change size, triangle count or quad options and re-export in seconds without regenerating
-- TRELLIS controls: seed, sampling steps / guidance for both stages, simplify, texture size
+- TRELLIS controls: seed, sampling steps / guidance for both stages, simplify (0.5-0.98, default 0.95; lower keeps more faces/detail but is slower), texture size
 - Texture bake: **Fast** (default, one pass, seconds), **Quality** (TRELLIS optimisation, slower, about 4 GB more VRAM) or **None** (untextured GLB, fastest; STL printing does not use texture)
 - Per-stage timings and peak VRAM in the console and the Export info box; the UI shows which stage is running
 - Windows launcher (`start.bat`) that sets up a virtual environment and dependencies on first run

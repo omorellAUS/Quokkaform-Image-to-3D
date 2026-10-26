@@ -11,7 +11,7 @@ import gradio as gr
 from app import selection_ui
 from app.backend.background import BG_MODELS, DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from app.backend.exporter import check_target_faces
-from app.backend.model import MAX_IMAGES, MULTI_IMAGE_MODES, check_video_seconds
+from app.backend.model import MAX_IMAGES, MULTI_IMAGE_MODES, check_simplify, check_video_seconds
 from app.backend.selection import SAM_DOWNLOAD_MB
 from app.backend.processor import check_tolerance, export_from_raw, generate_and_export, preview_cutout
 from app.backend.runtime import free_cuda, release_exception
@@ -77,6 +77,7 @@ def run_pipeline(
         bg_model = check_bg_model(bg_model)
         bg_tolerance = check_tolerance(bg_tolerance)
         check_video_seconds(video_seconds)
+        check_simplify(simplify)
     except ValueError as e:
         raise gr.Error(str(e)) from e
 
@@ -321,7 +322,11 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
                     slat_cfg = gr.Slider(0.0, 10.0, value=5.0, step=0.1, label="Guidance strength")
 
             with gr.Accordion("Mesh export settings", open=False):
-                simplify = gr.Slider(0.9, 0.98, value=0.95, step=0.01, label="Simplify (fraction of faces removed)")
+                simplify = gr.Slider(
+                    0.5, 0.98, value=0.95, step=0.01, label="Simplify (fraction of faces removed)",
+                    info="0.95 keeps 5% of TRELLIS's faces. Lower keeps more detail (0.5 keeps half, about 10x the "
+                         "faces of 0.95) but hole filling, UV unwrap and texture bake get slower and files bigger.",
+                )
                 texture_size = gr.Slider(512, 2048, value=1024, step=512, label="Texture size")
                 texture_mode = gr.Radio(
                     choices=[(label, key) for key, label in TEXTURE_MODES.items()],

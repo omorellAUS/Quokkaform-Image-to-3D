@@ -205,6 +205,17 @@ def render_turntable(mesh_result, gaussian, video_path: str, notes: Optional[lis
     imageio.mimsave(video_path, frames, fps=plan["fps"])
     return True
 MAX_IMAGES = 6
+# Simplify = fraction of TRELLIS's faces removed before hole filling (pyvista
+# decimate). 0.95 is TRELLIS's default; 0.5 keeps half (~10x the faces of 0.95).
+SIMPLIFY_RANGE = (0.5, 0.98)
+
+
+def check_simplify(value) -> float:
+    lo, hi = SIMPLIFY_RANGE
+    v = float(value)
+    if not lo <= v <= hi:
+        raise ValueError(f"Simplify must be between {lo} and {hi}, got {v}.")
+    return v
 
 
 def _sampler(pipe, name: str, n_images: int, steps, mode: str):
