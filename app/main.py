@@ -584,7 +584,12 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
                         slat_cfg = gr.Slider(0.0, 10.0, value=5.0, step=0.1, label="Guidance strength")
 
                 with gr.Accordion("Mesh export settings", open=False):
-                    simplify = gr.Slider(0.9, 0.98, value=0.95, step=0.01, label="Simplify (fraction of faces removed)")
+                    simplify = gr.Slider(
+                        0.5, 0.98, value=0.95, step=0.01, label="Simplify (fraction of faces removed)",
+                        info="0.95 keeps 5% of TRELLIS's faces. Lower keeps more detail (0.5 keeps half, about 10x the "
+                             "faces of 0.95) but everything after gets slower and files bigger; with a texture the UV "
+                             "unwrap can take many minutes below about 0.9 (Texture bake: None skips it).",
+                    )
                     texture_size = gr.Slider(512, 2048, value=1024, step=512, label="Texture size")
                     texture_mode = gr.Radio(
                         choices=[(label, key) for key, label in TEXTURE_MODES.items()],

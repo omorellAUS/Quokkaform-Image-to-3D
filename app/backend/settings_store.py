@@ -71,7 +71,7 @@ SCHEMA: Dict[str, tuple] = {
     "ss_cfg": (5.0, _num(0.0, 10.0)),
     "slat_steps": (25, _num(1, 50, True)),
     "slat_cfg": (5.0, _num(0.0, 10.0)),
-    "simplify": (0.95, _num(0.9, 0.98)),
+    "simplify": (0.95, _num(0.5, 0.98)),
     "texture_size": (1024, _choice(512, 1024, 1536, 2048)),
     "texture_mode": (DEFAULT_TEXTURE_MODE, _choice(*TEXTURE_MODES)),
     "target_faces": (0, _num(0, 500000, True)),

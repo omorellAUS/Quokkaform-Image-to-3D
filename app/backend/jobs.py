@@ -19,7 +19,7 @@ from . import history
 from .background import check_bg_model
 from .errors import friendly_message
 from .exporter import check_target_faces
-from .model import MULTI_IMAGE_MODES, check_video_seconds
+from .model import MULTI_IMAGE_MODES, check_simplify, check_video_seconds
 from .processor import RunResult, check_tolerance, finish_video, run_generation
 from .runtime import Cancelled, free_cuda
 from .texturing import check_texture_mode
@@ -39,6 +39,7 @@ def validate_settings(s: dict) -> None:
     check_bg_model(s["bg_model"])
     check_tolerance(s["bg_tolerance"])
     check_video_seconds(s["video_seconds"])
+    check_simplify(s["simplify"])
 
 
 def generation_kwargs(s: dict) -> dict:
