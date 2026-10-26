@@ -1,0 +1,27 @@
+QuokkaForm - Images To Mesh is free software for personal, research and
+evaluation use. It is published by Perth Resoles at no charge.
+
+QuokkaForm's own code is under the MIT licence (above). To make 3D models it
+downloads and installs other software on this PC during setup. Most of it is
+open source under permissive or GPL licences, but two GPU components are
+licensed for NON-COMMERCIAL use only:
+
+  * nvdiffrast (NVIDIA Source Code License, "1-Way Commercial"): may be
+    used only non-commercially, i.e. for research or evaluation and not for
+    any direct or indirect monetary gain.
+  * diff-gaussian-rasterization (Inria / MPII Gaussian-Splatting License):
+    research and evaluation only; commercial use needs Inria's consent.
+
+By installing QuokkaForm you agree to use these components, and therefore
+QuokkaForm, only within those terms. Do not use QuokkaForm to make models for
+a business, or sell it, unless you have obtained commercial licences from
+NVIDIA and Inria.
+
+The AI model weights (TRELLIS: MIT, DINOv2: Apache-2.0, BiRefNet: MIT,
+SAM 2.1: Apache-2.0) are downloaded from their publishers. The meshes you make
+are yours; no model licence claims them.
+
+The full list of components and licences follows (THIRD_PARTY_LICENSES.md).
+Licence texts of the installed packages are in
+%LOCALAPPDATA%\QuokkaForm\runtime\venv\Lib\site-packages\*.dist-info.
+This is not legal advice.
