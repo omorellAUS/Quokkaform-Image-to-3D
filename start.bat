@@ -20,15 +20,19 @@ rem   --reinstall        reinstall the Python packages
 rem   --download-models  download all models (TRELLIS, DINOv2, BiRefNet lite,
 rem                      SAM 2.1 Small, about 4.3 GB) with progress, then exit
 rem   --no-pause         do not wait for a key press at the end (installers)
+rem   --desktop          open the app in its own QuokkaForm window (as the
+rem                      installed app does) instead of http://127.0.0.1:7860
 rem Dependencies are installed once; delete this file (or run
 rem "start.bat --reinstall") to force a reinstall.
 set "MARKER=venv\.deps_installed"
 set "DOWNLOAD_ONLY="
 set "NO_PAUSE="
+set "DESKTOP="
 for %%a in (%*) do (
     if /i "%%~a"=="--reinstall" if exist "%MARKER%" del "%MARKER%"
     if /i "%%~a"=="--download-models" set "DOWNLOAD_ONLY=1"
     if /i "%%~a"=="--no-pause" set "NO_PAUSE=1"
+    if /i "%%~a"=="--desktop" set "DESKTOP=1"
 )
 
 rem ---- Python 3.10 is required (flash-attn / kaolin wheels are cp310) ----
@@ -161,7 +165,12 @@ goto :done
 :start_app
 echo.
 echo Starting application (ATTN_BACKEND=%ATTN_BACKEND%, SPCONV_ALGO=%SPCONV_ALGO%)...
-python app\main.py
+if defined DESKTOP (
+    rem Desktop window; output also goes to %LOCALAPPDATA%\QuokkaForm\logs
+    python app\desktop.py
+) else (
+    python app\main.py
+)
 set "RC=%ERRORLEVEL%"
 
 :done
