@@ -10,7 +10,7 @@ if str(ROOT) not in sys.path:
 
 import gradio as gr
 from PIL import Image
-from app import download_models, selection_ui
+from app import download_models, selection_ui, ui_theme
 from app.backend import batch, envcheck, history, settings_store
 from app.backend.background import BG_MODELS, DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from app.backend.errors import check_image, friendly_message
@@ -226,6 +226,7 @@ def _env_report():
     return report
 
 
+print(f"{ui_theme.TITLE} ({history.APP_VERSION})", flush=True)
 ENV_REPORT = _env_report()
 envcheck.log_report(ENV_REPORT)
 for _row in ENV_REPORT["models"]:
@@ -246,7 +247,7 @@ def _banner_text() -> str:
             f"### ⬇️ Models not downloaded yet (about {gb:.1f} GB)\n"
             f"Missing: {', '.join(r['label'] for r in missing)}. Without them the first generation (or the "
             "first Select-object click) downloads them silently and looks stuck for many minutes. Open "
-            "**Setup > Models** and press **Download missing models** (progress shown), or close the app and "
+            "**Setup > Models** and press **Download missing models** (progress shown), or close QuokkaForm and "
             "run `start.bat --download-models`."
         )
     return "\n\n".join(parts)
@@ -276,8 +277,9 @@ def run_model_download(progress=gr.Progress(track_tqdm=True)):
 # ---- History tab ----
 
 def history_list(output_dir=""):
-    root = history.output_root(output_dir)
-    runs = history.list_runs(root)
+    roots = history.history_roots(output_dir)
+    root = roots[0]
+    runs = history.list_runs_many(roots)
     items, folders = [], []
     for r in runs:
         try:  # PIL, not paths: gradio only serves files from temp/cwd
@@ -289,6 +291,8 @@ def history_list(output_dir=""):
         items.append((thumb, history.run_caption(r)))
         folders.append(r["folder"])
     note = f"Outputs folder: `{root}` ({len(runs)} run{'s' if len(runs) != 1 else ''})"
+    if len(roots) > 1:
+        note += f"; also showing runs from the old folder `{roots[1]}` (left where they are)"
     return (items, folders, note, "Select a run." if runs else "No runs yet.", None,
             gr.update(interactive=False), gr.update(interactive=False))
 
@@ -456,20 +460,16 @@ def ui_reset_settings():
         f"Settings reset to the defaults (saved in `{settings_store.settings_path()}`)."]
 
 
-with gr.Blocks(title="Free Image-to-3D") as demo:
-    gr.Markdown(
-        """
-        # Free Image-to-3D
-        Upload a photo of a real object (or 2-6 photos of it from different sides). The app removes
-        the background, runs TRELLIS (microsoft/TRELLIS-image-large) on your NVIDIA GPU, and gives you a
-        downloadable textured 3D mesh.
-
-        **Tips**
-        - Use a clear, well-lit photo of a single object
-        - White or simple backgrounds work best (or upload a PNG with a transparent background)
-        - More sampling steps = slightly better quality but slower
-        """
-    )
+with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=ui_theme.FORCE_LIGHT_JS) as demo:
+    gr.HTML(ui_theme.header_html(), elem_id="qf-header")
+    with gr.Accordion("Tips", open=False, elem_id="qf-tips"):
+        gr.Markdown(
+            """
+            - Use a clear, well-lit photo of a single object
+            - White or simple backgrounds work best (or upload a PNG with a transparent background)
+            - More sampling steps = slightly better quality but slower
+            """
+        )
 
     banner = gr.Markdown(_banner_text(), visible=bool(_banner_text()), elem_id="setup-banner")
 
@@ -479,10 +479,11 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
                 input_mode = gr.Radio(
                     choices=[("Single image", "single"), (f"Multiple images (2-{MAX_IMAGES}, experimental)", "multi")],
                     value="single",
-                    label="Input",
+                    label="Input", elem_classes="qf-banner",
                 )
                 with gr.Group(visible=True) as single_group:
-                    input_image = gr.Image(type="pil", image_mode="RGBA", label="Upload image")
+                    input_image = gr.Image(type="pil", image_mode="RGBA", label="Upload image",
+                                           elem_classes="qf-banner")
                 with gr.Group(visible=False) as multi_group:
                     multi_images = gr.Gallery(
                         label=f"Upload 2-{MAX_IMAGES} photos of the same object",
@@ -491,7 +492,7 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
                     multi_image_mode = gr.Dropdown(
                         choices=[("Stochastic (default)", "stochastic"), ("Multidiffusion", "multidiffusion")],
                         value="stochastic",
-                        label="Multi-image mode",
+                        label="Multi-image mode", elem_classes="qf-banner",
                     )
                     gr.Markdown(
                         "**Experimental.** TRELLIS combines the photos without a model trained for it, so results "
@@ -674,6 +675,7 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
                 run_folder = gr.State(None)  # history folder of the shown result (re-exports go there)
 
             with gr.Column():
+                gr.Markdown("Outputs", elem_classes="qf-section-title")
                 processed_image = gr.Gallery(label="Processed input(s) (fed to TRELLIS)", columns=3, height=200)
                 model_viewer = gr.Model3D(label="3D Preview (GLB)")
                 glb_file = gr.File(label="Download GLB")
@@ -686,6 +688,7 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
                 info_box = gr.Textbox(label="Export info (size, triangles, timings, VRAM)", lines=6, interactive=False)
 
         with gr.Tab("Batch", id="batch"):
+            gr.Markdown("Batch", elem_classes="qf-section-title")
             gr.Markdown(
                 "Make one 3D model **per photo** for many photos, using the current settings from the Create tab "
                 "(background, Auto-select, generation, size, export and video settings; the Select-object clicks "
@@ -714,6 +717,7 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
             )
 
         with gr.Tab("History", id="history"):
+            gr.Markdown("History", elem_classes="qf-section-title")
             gr.Markdown(
                 "Every run saved to the outputs folder (newest first). Click a run, then **Load into viewer** to get "
                 "its 3D preview, downloads and video back on the Create tab (Re-export works on it too)."
@@ -731,9 +735,10 @@ with gr.Blocks(title="Free Image-to-3D") as demo:
             hist_sel = gr.State(None)     # selected run folder
 
         with gr.Tab("Setup", id="setup"):
+            gr.Markdown("Setup", elem_classes="qf-section-title")
             with gr.Accordion("Models", open=True):
                 gr.Markdown(
-                    "All models the app uses, downloaded once (Hugging Face cache, torch hub cache and `~/.u2net`). "
+                    "All models QuokkaForm uses, downloaded once (Hugging Face cache, torch hub cache and `~/.u2net`). "
                     "Downloading them here, or with `start.bat --download-models`, avoids a long silent wait on the "
                     "first generation. Other background models (BiRefNet full, IS-Net, U2-Net) download when first "
                     "chosen."
@@ -867,4 +872,5 @@ if __name__ == "__main__":
     # Local only by default (the app reads and writes local folders: outputs,
     # batch folders). IMG3D_HOST=0.0.0.0 makes it reachable from the network.
     demo.launch(server_name=os.environ.get("IMG3D_HOST", "127.0.0.1"),
-                server_port=int(os.environ.get("IMG3D_PORT", "7860")))
+                server_port=int(os.environ.get("IMG3D_PORT", "7860")),
+                favicon_path=ui_theme.FAVICON)
