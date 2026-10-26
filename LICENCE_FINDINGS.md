@@ -4,13 +4,13 @@ Short version for the owner. Details per package: [THIRD_PARTY_LICENSES.md](THIR
 
 ## 1. Blockers
 
-**Two (three) components are research / non-commercial only, and two of them run on every generation:**
+**Two components are research / non-commercial only, and two of them run on every generation:**
 
 | Component | Licence | When it runs |
 |---|---|---|
 | nvdiffrast (NVIDIA) | NVIDIA Source Code License "1-Way Commercial": use only "non-commercially", i.e. research or evaluation, "not for any direct or indirect monetary gain" | **Always** (TRELLIS hole filling rasterises 1000 views), plus Texture bake and the normals half of the video |
 | diff-gaussian-rasterization (Inria / MPII gaussian-splatting) | Research and evaluation only; commercial use needs Inria's prior consent (stip-sophia.transfert@inria.fr) | Texture bake Fast / Quality and the colour half of the 360° video. **Not** with Texture bake None and the video off |
-| diffoctreerast | Same Inria / MPII non-commercial terms | **Never** in this app (installed only because TRELLIS lists it) |
+| ~~diffoctreerast~~ | Same Inria / MPII non-commercial terms | Never in this app: **removed** from requirements.txt and the installer (2026-10-26) |
 
 Everything else, including all four model weights (TRELLIS MIT, DINOv2 Apache-2.0, BiRefNet MIT, SAM 2.1 Apache-2.0), is permissive or GPL/LGPL.
 
@@ -34,3 +34,12 @@ Everything else, including all four model weights (TRELLIS MIT, DINOv2 Apache-2.
   3. Ask NVIDIA (nvdiffrast) and Inria (gaussian-splatting rasterizer) for a commercial licence; both offer them on request.
   4. Engineering: replace the two rasterisers with permissive ones (e.g. a CPU/pytorch visibility test instead of nvdiffrast for hole filling, and Texture bake None so no Gaussian rendering). Several days of work and needs GPU testing; ask if you want it.
 - Not legal advice: a short review by an Australian IP/commercial lawyer before relying on it is recommended.
+
+## 4. What the installer (2026-10-26) does about this
+
+- The app stays **free and non-commercial**. The installer's licence page shows LICENSE plus `installer/NOTICE.txt` (non-commercial notice for nvdiffrast and diff-gaussian-rasterization, GPL/LGPL list, bundled components), shipped as `LICENSE_AND_NOTICES.txt` with a Start menu shortcut.
+- The non-commercial parts are **not bundled** by default: setup downloads nvdiffrast (pinned prebuilt wheel, SHA-256 checked) and builds diff-gaussian-rasterization on the user's PC.
+- Removed: diffoctreerast, kaolin (+ usd-core, warp-lang; replaced by a 20-line MIT stub), gradio_litmodel3d (not in the installer lock). transformers and open3d stay: TRELLIS's pipeline package imports them.
+- plyfile (GPL-3.0+) is now in requirements.txt and the lock.
+- sam2 is bundled as a wheel built from the pinned PyPI 1.1.0 source (identical to Meta's code, checked earlier).
+- New: pywebview (BSD-3) for the window; it uses Microsoft's WebView2 Runtime, which we do not redistribute (the installer only offers Microsoft's bootstrapper).

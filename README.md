@@ -54,15 +54,24 @@ Single-image and (experimental) multi-image modes use TRELLIS (`microsoft/TRELLI
 - **Remembered settings** (with **Reset settings to defaults**), plain-language error messages and a **System check** / **Models** download page (**Setup** tab, or `start.bat --download-models`)
 - The 360° video adapts to the free VRAM and time limit, so it cannot make a generation hang
 
-## Requirements
+## Install (Windows app)
+
+Download **QuokkaForm-Setup-0.9.0.exe** (or the portable ZIP) and run it. No Python, Git, CUDA toolkit or admin rights needed: it installs per user to `%LOCALAPPDATA%\Programs\QuokkaForm`, sets up its own Python 3.10 and packages on first run (10-30 min) and opens QuokkaForm in its **own window** (no browser, no console). Full steps, where files live and repair: [INSTALL_WINDOWS.txt](INSTALL_WINDOWS.txt).
+
+- Windows SmartScreen may warn because the installer is not code-signed: click **More info > Run anyway**.
+- Needs an NVIDIA GPU (12 GB+ VRAM recommended, 8 GB minimum), driver 551.61+, about 15 GB free, and the Microsoft Edge WebView2 Runtime (on Windows 11 already; the installer offers it).
+- Data: models in `%LOCALAPPDATA%\QuokkaForm\models` (models already in the old Hugging Face / torch / `.u2net` caches are reused), logs in `%LOCALAPPDATA%\QuokkaForm\logs`, settings in `%APPDATA%\QuokkaForm`, outputs in `Documents\QuokkaForm\outputs`. Uninstalling keeps models, settings and outputs unless you tick them.
+- **Free, non-commercial**: nvdiffrast and diff-gaussian-rasterization are research / non-commercial only, see [LICENCE_FINDINGS.md](LICENCE_FINDINGS.md).
+
+## Requirements (developer setup with start.bat)
 
 - Windows 10 / 11 (primary target)
 - **Python 3.10 only** (64-bit, add to PATH during install). The prebuilt flash-attn and kaolin wheels used here are `cp310`, built for PyTorch 2.5.1 + CUDA 12.4.
 - NVIDIA GPU with CUDA (RTX 3060 12 GB tested; TRELLIS officially recommends 16 GB)
-- CUDA 12.4 toolkit and Visual Studio 2022 C++ Build Tools (needed to build nvdiffrast, diffoctreerast and diff-gaussian-rasterization on first install)
+- CUDA 12.4 toolkit and Visual Studio 2022 C++ Build Tools (needed to build nvdiffrast and diff-gaussian-rasterization on first install)
 - Git (to clone TRELLIS)
 
-## Quick start (Windows)
+## Quick start (developer, Windows)
 
 1. Install Python 3.10 from [python.org](https://www.python.org/downloads/) and check **Add python.exe to PATH**.
 2. Download or clone this repo (`git clone https://github.com/omorellAUS/Image-to-3D_Meshtastic.git`; the repository keeps its old name) and open the folder.
@@ -70,7 +79,7 @@ Single-image and (experimental) multi-image modes use TRELLIS (`microsoft/TRELLI
    - It creates a Python 3.10 virtual environment
    - Clones TRELLIS into `TRELLIS\` if needed
    - Installs PyTorch 2.5.1 (CUDA 12.4) and the other dependencies (first run only; run `start.bat --reinstall` to force a reinstall)
-   - Starts QuokkaForm in your browser at http://127.0.0.1:7860 (local only; set `IMG3D_HOST=0.0.0.0` to reach it from other PCs on your network)
+   - Starts QuokkaForm in your browser at http://127.0.0.1:7860 (local only; set `IMG3D_HOST=0.0.0.0` to reach it from other PCs on your network). `start.bat --desktop` opens the QuokkaForm window instead, like the installed app.
 
 First run takes longer while packages download. Then download the models (about 4.3 GB) **before** the first generation, so it does not sit silently for many minutes:
 
@@ -80,11 +89,26 @@ start.bat --download-models
 
 or, in the app, **Setup > Models > Download missing models** (with progress). If models are missing, a banner at the top of the app says so.
 
+## Building the installer
+
+On a Windows PC with the dev setup above (its `venv` with torch is used to build one wheel):
+
+```bat
+powershell -ExecutionPolicy Bypass -File installer\build_zip.ps1
+powershell -ExecutionPolicy Bypass -File installer\build_zip.ps1 -Installer
+```
+
+The first makes `dist\QuokkaForm\` and `dist\QuokkaForm-<version>-portable.zip` (about 16 MB: the app, TRELLIS and FlexiCubes at pinned commits, `uv.exe`, the lock file and setup scripts; packages download on the user's PC). `-Installer` also compiles `installer\Output\QuokkaForm-Setup-<version>.exe` with [Inno Setup 6](https://jrsoftware.org/isdl.php) (or open `installer\QuokkaForm.iss` in Inno Setup and use Build > Compile after building the folder). `installer/build_zip.py` runs on Linux too. Version and publisher: `app/version.py` and the `#define`s at the top of the `.iss` (a test checks they match).
+
+- `installer\build_wheels.ps1` (optional, needs CUDA 12.4 + VS 2022 Build Tools) prebuilds nvdiffrast and diff-gaussian-rasterization into `installer\wheels\`; the next build bundles them so users never compile. Without it, setup downloads a SHA-256-pinned prebuilt nvdiffrast wheel and builds diff-gaussian-rasterization if the tools are present.
+- `python installer/build_zip.py --relock` regenerates `installer/requirements-lock-win.txt` from `installer/requirements-win.in` (needs uv).
+- The installer is not code-signed, so SmartScreen shows "More info > Run anyway".
+
 ## Models (download up front)
 
 | Model | Used for | Licence | Download | Stored in |
 |-------|----------|---------|----------|-----------|
-| TRELLIS-image-large (Microsoft) | 3D generation | MIT | ~2.8 GB | Hugging Face cache (`%USERPROFILE%\.cache\huggingface`, or `HF_HOME`) |
+| TRELLIS-image-large (Microsoft) | 3D generation | MIT | ~2.8 GB | Hugging Face cache (`%USERPROFILE%\.cache\huggingface`, or `HF_HOME`; installed app: `%LOCALAPPDATA%\QuokkaForm\models`) |
 | DINOv2 ViT-L/14 with registers (Meta) | Image encoder inside TRELLIS | Apache-2.0 | ~1.2 GB | torch hub cache (`%USERPROFILE%\.cache\torch\hub`, or `TORCH_HOME`) |
 | BiRefNet lite | Background removal (default) | MIT | ~214 MB | `%USERPROFILE%\.u2net` (or `U2NET_HOME`) |
 | SAM 2.1 Small (Meta) | Select object / Auto-select | Apache-2.0 | ~176 MB | Hugging Face cache |
@@ -114,6 +138,9 @@ python app/main.py
 ```text
 ├── app/
 │   ├── main.py                 # Gradio UI
+│   ├── desktop.py              # QuokkaForm window (pywebview / WebView2), installed-app entry point
+│   ├── version.py              # App name, version, publisher
+│   ├── stubs/kaolin/           # Tiny stand-in for the one kaolin function TRELLIS uses
 │   ├── ui_theme.py             # QuokkaForm theme, CSS, logo header, favicon
 │   ├── assets/                 # Logo, icon (.ico + PNG sizes)
 │   ├── download_models.py      # Model preload: python -m app.download_models
@@ -132,9 +159,14 @@ python app/main.py
 │       ├── jobs.py             # One generation + its history folder (Create tab and Batch)
 │       ├── settings_store.py   # Remembered settings (JSON in the user config dir)
 │       ├── envcheck.py         # Startup system check (GPU, driver, RAM, disk)
+│       ├── paths.py            # Per-user data / models / logs folders, old cache reuse
+│       ├── instance.py         # Port choice, "is QuokkaForm already running?"
 │       └── api.py              # Optional FastAPI backend
 ├── TRELLIS/                    # Cloned by start.bat (not committed)
-├── start.bat                   # Windows launcher
+├── installer/                  # Setup script, lock file, build_zip, Inno Setup .iss
+├── QuokkaForm.cmd              # Portable launcher (first-run setup, then the window)
+├── QuokkaForm Setup.cmd        # Repair / reinstall the runtime
+├── start.bat                   # Developer launcher (browser; --desktop for the window)
 ├── requirements.txt
 ├── README.md
 └── LICENSE
@@ -348,4 +380,4 @@ At startup the app checks the PC (GPU, VRAM, NVIDIA driver, PyTorch/CUDA build, 
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+QuokkaForm's own code is MIT. See [LICENSE](LICENSE). It is distributed free and **non-commercial** because nvdiffrast and diff-gaussian-rasterization are; see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and [LICENCE_FINDINGS.md](LICENCE_FINDINGS.md).
