@@ -10,7 +10,9 @@ Without this, each model downloads silently the first time it is used
 (about 4.3 GB in total, TRELLIS alone 2.8 GB), which makes the first
 generation look stuck. The installer runs it after installing packages.
 
-Models and where they are stored:
+Models and where they are stored (on Windows under
+%LOCALAPPDATA%\\QuokkaForm\\models, see app/backend/paths.py; models already in
+the old default caches below are used from there and not downloaded again):
 - TRELLIS-image-large (microsoft, MIT): Hugging Face cache (HF_HOME,
   default ~/.cache/huggingface).
 - DINOv2 ViT-L/14 with registers (Meta, Apache-2.0), TRELLIS's image
@@ -30,6 +32,13 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, List, Optional
+
+if __package__ in (None, ""):  # run as a file: make "app" importable
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from app.backend import paths
+
+paths.apply_env()  # noqa: E402 - before huggingface_hub / torch are imported
 
 MB = 1024 ** 2
 

@@ -8,6 +8,12 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+# Model caches in %LOCALAPPDATA%\QuokkaForm\models (old caches still found).
+# Must run before gradio / huggingface_hub / torch read these variables.
+from app.backend import paths  # noqa: E402
+
+paths.apply_env()
+
 import gradio as gr
 from PIL import Image
 from app import download_models, selection_ui, ui_theme
@@ -514,7 +520,7 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                         choices=[(label, key) for key, (label, _) in BG_MODELS.items()],
                         value=DEFAULT_BG_MODEL,
                         label="Background model",
-                        info="Downloaded once on first use (to ~/.u2net). Runs on the CPU: BiRefNet lite takes "
+                        info="Downloaded once on first use (to the QuokkaForm models folder). Runs on the CPU: BiRefNet lite takes "
                         "~10 s per photo, BiRefNet full ~15-20 s, U2-Net / IS-Net under 1 s. BiRefNet needs ~6-7 GB of RAM "
                         "while it runs (freed before TRELLIS starts).",
                     )
@@ -738,7 +744,7 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
             gr.Markdown("Setup", elem_classes="qf-section-title")
             with gr.Accordion("Models", open=True):
                 gr.Markdown(
-                    "All models QuokkaForm uses, downloaded once (Hugging Face cache, torch hub cache and `~/.u2net`). "
+                    "All models QuokkaForm uses, downloaded once into the QuokkaForm models folder (`%LOCALAPPDATA%\\QuokkaForm\\models`; models already in the old Hugging Face / torch / `~/.u2net` caches are used from there). "
                     "Downloading them here, or with `start.bat --download-models`, avoids a long silent wait on the "
                     "first generation. Other background models (BiRefNet full, IS-Net, U2-Net) download when first "
                     "chosen."
