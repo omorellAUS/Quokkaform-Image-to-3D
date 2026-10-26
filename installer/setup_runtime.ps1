@@ -6,7 +6,8 @@
     Installs everything QuokkaForm needs for the current user, without admin
     rights and without a system Python:
       1. checks the NVIDIA GPU, driver and VRAM (friendly messages)
-      2. Python 3.10 managed by uv     -> %LOCALAPPDATA%\QuokkaForm\runtime\python
+      2. Python 3.10 (uv download, else the same pinned build directly,
+         else an installed Python 3.10) -> %LOCALAPPDATA%\QuokkaForm\runtime\python
       3. a virtual environment         -> %LOCALAPPDATA%\QuokkaForm\runtime\venv
       4. the pinned packages (installer\requirements-lock-win.txt, torch 2.5.1 + CUDA 12.4)
       5. nvdiffrast: bundled wheel, else the pinned prebuilt wheel (SHA-256
@@ -66,6 +67,14 @@ $GoodVramMB = 11500                 # 12 GB cards: everything at default setting
 $NvdrWheelName = 'nvdiffrast-0.4.0+cu124torch2.5-cp310-cp310-win_amd64.whl'
 $NvdrWheelUrl  = 'https://github.com/PozzettiAndrea/cuda-wheels/releases/download/nvdiffrast-latest/nvdiffrast-0.4.0%2Bcu124torch2.5-cp310-cp310-win_amd64.whl'
 $NvdrWheelSha  = '63a17c0b23308ef7253d90ca0a763f1cf0e6916b1885621a0da4b5a3f271b873'
+# Python 3.10 for the runtime. uv installs it; the same python-build-standalone
+# build (the one uv 0.13.5 picks for 3.10.22) is the direct-download fallback.
+$PyVersion    = '3.10.22'
+$PyRoot       = Join-Path $Runtime 'python'
+$PyDirName    = 'cpython-3.10.22-windows-x86_64-none'
+$PyArchive    = 'cpython-3.10.22+20261009-x86_64-pc-windows-msvc-install_only_stripped.tar.gz'
+$PyArchiveUrl = 'https://github.com/astral-sh/python-build-standalone/releases/download/20261009/cpython-3.10.22%2B20261009-x86_64-pc-windows-msvc-install_only_stripped.tar.gz'
+$PyArchiveSha = 'f20288c45ff11e7fe026f40ddcfb2acfe695cec18860746639e289142a589745'
 # Sources (GitHub archives at pinned commits; no Git needed)
 $NvdrSource = 'nvdiffrast @ https://github.com/NVlabs/nvdiffrast/archive/253ac4fcea7de5f396371124af597e6cc957bfae.zip'
 $DgrSource  = 'diff_gaussian_rasterization @ https://github.com/autonomousvision/mip-splatting/archive/dda02ab5ecf45d6edb8c540d9bb65c7e451345a9.zip#subdirectory=submodules/diff-gaussian-rasterization'
@@ -124,12 +133,21 @@ function Ask([string]$Question, [bool]$Default) {
 # Run a program, show and log its output (stdout and stderr), return the exit code.
 function Invoke-Tool([string]$Exe, [string[]]$Arguments) {
     Add-LogLine ('> "' + $Exe + '" ' + ($Arguments -join ' '))
+    $script:ToolOutput = @()
     & $Exe @Arguments 2>&1 | ForEach-Object {
         $line = "$_"
         Write-Host $line
         Add-LogLine $line
+        $script:ToolOutput += $line
     }
     return $LASTEXITCODE
+}
+
+# The error lines of the last Invoke-Tool call (for messages).
+function Get-ToolError {
+    $errors = @($script:ToolOutput | Where-Object { $_ -match '^\s*(error|cause|caused by)' })
+    if ($errors.Count -eq 0) { $errors = @($script:ToolOutput | Select-Object -Last 3) }
+    return (($errors | ForEach-Object { $_.Trim() }) -join ' / ')
 }
 
 # True if the runtime's Python can import the module.
@@ -228,6 +246,128 @@ function Initialize-Toolchain {
     return $true
 }
 
+# True if $Exe is a working 64-bit Python 3.10.
+function Test-Python([string]$Exe) {
+    if (-not $Exe -or -not (Test-Path -LiteralPath $Exe)) { return $false }
+    & $Exe -c 'import sys, struct; sys.exit(0 if sys.version_info[:2] == (3, 10) and struct.calcsize(''P'') == 8 else 1)' 2>$null | Out-Null
+    return ($LASTEXITCODE -eq 0)
+}
+
+function Test-ReparsePoint([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    return ($null -ne $item) -and (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+}
+
+# A Python 3.10 already unpacked in runtime\python, in a real folder (never
+# through uv's 'cpython-3.10-...' junction). Newest patch version first.
+function Find-RuntimePython {
+    $dirs = @(Get-ChildItem -LiteralPath $PyRoot -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^cpython-3\.10\.\d+-windows-x86_64-none$' -and -not (Test-ReparsePoint $_.FullName) } |
+        Sort-Object { [int]($_.Name -replace '^cpython-3\.10\.(\d+)-.*$', '$1') } -Descending)
+    foreach ($d in $dirs) {
+        $exe = Join-Path $d.FullName 'python.exe'
+        if (Test-Python $exe) { return $exe }
+    }
+    return $null
+}
+
+# 1st way: uv downloads and unpacks Python. uv then also makes a
+# 'cpython-3.10-...' junction; some PCs block that (Windows error 448
+# "untrusted mount point", e.g. OneDrive Files On-Demand or security
+# software) and uv reports failure although Python is unpacked and fine.
+# QuokkaForm never uses the junction, so only the unpacked folder counts.
+function Install-PythonWithUv {
+    $env:UV_PYTHON_INSTALL_DIR = $PyRoot
+    $code = Invoke-Tool $Uv @('python', 'install', $PyVersion, '--no-bin', '--no-registry')
+    Remove-Item Env:UV_PYTHON_INSTALL_DIR -ErrorAction SilentlyContinue
+    $script:UvPythonError = ''
+    if ($code -ne 0) { $script:UvPythonError = Get-ToolError }
+    $exe = Find-RuntimePython
+    if ($exe -and $code -ne 0) {
+        Say ('uv could not make its optional "cpython-3.10" folder link (' + $script:UvPythonError + ').') 'Yellow'
+        Say 'That link is not needed: Python itself was unpacked correctly and is used directly.' 'Yellow'
+    }
+    return $exe
+}
+
+# 2nd way: the same Python build downloaded directly (SHA-256 checked) and
+# unpacked with Windows' own tar.exe.
+function Install-PythonDirect {
+    $archive = Join-Path $Downloads $PyArchive
+    $target = Join-Path $PyRoot $PyDirName
+    $tmp = Join-Path $PyRoot '.quokkaform-unpack'
+    try {
+        if (-not (Test-Path -LiteralPath $archive)) {
+            Say ('Downloading Python ' + $PyVersion + ': ' + $PyArchiveUrl)
+            Invoke-WebRequest -UseBasicParsing -Uri $PyArchiveUrl -OutFile ($archive + '.part')
+            Move-Item -Force -LiteralPath ($archive + '.part') -Destination $archive
+        }
+        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLower()
+        if ($hash -ne $PyArchiveSha) {
+            Remove-Item -LiteralPath $archive -ErrorAction SilentlyContinue
+            Say ('The Python download has an unexpected SHA-256 (' + $hash + '); not using it.') 'Yellow'
+            return $null
+        }
+        $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+        if (-not (Test-Path -LiteralPath $tar)) {
+            $cmd = Get-Command 'tar.exe', 'tar' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($null -eq $cmd) { Say 'tar.exe (part of Windows 10 1803 and newer) was not found.' 'Yellow'; return $null }
+            $tar = $cmd.Source
+        }
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -Recurse -Force -LiteralPath $tmp }
+        New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+        if ((Invoke-Tool $tar @('-xzf', $archive, '-C', $tmp)) -ne 0) { return $null }
+        if (Test-Path -LiteralPath $target) { Remove-Item -Recurse -Force -LiteralPath $target }
+        Move-Item -LiteralPath (Join-Path $tmp 'python') -Destination $target
+        Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
+    } catch {
+        Say ('Direct Python download / unpack failed: ' + $_.Exception.Message) 'Yellow'
+        return $null
+    }
+    $exe = Join-Path $target 'python.exe'
+    if (Test-Python $exe) { return $exe }
+    return $null
+}
+
+# 3rd way: a 64-bit Python 3.10 already installed on this PC (python.org).
+function Find-SystemPython {
+    $candidates = @()
+    $launcher = Get-Command 'py.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($launcher) {
+        $out = & $launcher.Source '-3.10-64' '-c' 'import sys; print(sys.executable)' 2>$null
+        if ($LASTEXITCODE -eq 0 -and $out) { $candidates += ("" + @($out)[0]).Trim() }
+    }
+    foreach ($c in @(Get-Command 'python.exe' -All -ErrorAction SilentlyContinue)) {
+        if ($c.Source -notmatch '\\WindowsApps\\') { $candidates += $c.Source }   # skip the Microsoft Store stub
+    }
+    $candidates += (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python310\python.exe')
+    if ($env:ProgramFiles) { $candidates += (Join-Path $env:ProgramFiles 'Python310\python.exe') }
+    foreach ($exe in $candidates) {
+        if (Test-Python $exe) { return $exe }
+    }
+    return $null
+}
+
+# The venv must point at the real Python folder, not at a junction.
+function Repair-VenvHome([string]$BaseExe) {
+    $cfg = Join-Path $Venv 'pyvenv.cfg'
+    if (-not (Test-Path -LiteralPath $cfg)) { return }
+    $want = Split-Path -Parent $BaseExe
+    $lines = @(Get-Content -LiteralPath $cfg)
+    $changed = $false
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match '^\s*home\s*=\s*(.*?)\s*$') {
+            $current = $Matches[1]
+            if ($current -ne $want) {
+                Say ('pyvenv.cfg: home ' + $current + ' -> ' + $want)
+                $lines[$i] = 'home = ' + $want
+                $changed = $true
+            }
+        }
+    }
+    if ($changed) { [System.IO.File]::WriteAllLines($cfg, [string[]]$lines) }
+}
+
 # ---------------------------------------------------------------- 0. start
 $Version = 'unknown'
 $versionFile = Join-Path $AppDir 'VERSION.txt'
@@ -283,8 +423,11 @@ if (-not (Test-Path $Uv)) {
     $Uv = $cmd.Source
 }
 $env:UV_CACHE_DIR = Join-Path $DataDir 'cache\uv'
-$env:UV_PYTHON_INSTALL_DIR = Join-Path $Runtime 'python'
-$env:UV_PYTHON_PREFERENCE = 'only-managed'   # never use or change a system Python
+# Python is chosen explicitly below (full path, never uv's minor-version
+# junction), so uv must not look for or download one by itself.
+Remove-Item Env:UV_PYTHON_INSTALL_DIR -ErrorAction SilentlyContinue
+Remove-Item Env:UV_PYTHON_PREFERENCE -ErrorAction SilentlyContinue
+$env:UV_PYTHON_DOWNLOADS = 'manual'          # only the explicit 'uv python install' below
 $env:UV_NO_CONFIG = '1'                      # ignore any uv.toml of the user
 $env:UV_HTTP_TIMEOUT = '300'
 $env:SAM2_BUILD_CUDA = '0'
@@ -309,9 +452,46 @@ if (Test-Path $VenvPy) {
     }
 }
 if (-not (Test-Path $VenvPy)) {
-    if ((Invoke-Tool $Uv @('venv', $Venv, '--python', '3.10')) -ne 0) {
-        Fail 'Could not install Python 3.10 / create the environment (internet connection?).'
+    New-Item -ItemType Directory -Force -Path $PyRoot | Out-Null
+    $BasePy = Find-RuntimePython
+    if ($BasePy) {
+        Say ('Python 3.10 is already unpacked: ' + $BasePy)
+    } else {
+        $BasePy = Install-PythonWithUv
     }
+    if (-not $BasePy) {
+        Say 'uv could not install Python; downloading the same Python build directly ...' 'Yellow'
+        $BasePy = Install-PythonDirect
+    }
+    if (-not $BasePy) {
+        Say 'Looking for a Python 3.10 (64-bit) already installed on this PC ...' 'Yellow'
+        $BasePy = Find-SystemPython
+        if ($BasePy) {
+            Warn ('Using the Python 3.10 installed at ' + $BasePy + '. Keep it installed while you use QuokkaForm ' +
+                  '(QuokkaForm does not change it).')
+        }
+    }
+    if (-not $BasePy) {
+        $detail = ''
+        if ($script:UvPythonError) { $detail = ' uv reported: ' + $script:UvPythonError + '.' }
+        if ($script:UvPythonError -match '448|untrusted mount point') {
+            Fail ('Could not set up Python 3.10.' + $detail + ' Windows error 448 means a file-system filter (often OneDrive ' +
+                  'Files On-Demand or security software) blocked a folder link; it is not an internet problem. ' +
+                  'Install Python 3.10 64-bit from https://www.python.org/downloads/release/python-31011/ ' +
+                  '(Windows installer 64-bit), then run the repair again: it will use that Python.')
+        }
+        Fail ('Could not set up Python 3.10.' + $detail + ' Check the internet connection (github.com must be reachable), ' +
+              'or install Python 3.10 64-bit from https://www.python.org/downloads/release/python-31011/ and run the repair again.')
+    }
+    # A half-made environment from an earlier failed run is removed first.
+    if (Test-Path $Venv) { Remove-Item -Recurse -Force $Venv -ErrorAction SilentlyContinue }
+    if ((Invoke-Tool $Uv @('venv', $Venv, '--python', $BasePy)) -ne 0) {
+        Fail ('Could not create the Python environment in ' + $Venv + ' (uv: ' + (Get-ToolError) + '). ' +
+              'Close QuokkaForm and any Python windows, then run the repair again.')
+    }
+    Repair-VenvHome $BasePy
+    if (-not (Test-Python $VenvPy)) { Fail ('The new Python environment in ' + $Venv + ' does not start.') }
+    Say ('Environment ready: ' + $Venv + ' (Python ' + $BasePy + ')')
 }
 Remove-Item $Marker -ErrorAction SilentlyContinue
 

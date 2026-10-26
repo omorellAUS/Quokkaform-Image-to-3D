@@ -18,7 +18,7 @@ prebuilt texture-bake part cannot be used, see "Textures" below.)
 
 Option A - Installer (recommended)
 ----------------------------------
-1. Run QuokkaForm-Setup-0.9.0.exe.
+1. Run QuokkaForm-Setup-0.9.1.exe.
    Windows SmartScreen may say "Windows protected your PC" because the
    installer is not code-signed (signing costs money). Click "More info",
    then "Run anyway".
@@ -33,7 +33,7 @@ Option A - Installer (recommended)
 
 Option B - Portable ZIP
 -----------------------
-1. Extract QuokkaForm-0.9.0-portable.zip anywhere (e.g. Documents).
+1. Extract QuokkaForm-0.9.1-portable.zip anywhere (e.g. Documents).
 2. Double-click QuokkaForm.cmd. The first time it runs the same setup,
    later it opens the app straight away.
 3. "QuokkaForm Setup.cmd" repairs or reinstalls.
@@ -43,6 +43,16 @@ Repair / reinstall
 Start menu > QuokkaForm Setup (repair), or "QuokkaForm Setup.cmd" in the
 install folder. Add -Reinstall to rebuild the Python environment:
   powershell -ExecutionPolicy Bypass -File installer\setup_runtime.ps1 -Reinstall
+
+If setup stops at "Python 3.10"
+------------------------------
+Setup gets Python 3.10 in this order: uv's download, then the same Python
+build downloaded directly (checked by SHA-256), then a 64-bit Python 3.10
+already installed on the PC (python.org). On some PCs Windows blocks the
+folder link uv makes ("os error 448 / untrusted mount point", often
+OneDrive Files On-Demand or security software); QuokkaForm 0.9.1 and later
+do not need that link. If all three fail, install Python 3.10 64-bit from
+https://www.python.org/downloads/release/python-31011/ and run the repair.
 
 Where things live
 -----------------
