@@ -11,9 +11,11 @@ Output history: every run is saved to its own folder.
         settings.json          every setting + status, timings, app/model info
         log.txt                the Export info text and the console output of the run
 
-<outputs> defaults to Documents/Image-to-3D/outputs (the Windows Documents
+<outputs> defaults to Documents/QuokkaForm/outputs (the Windows Documents
 folder, also when it is moved to OneDrive), IMG3D_OUTPUT_DIR or the
-'Outputs folder' setting override it.
+'Outputs folder' setting override it. Runs saved by older versions in
+Documents/Image-to-3D/outputs are still listed in History (never
+moved).
 """
 
 import datetime as _dt
@@ -61,9 +63,33 @@ def documents_dir() -> Path:
     return Path.home() / "Documents"
 
 
+APP_DIR_NAME = "QuokkaForm"
+LEGACY_DIR_NAME = "Image-to-3D"  # before the QuokkaForm name
+
+
 def default_output_root() -> Path:
     env = os.environ.get("IMG3D_OUTPUT_DIR")
-    return Path(env) if env else documents_dir() / "Image-to-3D" / "outputs"
+    return Path(env) if env else documents_dir() / APP_DIR_NAME / "outputs"
+
+
+def legacy_output_root() -> Optional[Path]:
+    """Documents/Image-to-3D/outputs from older versions, if it exists (and
+    no IMG3D_OUTPUT_DIR override is set)."""
+    if os.environ.get("IMG3D_OUTPUT_DIR"):
+        return None
+    p = documents_dir() / LEGACY_DIR_NAME / "outputs"
+    return p if p.is_dir() else None
+
+
+def history_roots(configured: Optional[str] = None) -> List[Path]:
+    """Folders the History tab lists: the outputs folder, plus the old
+    Image-to-3D one when the default folder is used."""
+    roots = [output_root(configured)]
+    if not (configured or "").strip():
+        old = legacy_output_root()
+        if old is not None and old.resolve() != roots[0].resolve():
+            roots.append(old)
+    return roots
 
 
 def output_root(configured: Optional[str] = None) -> Path:
@@ -219,7 +245,7 @@ class Run:
         if extra:
             self.meta.update(extra)
         (self.folder / "settings.json").write_text(json.dumps(self.meta, indent=2, default=str), encoding="utf-8")
-        log = [f"Free Image-to-3D {APP_VERSION} - {self.meta['created']} - status: {status}"]
+        log = [f"QuokkaForm {APP_VERSION} - {self.meta['created']} - status: {status}"]
         if error:
             log += ["", "ERROR: " + error]
         if info:
@@ -270,6 +296,14 @@ def list_runs(root: Path, limit: int = 200) -> List[dict]:
                          thumb=str(thumb) if thumb else None, files=meta.get("files", {}),
                          error=meta.get("error")))
     return runs
+
+
+def list_runs_many(roots: Iterable[Path], limit: int = 200) -> List[dict]:
+    """list_runs over several folders, merged newest first (folder names
+    start with the date and time)."""
+    runs = [r for root in roots for r in list_runs(root, limit)]
+    runs.sort(key=lambda r: os.path.basename(r["folder"]), reverse=True)
+    return runs[:limit]
 
 
 def run_caption(r: dict) -> str:

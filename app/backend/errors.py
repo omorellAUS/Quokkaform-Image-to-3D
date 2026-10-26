@@ -62,7 +62,7 @@ def oom_advice(settings: Optional[dict] = None) -> str:
         tips.append("use fewer photos" + (" or the Stochastic mode" if s.get("multi_image_mode") == "multidiffusion" else ""))
     tips.append("close other programs that use the graphics card (games, video editors, other AI apps, "
                 "browser tabs with 3D content)")
-    tips.append("restart the app if it keeps happening")
+    tips.append("restart QuokkaForm if it keeps happening")
     return "Try: " + "; ".join(tips) + "."
 
 
@@ -131,13 +131,13 @@ def friendly_message(exc: BaseException, action: str = "Generation", settings: O
                 f"{MIN_DRIVER_TEXT} or newer from https://www.nvidia.com/drivers (or the NVIDIA App), "
                 f"restart the PC and try again. {CONSOLE}")
     if kind == "no_cuda":
-        return (f"{action} failed: no usable NVIDIA GPU was found (CUDA is not available). This app needs an "
+        return (f"{action} failed: no usable NVIDIA GPU was found (CUDA is not available). QuokkaForm needs an "
                 "NVIDIA graphics card with an up-to-date driver. If you have one, update the driver from "
                 "https://www.nvidia.com/drivers; if the console says PyTorch is a CPU-only build, run "
                 f"'start.bat --reinstall'. {CONSOLE}")
     if kind == "old_gpu":
         return (f"{action} failed: this graphics card is too old for a GPU feature in use (flash-attn needs an "
-                "RTX 30xx or newer). Close the app, set ATTN_BACKEND=xformers (see README) and start again. "
+                "RTX 30xx or newer). Close QuokkaForm, set ATTN_BACKEND=xformers (see README) and start again. "
                 f"{CONSOLE}")
     if kind == "corrupt":
         return (f"{action} failed: a downloaded model file is damaged (probably an interrupted download). "

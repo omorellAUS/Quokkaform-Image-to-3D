@@ -1,6 +1,20 @@
-# Free Image-to-3D
+<p align="left"><img src="app/assets/quokkaform_logo.png" alt="QuokkaForm - Images To Mesh" height="110"></p>
 
-Open-source local image-to-3D tool. Upload a photo (or 2-6 photos of the same object) and get a downloadable mesh (GLB, OBJ, STL, PLY).
+# QuokkaForm – Images To Mesh
+
+QuokkaForm (formerly *Free Image-to-3D*) is a free, open-source, local image-to-3D tool. Upload a photo of a real object (or 2-6 photos of it from different sides) and get a downloadable, printable mesh (GLB, OBJ, STL, PLY): background removal, then TRELLIS on your NVIDIA GPU, all on your own PC.
+
+> Free to use, but some parts it depends on (nvdiffrast, the Inria gaussian rasteriser) are **non-commercial / research only**; see [LICENCE_FINDINGS.md](LICENCE_FINDINGS.md) before using it for paid work.
+
+## Screenshots
+
+| Create | Select object & export settings |
+|---|---|
+| ![Create tab](docs/screenshots/create.png) | ![Select object and Mesh export](docs/screenshots/create_settings.png) |
+| **Batch** | **History** |
+| ![Batch tab](docs/screenshots/batch.png) | ![History tab](docs/screenshots/history.png) |
+
+*(Placeholders: add the PNGs under `docs/screenshots/`.)*
 
 **Current status: Beta (v0.2)**  
 Single-image and (experimental) multi-image modes use TRELLIS (`microsoft/TRELLIS-image-large`) on an NVIDIA CUDA GPU. The alpha used TripoSR.
@@ -36,7 +50,7 @@ Single-image and (experimental) multi-image modes use TRELLIS (`microsoft/TRELLI
 - Texture bake: **Fast** (default, one pass, seconds), **Quality** (TRELLIS optimisation, slower, about 4 GB more VRAM) or **None** (untextured GLB, fastest; STL printing does not use texture)
 - Per-stage timings and peak VRAM in the console and the Export info box; the UI shows which stage is running
 - Windows launcher (`start.bat`) that sets up a virtual environment and dependencies on first run
-- **Output history**: every run saved to `Documents\Image-to-3D\outputs\<date>_<time>_<name>\` (photos, cut-outs, all exports, video, settings, log) and browsable in the **History** tab
+- **Output history**: every run saved to `Documents\QuokkaForm\outputs\<date>_<time>_<name>\` (photos, cut-outs, all exports, video, settings, log) and browsable in the **History** tab
 - **Remembered settings** (with **Reset settings to defaults**), plain-language error messages and a **System check** / **Models** download page (**Setup** tab, or `start.bat --download-models`)
 - The 360° video adapts to the free VRAM and time limit, so it cannot make a generation hang
 
@@ -51,12 +65,12 @@ Single-image and (experimental) multi-image modes use TRELLIS (`microsoft/TRELLI
 ## Quick start (Windows)
 
 1. Install Python 3.10 from [python.org](https://www.python.org/downloads/) and check **Add python.exe to PATH**.
-2. Download or clone this repo.
-3. Double-click `start.bat`.
+2. Download or clone this repo (`git clone https://github.com/omorellAUS/Image-to-3D_Meshtastic.git`; the repository keeps its old name) and open the folder.
+3. Double-click `start.bat` (the window title and banner say *QuokkaForm - Images To Mesh*).
    - It creates a Python 3.10 virtual environment
    - Clones TRELLIS into `TRELLIS\` if needed
    - Installs PyTorch 2.5.1 (CUDA 12.4) and the other dependencies (first run only; run `start.bat --reinstall` to force a reinstall)
-   - Starts the Gradio app at http://localhost:7860
+   - Starts QuokkaForm in your browser at http://127.0.0.1:7860 (local only; set `IMG3D_HOST=0.0.0.0` to reach it from other PCs on your network)
 
 First run takes longer while packages download. Then download the models (about 4.3 GB) **before** the first generation, so it does not sit silently for many minutes:
 
@@ -100,6 +114,8 @@ python app/main.py
 ```text
 ├── app/
 │   ├── main.py                 # Gradio UI
+│   ├── ui_theme.py             # QuokkaForm theme, CSS, logo header, favicon
+│   ├── assets/                 # Logo, icon (.ico + PNG sizes)
 │   ├── download_models.py      # Model preload: python -m app.download_models
 │   ├── selection_ui.py         # Select-object editor callbacks
 │   └── backend/
@@ -288,7 +304,9 @@ Every photo is saved like a normal run (its own folder, `"kind": "batch"` in set
 
 Every run is saved automatically (untick **Save every run to the outputs folder** under *Outputs folder and run name* to stop that) to
 
-`Documents\Image-to-3D\outputs\<date>_<time>_<name>\`
+`Documents\QuokkaForm\outputs\<date>_<time>_<name>\`
+
+Runs saved by the earlier *Image-to-3D* version in `Documents\Image-to-3D\outputs` are not moved; while QuokkaForm uses its default outputs folder, the History tab lists them too (newest first, mixed in with the new ones).
 
 (the real Windows Documents folder, also when OneDrive has moved it; change it with **Outputs folder** or `IMG3D_OUTPUT_DIR`). `<name>` is the optional **Run name** (batch mode uses the file name). Each folder holds:
 
@@ -303,7 +321,7 @@ The **History** tab lists the runs newest first with a thumbnail, name, date and
 
 ## Remembered settings
 
-The app remembers the settings you last used (generation, background removal, export including Flatten base and cut height, target size in mm, triangle count, quad mesh, 360° video on/off and its length, auto-select, outputs folder) and loads them every time the page opens. They are saved when you press **Generate 3D**, **Re-export**, **Preview cutout** or **Start batch**, to `%APPDATA%\Image-to-3D\settings.json` on Windows (`~/.image-to-3d/settings.json` elsewhere; `IMG3D_CONFIG_DIR` changes the folder). **Reset settings to defaults** (under the Generate button) puts everything back. A damaged or hand-edited file never stops the app: invalid entries fall back to their defaults.
+The app remembers the settings you last used (generation, background removal, export including Flatten base and cut height, target size in mm, triangle count, quad mesh, 360° video on/off and its length, auto-select, outputs folder) and loads them every time the page opens. They are saved when you press **Generate 3D**, **Re-export**, **Preview cutout** or **Start batch**, to `%APPDATA%\QuokkaForm\settings.json` on Windows (`~/.quokkaform/settings.json` elsewhere; `IMG3D_CONFIG_DIR` changes the folder). If that file does not exist yet, the settings saved by the earlier *Image-to-3D* version (`%APPDATA%\Image-to-3D\settings.json`) are loaded instead, and the next save writes the new file (the old one is left untouched). **Reset settings to defaults** (under the Generate button) puts everything back. A damaged or hand-edited file never stops the app: invalid entries fall back to their defaults.
 
 ## Error messages and the system check
 
@@ -326,7 +344,7 @@ At startup the app checks the PC (GPU, VRAM, NVIDIA driver, PyTorch/CUDA build, 
 
 - TripoSR (alpha) is single-image only and relatively fast/low-VRAM.
 - TRELLIS gives higher quality and supports multi-image input, but needs more VRAM and setup (CUDA extensions, Python 3.10 wheels).
-- This is an open-source MIT project. Model weights are downloaded separately on first use.
+- QuokkaForm is an open-source MIT project (the GitHub repository and the Python package `app` keep their old names). Model weights are downloaded separately on first use.
 
 ## License
 

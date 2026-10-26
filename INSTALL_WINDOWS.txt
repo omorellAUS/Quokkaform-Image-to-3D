@@ -1,5 +1,5 @@
-Free Image-to-3D — Downloadable Package
-=======================================
+QuokkaForm - Images To Mesh — Downloadable Package
+===================================================
 
 End user steps:
 1. Download the ZIP from the GitHub repo and extract it.
@@ -9,7 +9,14 @@ End user steps:
    (use "start.bat --reinstall" to reinstall dependencies).
 4. Download the models (about 4.3 GB) up front: start.bat --download-models
    (or Setup > Models > Download missing models in the app).
-5. Browser opens at http://127.0.0.1:7860
+5. Browser opens at http://127.0.0.1:7860 (QuokkaForm)
+
+Where your files go:
+- Every model: Documents\QuokkaForm\outputs\<date>_<time>_<name>\
+  (runs saved by the earlier "Image-to-3D" version stay in
+  Documents\Image-to-3D\outputs and still show in the History tab)
+- Remembered settings: %APPDATA%\QuokkaForm\settings.json
+  (the old %APPDATA%\Image-to-3D\settings.json is read once if there is no new file)
 
 User requirements:
 - Windows 10/11

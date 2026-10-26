@@ -280,7 +280,7 @@ def main(argv=None) -> int:
     ap.add_argument("--only", default="", help=f"comma-separated subset of: {','.join(SPECS)}")
     args = ap.parse_args(argv)
     keys = [k.strip() for k in args.only.split(",") if k.strip()] or list(SPECS)
-    print("Free Image-to-3D: models")
+    print("QuokkaForm: models")
     rows = [r for r in status() if r["key"] in keys]
     _print_table(rows)
     if args.check:

@@ -1,9 +1,10 @@
 @echo off
 setlocal
+title QuokkaForm - Images To Mesh
 
 echo ========================================
-echo   Free Image-to-3D  -  Windows Launcher
-echo   (TRELLIS, CUDA GPU build)
+echo   QuokkaForm - Images To Mesh
+echo   Windows Launcher (TRELLIS, CUDA GPU build)
 echo ========================================
 
 cd /d "%~dp0"

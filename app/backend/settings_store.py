@@ -7,8 +7,10 @@ are saved as JSON when they are used (Generate, Batch, Re-export, Preview)
 and loaded into the UI every time the page opens. 'Reset to defaults'
 restores DEFAULTS and saves them.
 
-Location: IMG3D_CONFIG_DIR if set, else %APPDATA%\\Image-to-3D on Windows,
-else ~/.image-to-3d; file settings.json. Unknown keys are ignored and a
+Location: IMG3D_CONFIG_DIR if set, else %APPDATA%\\QuokkaForm on Windows,
+else ~/.quokkaform; file settings.json. Settings saved by older versions
+(%APPDATA%\\Image-to-3D, ~/.image-to-3d) are read when the new file does not
+exist yet; the next save writes the new location (the old file is left alone). Unknown keys are ignored and a
 missing, damaged or out-of-range value falls back to its default, so an old
 or hand-edited file can never stop the app from starting.
 """
@@ -83,11 +85,15 @@ SCHEMA: Dict[str, tuple] = {
     "size_axis": ("longest", _choice("longest", "x", "y", "z")),
     "flatten": (False, _bool),
     "cut_mm": (1.0, _num(0.1, 1000)),
-    "output_dir": ("", _text),        # "" = default (Documents/Image-to-3D/outputs)
+    "output_dir": ("", _text),        # "" = default (Documents/QuokkaForm/outputs)
     "save_history": (True, _bool),
 }
 KEYS = list(SCHEMA)
 DEFAULTS = {k: d for k, (d, _) in SCHEMA.items()}
+
+
+APP_DIR_NAME = "QuokkaForm"
+LEGACY_DIR_NAME = "Image-to-3D"  # before the QuokkaForm name
 
 
 def config_dir() -> Path:
@@ -95,12 +101,32 @@ def config_dir() -> Path:
     if env:
         return Path(env)
     if sys.platform.startswith("win") and os.environ.get("APPDATA"):
-        return Path(os.environ["APPDATA"]) / "Image-to-3D"
+        return Path(os.environ["APPDATA"]) / APP_DIR_NAME
+    return Path.home() / ".quokkaform"
+
+
+def legacy_config_dir() -> Optional[Path]:
+    """Where older versions kept settings.json (None with IMG3D_CONFIG_DIR)."""
+    if os.environ.get("IMG3D_CONFIG_DIR"):
+        return None
+    if sys.platform.startswith("win") and os.environ.get("APPDATA"):
+        return Path(os.environ["APPDATA"]) / LEGACY_DIR_NAME
     return Path.home() / ".image-to-3d"
 
 
 def settings_path() -> Path:
     return config_dir() / FILENAME
+
+
+def _read_path() -> Path:
+    """The file to read: the new one, else the old Image-to-3D one if present."""
+    p = settings_path()
+    if p.is_file():
+        return p
+    old = legacy_config_dir()
+    if old is not None and (old / FILENAME).is_file():
+        return old / FILENAME
+    return p
 
 
 def validate(values: Dict[str, Any], log: Optional[Callable] = None) -> Dict[str, Any]:
@@ -119,7 +145,7 @@ def validate(values: Dict[str, Any], log: Optional[Callable] = None) -> Dict[str
 
 def load(log: Callable = print) -> Dict[str, Any]:
     """Saved settings (defaults for anything missing or invalid)."""
-    p = settings_path()
+    p = _read_path()
     if not p.is_file():
         return dict(DEFAULTS)
     try:

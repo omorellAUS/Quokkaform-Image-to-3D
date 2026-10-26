@@ -22,7 +22,7 @@ from .runtime import free_cuda, release_exception
 from .selection import parse_selections
 from .texturing import check_texture_mode
 
-app = FastAPI(title="Free Image-to-3D API", version="1.0")
+app = FastAPI(title="QuokkaForm API", version="1.0")
 
 MEDIA_TYPES = {
     "glb": "model/gltf-binary",
@@ -34,7 +34,7 @@ MEDIA_TYPES = {
 
 @app.get("/")
 def root():
-    return {"message": "Free Image-to-3D API. POST /generate with an image."}
+    return {"message": "QuokkaForm (Images To Mesh) API. POST /generate with an image."}
 
 
 # Plain (sync) def: FastAPI runs it in a worker thread, so the long GPU job

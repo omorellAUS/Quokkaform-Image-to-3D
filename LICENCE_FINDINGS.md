@@ -1,4 +1,4 @@
-# Licence findings (2026-10-25)
+# QuokkaForm licence findings (2026-10-25)
 
 Short version for the owner. Details per package: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). This is a technical audit, not legal advice; for the business question below a short check with a lawyer is worth it.
 

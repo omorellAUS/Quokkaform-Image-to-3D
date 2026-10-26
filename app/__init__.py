@@ -1,1 +1,1 @@
-# Free Image-to-3D package
+# QuokkaForm (Images To Mesh) package

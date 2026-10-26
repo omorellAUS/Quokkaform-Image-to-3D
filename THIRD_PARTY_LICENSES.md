@@ -1,6 +1,6 @@
 # Third-party licences
 
-Free Image-to-3D itself is MIT (see [LICENSE](LICENSE)). It runs on top of the packages and model weights below; none of them is part of this repository: `start.bat` installs the packages from PyPI / GitHub / NVIDIA and the models download from Hugging Face, Meta, GitHub (rembg releases) on the user's PC.
+QuokkaForm itself is MIT (see [LICENSE](LICENSE)). It runs on top of the packages and model weights below; none of them is part of this repository: `start.bat` installs the packages from PyPI / GitHub / NVIDIA and the models download from Hugging Face, Meta, GitHub (rembg releases) on the user's PC.
 
 Checked 2026-10-25 from each project's LICENSE file, PyPI metadata or model card, for the versions pinned in `requirements.txt` (and the full Windows dependency lock from the installer research, 173 packages). **This is a technical audit, not legal advice.** See [LICENCE_FINDINGS.md](LICENCE_FINDINGS.md) for what it means for a public installer and for commercial use.
 

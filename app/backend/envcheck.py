@@ -104,7 +104,7 @@ def environment_report(models_missing_mb: float = 0.0, model_dir: Optional[Path]
     }
     problems: List[Tuple[str, str]] = r["problems"]
     if sys.version_info[:2] != (3, 10):
-        problems.append(("warning", f"Python {r['python']}: this app is built for Python 3.10 (the prebuilt "
+        problems.append(("warning", f"Python {r['python']}: QuokkaForm is built for Python 3.10 (the prebuilt "
                                     "flash-attn / kaolin wheels are cp310)."))
     try:
         import torch
@@ -129,7 +129,7 @@ def environment_report(models_missing_mb: float = 0.0, model_dir: Optional[Path]
                                   "to install the CUDA 12.4 build."))
     elif r["torch"] and not r["cuda_available"]:
         if smi is None:
-            problems.append(("error", "No NVIDIA GPU / driver found (CUDA is not available). This app needs an "
+            problems.append(("error", "No NVIDIA GPU / driver found (CUDA is not available). QuokkaForm needs an "
                                       "NVIDIA graphics card (12 GB VRAM recommended) with a current driver."))
         else:
             problems.append(("error", f"An NVIDIA GPU ({smi['name']}, driver {smi['driver']}) was found but CUDA "
