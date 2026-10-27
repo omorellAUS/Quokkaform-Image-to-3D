@@ -17,7 +17,7 @@
 #define AppName "QuokkaForm"
 #define AppFullName "QuokkaForm - Images To Mesh"
 ; Keep in sync with app/version.py (tests/test_installer_files.py checks it)
-#define AppVersion "0.9.1"
+#define AppVersion "0.9.2"
 #define AppPublisher "Perth Resoles"
 #define SourceDir "..\dist\QuokkaForm"
 #define AppIcon "app\assets\quokkaform.ico"

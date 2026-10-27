@@ -45,11 +45,17 @@ def check_imports(checks=CHECKS, importer=importlib.import_module):
     for module, label, required, hint in checks:
         try:
             m = importer(module)
-            detail = getattr(m, "__version__", "") or "ok"
-            rows.append((label, True, required, str(detail)))
         except Exception as e:  # noqa: BLE001 - report every kind of failure
             msg = f"{type(e).__name__}: {e}".splitlines()[0][:200]
             rows.append((label, False, required, msg + (f" ({hint})" if hint else "")))
+            continue
+        try:
+            # some packages (utils3d) resolve unknown attributes lazily as
+            # submodules and raise ModuleNotFoundError for __version__
+            detail = getattr(m, "__version__", "") or "ok"
+        except Exception:  # noqa: BLE001 - imported fine, only no version
+            detail = "ok"
+        rows.append((label, True, required, str(detail)))
     return rows
 
 

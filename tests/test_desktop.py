@@ -125,6 +125,7 @@ def test_end_to_end_starts_serves_and_stops(tmp_path):
     # log file and window size were written
     logs = list((tmp_path / "data" / "logs").glob("quokkaform-*.log"))
     assert logs and "UI ready" in logs[0].read_text(encoding="utf-8")
+    assert "Queue check: OK" in logs[0].read_text(encoding="utf-8")   # 0.9.2: queued events work
     assert json.loads((tmp_path / "cfg" / "window.json").read_text())["width"] == 1500
     assert time.time() - t0 < 240
 
