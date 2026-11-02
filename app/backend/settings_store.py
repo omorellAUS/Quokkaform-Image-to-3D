@@ -69,6 +69,11 @@ SCHEMA: Dict[str, tuple] = {
     "remove_enclosed": (True, _bool),
     "bg_tolerance": (DEFAULT_TOLERANCE, _num(0, 100, True)),
     "auto_select": (False, _bool),
+    "cleanup": (False, _bool),                # AI Cleanup (off by default)
+    "cleanup_color": (True, _bool),
+    "cleanup_shadows": (True, _bool),
+    "cleanup_feather": (True, _bool),
+    "feather_px": (2, _num(0, 10, True)),
     "seed": (42, _num(0, 2 ** 31 - 1, True)),
     "ss_steps": (25, _num(1, 50, True)),
     "ss_cfg": (5.0, _num(0.0, 10.0)),

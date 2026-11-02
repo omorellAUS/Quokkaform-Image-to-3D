@@ -17,7 +17,7 @@ paths.apply_env()
 import gradio as gr
 from PIL import Image
 from app import download_models, selection_ui, ui_theme
-from app.backend import batch, envcheck, history, scale as scaling, settings_store, video_frames
+from app.backend import batch, cleanup as ai_cleanup, envcheck, history, scale as scaling, settings_store, video_frames
 from app.backend.background import BG_MODELS, DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from app.backend.errors import check_image, friendly_message
 from app.backend.exporter import check_target_faces
@@ -25,7 +25,7 @@ from app.backend.model import MAX_IMAGES, MULTI_IMAGE_MODES, check_video_seconds
 from app.backend.views import MAX_INPUT_IMAGES, PRESET_INFO, PRESETS
 from app.backend.selection import SAM_DOWNLOAD_MB
 from app.backend.jobs import GenerationJob, oom_context, validate_settings
-from app.backend.processor import check_tolerance, export_from_raw, preview_cutout
+from app.backend.processor import check_tolerance, export_from_raw, preview_cleanup, preview_cutout
 from app.backend.runtime import free_cuda, release_exception
 from app.backend.texturing import DEFAULT_TEXTURE_MODE, TEXTURE_MODES, check_texture_mode
 
@@ -145,6 +145,11 @@ def run_pipeline(
     quality_preset="standard",
     video_state=None,
     video_pick=None,
+    cleanup=False,
+    cleanup_color=True,
+    cleanup_shadows=True,
+    cleanup_feather=True,
+    feather_px=2,
     progress=gr.Progress(),
 ):
     if batch.active() is not None:
@@ -161,6 +166,8 @@ def run_pipeline(
         scale_mode=scale_mode or "measure", turntable_mm=float(turntable_mm or 0),
         known_height_mm=float(known_height_mm or 0),
         quality_preset=quality_preset or "standard",
+        cleanup=bool(cleanup), cleanup_color=bool(cleanup_color), cleanup_shadows=bool(cleanup_shadows),
+        cleanup_feather=bool(cleanup_feather), feather_px=int(feather_px or 0),
     )
     try:
         validate_settings(settings)
@@ -255,6 +262,26 @@ def run_preview(
     except Exception as e:
         raise _ui_error(e, "Preview") from None
     return processed, "Preview only (TRELLIS not run)\n" + info
+
+
+def run_cleanup_preview(
+    input_image, input_mode, multi_images, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance,
+    sel_state=None, auto_select=None, quality_preset="standard", video_state=None, video_pick=None,
+    cleanup_color=True, cleanup_shadows=True, cleanup_feather=True, feather_px=2,
+):
+    """AI Cleanup before / after (background removal + the ticked steps), no TRELLIS."""
+    images = _collect_images(input_mode, input_image, multi_images, video_state, video_pick)
+    opts = ai_cleanup.options(True, cleanup_color, cleanup_shadows, cleanup_feather, feather_px)
+    try:
+        pairs, info = preview_cleanup(
+            images, opts, remove_bg=remove_bg, bg_model=check_bg_model(bg_model), clean_mask=bool(clean_mask),
+            remove_enclosed=bool(remove_enclosed), bg_tolerance=check_tolerance(bg_tolerance),
+            selections=selection_ui.selections_for(images, sel_state), auto_select=bool(auto_select),
+            quality_preset=quality_preset or "standard",
+        )
+    except Exception as e:
+        raise _ui_error(e, "Cleanup preview") from None
+    return pairs, info
 
 
 def run_reexport(
@@ -672,6 +699,23 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                     )
                     preview_btn = gr.Button("Preview cutout")
 
+                with gr.Accordion("AI Cleanup (before generation)", open=False):
+                    gr.Markdown(
+                        "Fixes the photo(s) after **background removal** (BiRefNet, the checkbox above) and before "
+                        "TRELLIS: white balance and brightness / contrast, a lift of shadows on the object (LAB), "
+                        "and a clean, slightly feathered mask edge. Used by Generate and Batch when switched on; "
+                        "the turntable scale reference always measures the untouched photo."
+                    )
+                    cleanup = gr.Checkbox(value=False, label="Enable AI Cleanup")
+                    with gr.Row():
+                        cleanup_color = gr.Checkbox(value=True, label="Auto brightness / contrast / white balance")
+                        cleanup_shadows = gr.Checkbox(value=True, label="Reduce shadows")
+                        cleanup_feather = gr.Checkbox(value=True, label="Refine / feather edges")
+                    feather_px = gr.Slider(0, 10, value=2, step=1, label="Edge feather (px)")
+                    cleanup_preview_btn = gr.Button("Preview before / after")
+                    cleanup_gallery = gr.Gallery(label="Before / after", columns=2, height=300)
+                    cleanup_info = gr.Markdown()
+
                 with gr.Accordion("Select object (click to keep / remove, SAM 2)", open=False):
                     gr.Markdown(
                         "For photos where automatic removal keeps too much (e.g. the **hand holding the object**). "
@@ -930,7 +974,8 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
         "size_axis": size_axis, "flatten": flatten, "cut_mm": cut_mm,
         "output_dir": output_dir, "save_history": save_history, "auto_select": auto_select,
         "scale_mode": scale_mode, "turntable_mm": turntable_mm, "known_height_mm": known_height_mm,
-        "quality_preset": quality_preset,
+        "quality_preset": quality_preset, "cleanup": cleanup, "cleanup_color": cleanup_color,
+        "cleanup_shadows": cleanup_shadows, "cleanup_feather": cleanup_feather, "feather_px": feather_px,
     }
     SETTING_KEYS[:] = [k for k in settings_store.KEYS if k in setting_components]
     settings_inputs = [setting_components[k] for k in SETTING_KEYS]
@@ -979,6 +1024,11 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
             quality_preset,
             video_state,
             video_pick,
+            cleanup,
+            cleanup_color,
+            cleanup_shadows,
+            cleanup_feather,
+            feather_px,
         ],
         outputs=[
             processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box,
@@ -992,6 +1042,15 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                 sel_state, auto_select, quality_preset, video_state, video_pick],
         outputs=[processed_image, info_box],
         api_name="preview_cutout",
+    )
+
+    cleanup_preview_btn.click(
+        fn=run_cleanup_preview,
+        inputs=[input_image, input_mode, multi_images, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance,
+                sel_state, auto_select, quality_preset, video_state, video_pick, cleanup_color, cleanup_shadows,
+                cleanup_feather, feather_px],
+        outputs=[cleanup_gallery, cleanup_info],
+        api_name="preview_cleanup",
     )
 
     reexport_btn.click(

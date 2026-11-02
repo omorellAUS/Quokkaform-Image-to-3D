@@ -14,7 +14,7 @@ import numpy as np
 import trimesh
 from PIL import Image
 
-from . import background, scale as scaling, selection as sam, views
+from . import background, cleanup as ai_cleanup, scale as scaling, selection as sam, views
 from .background import DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from .exporter import export_meshes
 from .model import MAX_IMAGES, VIDEO_SECONDS, TurntableJob, check_video_seconds, generate_trellis_mesh
@@ -77,6 +77,7 @@ def preprocess_with_note(
     selection: Optional[dict] = None,
     auto_select: bool = False,
     keep: Optional[dict] = None,
+    cleanup: Optional[dict] = None,
 ) -> Tuple[Image.Image, str]:
     """Return (the exact image that will be fed to TRELLIS, one-line note).
 
@@ -85,6 +86,11 @@ def preprocess_with_note(
     ('alpha', HxW uint8) whenever a mask was made from the photo (automatic
     removal or a selection). The turntable scale reference measures those
     (scale.measure_photo), since the cut-out no longer shows the turntable.
+    With cleanup it also gets 'before' (the framed image without cleanup).
+
+    cleanup: AI Cleanup options (cleanup.options(); None = off): colour,
+    shadow lift and edge feathering on the cut-out, after the mask is made
+    (the turntable is measured on the untouched photo) and before framing.
 
     - selection (Select object, SAM 2): {"mask": bool array at working
       resolution} from the UI, or {"points": [(x, y, 1|0)], "box": ...} in
@@ -140,9 +146,9 @@ def preprocess_with_note(
                 note += _clean_note(st, remove_enclosed)
             rgba = Image.fromarray(np.dstack([rgb, alpha]), "RGBA")
             _keep(keep, rgb, alpha)
-            return background.frame_for_trellis(rgba), note
+            return _frame(rgba, note, cleanup, keep)
         if _has_transparency(image):
-            return background.frame_for_trellis(image), "own transparency used (no background removal)"
+            return _frame(image, "own transparency used (no background removal)", cleanup, keep)
         if remove_bg:
             rgba, st = background.cutout(
                 image, bg_model, clean=clean_mask,
@@ -162,14 +168,15 @@ def preprocess_with_note(
                     sel, anote = None, f"failed ({e}), automatic background removal used"
                 if sel is not None:
                     p, snote = preprocess_with_note(
-                        image, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance, sel, keep=keep
+                        image, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance, sel, keep=keep,
+                        cleanup=cleanup,
                     )
                     # "selected object (SAM 2: ...)" -> the auto-select note + the clean-up part
                     return p, anote + re.sub(r"^selected object \(SAM 2: .*?point\(s\)(, box)?\)", "", snote)
                 note += f"; auto-select: {anote}"
             arr = np.asarray(rgba)
             _keep(keep, arr[..., :3], arr[..., 3])
-            return background.frame_for_trellis(rgba), note
+            return _frame(rgba, note, cleanup, keep)
     except ImportError:
         raise
     except Exception as e:
@@ -182,6 +189,19 @@ def preprocess_with_note(
         return image.convert("RGB"), f"WARNING: background removal failed ({e}); original image used"
 
     return image.convert("RGB"), "background kept (removal off)"
+
+
+def _frame(rgba: Image.Image, note: str, cleanup: Optional[dict], keep: Optional[dict]) -> Tuple[Image.Image, str]:
+    """AI Cleanup (if on) on the cut-out, then TRELLIS framing."""
+    if cleanup:
+        arr = np.asarray(rgba.convert("RGBA"))
+        if keep is not None:
+            keep["before"] = background.frame_for_trellis(rgba)
+        rgb, alpha, cnote = ai_cleanup.apply(arr[..., :3], arr[..., 3], cleanup)
+        rgba = Image.fromarray(np.dstack([rgb, alpha]), "RGBA")
+        if cnote:
+            note += "; " + cnote
+    return background.frame_for_trellis(rgba), note
 
 
 def _keep(keep: Optional[dict], rgb, alpha) -> None:
@@ -226,6 +246,33 @@ def preview_cutout(
     if vnote:
         notes.insert(0, vnote)
     return out, "\n".join(notes) + "\n" + timer.summary(vram=False)
+
+
+def preview_cleanup(
+    input_image: Union[Image.Image, Sequence[Image.Image]],
+    cleanup: Optional[dict],
+    remove_bg: bool = True,
+    bg_model: str = DEFAULT_BG_MODEL,
+    clean_mask: bool = True,
+    remove_enclosed: bool = True,
+    bg_tolerance: float = DEFAULT_TOLERANCE,
+    selections: Optional[Sequence[Optional[dict]]] = None,
+    auto_select: bool = False,
+    quality_preset: Optional[str] = None,
+) -> Tuple[List[Tuple[Image.Image, str]], str]:
+    """Before / after pairs of AI Cleanup ([(image, caption)], info), without TRELLIS."""
+    images = [input_image] if isinstance(input_image, Image.Image) else list(input_image)
+    sels = _selections_for(images, selections)
+    images, sels, _, _ = pick_inputs(images, sels, quality_preset)
+    cleanup = cleanup or ai_cleanup.options(True)
+    out, notes = [], []
+    for i, (im, sel) in enumerate(zip(images, sels), 1):
+        keep: dict = {}
+        after, note = preprocess_with_note(im, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance, sel,
+                                           auto_select, keep=keep, cleanup=cleanup)
+        out += [(keep.get("before", after), f"Photo {i} before"), (after, f"Photo {i} after")]
+        notes.append(f"Photo {i}: {note}")
+    return out, "\n".join(notes)
 
 
 def remove_small_components(
@@ -375,6 +422,7 @@ def run_generation(
     turntable_mm: Optional[float] = 0.0,
     known_height_mm: Optional[float] = 0.0,
     quality_preset: Optional[str] = None,
+    cleanup: Optional[dict] = None,
 ) -> RunResult:
     """Preprocess, TRELLIS, exports; the 360° video (if asked for) is left
     pending in result.video_job for finish_video(). See generate_and_export.
@@ -394,6 +442,8 @@ def run_generation(
     photos than the preset allows (up to views.MAX_INPUT_IMAGES), the
     sharpest, most different ones are picked; None = use the 1-8 images
     as given. result.extra['views'] records the choice.
+
+    cleanup: AI Cleanup options for every image (see preprocess_with_note).
     """
     scale_mode = scaling.check_scale_mode(scale_mode)
     bg_model = check_bg_model(bg_model)
@@ -409,7 +459,7 @@ def run_generation(
     with timer.stage(label, 0.0, kind="cpu"):
         results = [
             preprocess_with_note(im, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance, sel, auto_select,
-                                 keep=kp)
+                                 keep=kp, cleanup=cleanup)
             for im, sel, kp in zip(images, sels, keeps)
         ]
         sam.release()
@@ -473,6 +523,8 @@ def run_generation(
                  extents_mm=stats["extents_mm"], scale_text=scale_text)
     if views_meta:
         extra["views"] = views_meta
+    if cleanup:
+        extra["cleanup"] = dict(cleanup)
     return RunResult(
         processed=processed, paths=paths, info=info, raw_path=raw_path, timer=timer,
         single=isinstance(input_image, Image.Image), video_job=job, video_seconds=video_seconds,

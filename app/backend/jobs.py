@@ -15,7 +15,7 @@ added to the info text instead.
 import threading
 from typing import Callable, List, Optional
 
-from . import history, scale as scaling, views
+from . import cleanup as ai_cleanup, history, scale as scaling, views
 from .background import check_bg_model
 from .errors import friendly_message
 from .exporter import check_target_faces
@@ -72,7 +72,14 @@ def generation_kwargs(s: dict) -> dict:
         turntable_mm=float(s.get("turntable_mm") or 0),
         known_height_mm=float(s.get("known_height_mm") or 0),
         quality_preset=views.check_preset(s.get("quality_preset")),
+        cleanup=cleanup_options(s),
     )
+
+
+def cleanup_options(s: dict):
+    """AI Cleanup settings -> options (None when off)."""
+    return ai_cleanup.options(bool(s.get("cleanup")), s.get("cleanup_color", True), s.get("cleanup_shadows", True),
+                              s.get("cleanup_feather", True), s.get("feather_px", 2))
 
 
 def oom_context(s: dict, n_images: int = 1) -> dict:
