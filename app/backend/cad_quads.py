@@ -31,7 +31,7 @@ import contextlib
 import os
 import sys
 from collections import defaultdict
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import trimesh
@@ -281,10 +281,7 @@ def _remesh(m: trimesh.Trimesh, request: int):
     return np.asarray(v, dtype=np.float64), np.asarray(f, dtype=np.int64)
 
 
-def cad_quad_mesh(mesh: trimesh.Trimesh, target_quads: int = DEFAULT_QUADS, tries: int = 3):
-    """Print mesh (Z-up, mm) -> (vertices, polygons, report) for the CAD OBJ."""
-    target = check_quad_target(target_quads)
-    m = prepare(mesh)
+def _uniform(m: trimesh.Trimesh, target: int, tries: int):
     request = max(int(np.ceil(target / 4.0)), 4)  # Instant Meshes subdivides each face into 4 quads
     best = None
     for _ in range(tries):
@@ -298,36 +295,127 @@ def cad_quad_mesh(mesh: trimesh.Trimesh, target_quads: int = DEFAULT_QUADS, trie
         if abs(off) <= COUNT_TOLERANCE and rep["watertight"]:
             break
         request = max(4, int(round(request / (1 + off))))
-    v, polys, rep = best
+    return best
+
+
+def _groups_by_nearest(m, v, polys, labels, names) -> List[str]:
+    """Group name per polygon from the closest face of the segmented input mesh."""
+    from scipy.spatial import cKDTree
+
+    cent = np.array([v[p].mean(axis=0) for p in polys])
+    _, idx = cKDTree(m.triangles_center).query(cent)
+    return [names[int(labels[i])] for i in idx]
+
+
+def cad_quad_mesh(mesh: trimesh.Trimesh, target_quads: int = DEFAULT_QUADS, tries: int = 3,
+                  align: bool = True, feature_angle: float = None, group_flat: bool = True,
+                  flat_angle: float = None, adaptive: bool = True, return_source: bool = False):
+    """Print mesh (Z-up, mm) -> (vertices, polygons, report) for the CAD OBJ.
+
+    align / group_flat: feature-aligned patch remesh (cad_features): quad edges on the
+    creases and flat-region borders, flat faces as groups, adaptive density. If that
+    cannot be built the uniform Instant Meshes remesh is used (groups then come from the
+    nearest segmented face). rep["groups"] = group name per polygon (or None).
+    return_source: also return the prepared input mesh, moved like the output (for the
+    NURBS fit and deviation checks)."""
+    from . import cad_features as cf
+
+    target = check_quad_target(target_quads)
+    fa = cf.check_angle(feature_angle, cf.FEATURE_ANGLE, 5.0, 90.0)
+    fl = cf.check_angle(flat_angle, cf.FLAT_ANGLE, 0.5, 30.0)
+    m = prepare(mesh)
+    groups = None
+    feat = dict(mode="uniform", align=bool(align), group_flat=bool(group_flat), feature_angle=fa if align else None,
+                flat_angle=fl if group_flat else None, adaptive=False, note="")
+    if align or group_flat:
+        try:
+            with _quiet_stdout():
+                v, polys, groups, info = cf.feature_remesh(m, target, align, fa, group_flat, fl, adaptive)
+            rep = analyse(v, polys)
+            feat.update(mode="feature", adaptive=bool(info["adaptive"]), crease_edges=int(info["crease_edges"]))
+        except Exception as e:  # FeatureError or anything unexpected: never lose the export
+            v, polys, rep = _uniform(m, target, tries)
+            feat["note"] = f"feature-aligned remesh not possible ({e}); uniform quads used"
+            try:
+                h0 = float(np.sqrt(m.area / target))
+                labels, kinds, _ = cf.segment(m, h0, align, fa, group_flat, fl)
+                names = cf._group_names(kinds, np.bincount(labels, weights=m.area_faces, minlength=len(kinds)))
+                groups = _groups_by_nearest(m, v, polys, labels, names)
+            except Exception:
+                groups = None
+    else:
+        v, polys, rep = _uniform(m, target, tries)
     # back on the plate (remeshing moves the surface slightly)
     lo, hi = v.min(axis=0), v.max(axis=0)
-    v = v - [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, lo[2]]
+    shift = np.array([(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, lo[2]])
+    v = v - shift
     rep["target"] = target
     rep["extents"] = [float(x) for x in (hi - lo)]
+    rep["groups"] = groups
+    if groups is not None:
+        names = sorted(set(groups))
+        feat["regions"] = len(names)
+        feat["flat"] = sum(1 for n in names if n.startswith("flat"))
+        feat["curved"] = len(names) - feat["flat"]
+    rep["features"] = feat
+    if return_source:
+        src = m.copy()
+        src.apply_translation(-shift)
+        return v, polys, rep, src
     return v, polys, rep
 
 
-def write_obj(path: str, verts: np.ndarray, polys: List[List[int]], header: str = "") -> None:
+def write_obj(path: str, verts: np.ndarray, polys: List[List[int]], header: str = "",
+              groups: Optional[List[str]] = None) -> Optional[str]:
+    """OBJ (Z-up, mm). With groups: one `g` / `usemtl` block per group and a .mtl next to
+    it (flat groups blue/green, curved warm); returns the .mtl path."""
+    mtl_path = None
+    order = list(range(len(polys)))
+    if groups is not None:
+        order.sort(key=lambda i: (groups[i], i))
+        mtl_path = os.path.splitext(path)[0] + ".mtl"
+        from .cad_features import region_colours
+
+        names = sorted(set(groups))
+        cols = region_colours(names)
+        with open(mtl_path, "w", newline="\n") as f:
+            f.write("# QuokkaForm CAD quad mesh groups\n")
+            for n in names:
+                r, g, b = (c / 255.0 for c in cols[n][:3])
+                f.write(f"newmtl {n}\nKd {r:.3f} {g:.3f} {b:.3f}\nKa 0 0 0\nKs 0 0 0\nd 1\nillum 1\n\n")
     with open(path, "w", newline="\n") as f:
-        f.write("# QuokkaForm CAD quad mesh (Instant Meshes), Z-up, millimetres\n")
+        f.write("# QuokkaForm CAD quad mesh, Z-up, millimetres\n")
         if header:
             f.write(f"# {header}\n")
+        if mtl_path:
+            f.write(f"mtllib {os.path.basename(mtl_path)}\n")
         f.write("o quokkaform_cad\n")
         for v in verts:
             f.write(f"v {v[0]:.6f} {v[1]:.6f} {v[2]:.6f}\n")
-        for p in polys:
-            f.write("f " + " ".join(str(i + 1) for i in p) + "\n")
+        cur = None
+        for i in order:
+            if groups is not None and groups[i] != cur:
+                cur = groups[i]
+                f.write(f"g {cur}\nusemtl {cur}\n")
+            f.write("f " + " ".join(str(j + 1) for j in polys[i]) + "\n")
+    return mtl_path
 
 
-def read_obj(path: str) -> Tuple[np.ndarray, List[List[int]]]:
-    """Minimal OBJ reader (tests): vertices and polygons, 0-based."""
-    verts, polys = [], []
+def read_obj(path: str, with_groups: bool = False):
+    """Minimal OBJ reader (tests): vertices and polygons, 0-based (and group per polygon)."""
+    verts, polys, groups = [], [], []
+    cur = None
     with open(path) as fh:
         for line in fh:
             if line.startswith("v "):
                 verts.append([float(x) for x in line.split()[1:4]])
+            elif line.startswith("g "):
+                cur = line.split(None, 1)[1].strip()
             elif line.startswith("f "):
                 polys.append([int(t.split("/")[0]) - 1 for t in line.split()[1:]])
+                groups.append(cur)
+    if with_groups:
+        return np.asarray(verts), polys, groups
     return np.asarray(verts), polys
 
 
@@ -336,6 +424,19 @@ def report_line(rep: dict, scaled: bool = True) -> str:
     unit = "mm" if scaled else "raw units"
     state = "watertight, manifold" if rep["watertight"] else (
         f"{rep['boundary_edges']} open / {rep['nonmanifold_edges']} non-manifold edges")
-    return (f"CAD quad OBJ (Fusion 360): {rep['faces']:,} faces for {rep['target']:,} wanted, "
-            f"{rep['quad_ratio'] * 100:.1f}% quads ({rep['triangles']} triangles), {state}, "
-            f"{x:.1f} x {y:.1f} x {z:.1f} {unit}")
+    s = (f"CAD quad OBJ (Fusion 360): {rep['faces']:,} faces for {rep['target']:,} wanted, "
+         f"{rep['quad_ratio'] * 100:.1f}% quads ({rep['triangles']} triangles), {state}, "
+         f"{x:.1f} x {y:.1f} x {z:.1f} {unit}")
+    feat = rep.get("features") or {}
+    if feat.get("mode") == "feature":
+        bits = []
+        if feat.get("align"):
+            bits.append(f"aligned to creases > {feat['feature_angle']:g}°")
+        if feat.get("adaptive"):
+            bits.append("adaptive density")
+        s += "; " + (", ".join(bits) if bits else "feature-aligned")
+    if feat.get("regions"):
+        s += (f"; {feat['regions']} regions ({feat['flat']} flat, {feat['curved']} curved) as OBJ groups")
+    if feat.get("note"):
+        s += f"; note: {feat['note']}"
+    return s
