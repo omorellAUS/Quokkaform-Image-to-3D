@@ -109,3 +109,22 @@ def test_build_zip_portable_folder(tmp_path):
     assert not any("/tests/" in n or n.endswith("start.bat") for n in names)
     notices = (out / "QuokkaForm" / "LICENSE_AND_NOTICES.txt").read_text(encoding="utf-8-sig")
     assert "NON-COMMERCIAL" in notices and "nvdiffrast" in notices and "MIT" in notices
+
+
+def test_expert_edition_consistent():
+    from app import ui_theme
+    from app.backend import history, instance
+    from app.version import APP_TITLE, EDITION
+
+    assert VERSION == "1.0.0" and EDITION == "Expert" and APP_TITLE == "QuokkaForm Images To Mesh Expert"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", VERSION)                  # VersionInfoVersion must be numeric
+    assert f'#define AppFullName "{APP_TITLE}"' in ISS and f'#define AppEdition "{EDITION}"' in ISS
+    assert "AppId={{63F6A6D6-7F24-49B2-BDBF-247F132F2EF4}" in ISS   # same AppId: in-place upgrade over 0.9.x
+    assert r'#define RuntimeDir "{localappdata}\QuokkaForm\runtime"' in ISS
+    assert instance.APP_TITLE == ui_theme.TITLE == desktop.TITLE == APP_TITLE
+    assert history.APP_VERSION == "1.0.0 Expert"
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    install = (ROOT / "INSTALL_WINDOWS.txt").read_text(encoding="utf-8")
+    assert "QuokkaForm-Setup-1.0.0.exe" in readme and "## Updating" in readme and "Expert" in readme
+    assert "QuokkaForm-Setup-1.0.0.exe" in install and "QuokkaForm-1.0.0-portable.zip" in install
+    assert "0.9.2.exe" not in readme + install

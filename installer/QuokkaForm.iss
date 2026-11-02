@@ -1,4 +1,4 @@
-; QuokkaForm - Images To Mesh: Windows installer (Inno Setup 6.4 or newer).
+; QuokkaForm Images To Mesh Expert: Windows installer (Inno Setup 6.4 or newer).
 ;
 ; Build:  1. powershell -ExecutionPolicy Bypass -File installer\build_zip.ps1
 ;            (makes dist\QuokkaForm\, the files packed below)
@@ -15,9 +15,10 @@
 ; click "More info" -> "Run anyway".
 
 #define AppName "QuokkaForm"
-#define AppFullName "QuokkaForm - Images To Mesh"
+#define AppFullName "QuokkaForm Images To Mesh Expert"
 ; Keep in sync with app/version.py (tests/test_installer_files.py checks it)
-#define AppVersion "0.9.2"
+#define AppVersion "1.0.0"
+#define AppEdition "Expert"
 #define AppPublisher "Perth Resoles"
 #define SourceDir "..\dist\QuokkaForm"
 #define AppIcon "app\assets\quokkaform.ico"
@@ -30,9 +31,12 @@ AppId={{63F6A6D6-7F24-49B2-BDBF-247F132F2EF4}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppFullName} {#AppVersion}
+; In-place upgrade over 0.9.x: same AppId, same install dir and the same
+; %LOCALAPPDATA%\QuokkaForm data dir, so the Python runtime and the models are reused
 AppPublisher={#AppPublisher}
 AppCopyright=Copyright (c) {#AppPublisher}. Free for non-commercial use.
 VersionInfoVersion={#AppVersion}
+VersionInfoTextVersion={#AppVersion} {#AppEdition}
 VersionInfoCompany={#AppPublisher}
 VersionInfoDescription={#AppFullName} Setup
 VersionInfoProductName={#AppFullName}

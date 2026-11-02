@@ -115,7 +115,7 @@ def test_end_to_end_starts_serves_and_stops(tmp_path):
     r, rep = _run_desktop(tmp_path, port)
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
     assert rep and rep["ok"] and rep["url"] == f"http://127.0.0.1:{port}/", rep
-    assert rep["title"] == "QuokkaForm - Images To Mesh"
+    assert rep["title"] == "QuokkaForm Images To Mesh Expert"
     assert rep["settings"]["ALLOW_DOWNLOADS"] is True
     assert rep["settings"]["OPEN_EXTERNAL_LINKS_IN_BROWSER"] is False
     assert rep["start_kw"]["gui"] == "edgechromium" and rep["start_kw"]["icon"].endswith("quokkaform.ico")

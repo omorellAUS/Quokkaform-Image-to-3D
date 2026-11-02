@@ -33,7 +33,9 @@ from typing import Dict, Iterable, List, Optional
 
 from PIL import Image
 
-APP_VERSION = "0.3-polish"
+from app.version import EDITION as _EDITION, VERSION as _VERSION  # noqa: E402
+
+APP_VERSION = f"{_VERSION} {_EDITION}"
 MESH_KEYS = ("glb", "obj", "stl", "ply", "quad_obj")
 
 

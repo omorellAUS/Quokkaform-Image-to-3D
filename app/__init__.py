@@ -1,1 +1,1 @@
-# QuokkaForm (Images To Mesh) package
+# QuokkaForm Images To Mesh Expert package

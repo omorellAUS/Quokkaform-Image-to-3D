@@ -374,7 +374,7 @@ $versionFile = Join-Path $AppDir 'VERSION.txt'
 if (Test-Path $versionFile) { $Version = (Get-Content $versionFile -TotalCount 1).Trim() }
 Say '========================================================' 'Cyan'
 Say ('  ' + $Version + ' - setup / repair') 'Cyan'
-Say '  QuokkaForm - Images To Mesh (free, non-commercial use)' 'Cyan'
+Say '  QuokkaForm Images To Mesh Expert (free, non-commercial use)' 'Cyan'
 Say '========================================================' 'Cyan'
 Say ('Install folder: ' + $AppDir)
 Say ('Runtime folder: ' + $Runtime)

@@ -34,7 +34,7 @@ MEDIA_TYPES = {
 
 @app.get("/")
 def root():
-    return {"message": "QuokkaForm (Images To Mesh) API. POST /generate with an image."}
+    return {"message": "QuokkaForm Images To Mesh Expert API. POST /generate with an image."}
 
 
 # Plain (sync) def: FastAPI runs it in a worker thread, so the long GPU job

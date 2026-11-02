@@ -10,9 +10,9 @@ from pathlib import Path
 import gradio as gr
 
 ASSETS = Path(__file__).resolve().parent / "assets"
-APP_NAME = "QuokkaForm"
-TAGLINE = "Images To Mesh"
-TITLE = f"{APP_NAME} - {TAGLINE}"
+from app.version import APP_NAME, APP_TITLE, EDITION, TAGLINE  # noqa: E402
+
+TITLE = APP_TITLE  # "QuokkaForm Images To Mesh Expert"
 FAVICON = str(ASSETS / "quokkaform.ico")
 LOGO_HEADER = ASSETS / "quokkaform_logo_header.png"  # trimmed, 220 px high (crisp at 2x)
 DESCRIPTION = ("Turn a photo of a real object (several photos of it from different sides, or a short walk-around video) into a "
@@ -153,7 +153,7 @@ def header_html() -> str:
     try:
         b64 = base64.b64encode(LOGO_HEADER.read_bytes()).decode("ascii")
         img = (f'<img class="qf-logo" src="data:image/png;base64,{b64}" '
-               f'alt="{APP_NAME} - {TAGLINE}" title="{APP_NAME} - {TAGLINE}">')
+               f'alt="{TITLE}" title="{TITLE}">')
     except OSError:
-        img = f"<h1>{APP_NAME}</h1><p><b>{TAGLINE}</b></p>"
+        img = f"<h1>{APP_NAME}</h1><p><b>{TAGLINE}</b> {EDITION}</p>"
     return f'{img}<p class="qf-desc">{DESCRIPTION}</p>'

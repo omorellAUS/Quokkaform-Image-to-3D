@@ -1,9 +1,9 @@
 @echo off
 setlocal
-title QuokkaForm - Images To Mesh
+title QuokkaForm Images To Mesh Expert
 
 echo ========================================
-echo   QuokkaForm - Images To Mesh
+echo   QuokkaForm Images To Mesh Expert
 echo   Windows Launcher (TRELLIS, CUDA GPU build)
 echo ========================================
 

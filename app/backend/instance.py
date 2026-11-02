@@ -17,7 +17,8 @@ import urllib.error
 import urllib.request
 from typing import Callable, Optional, Tuple
 
-APP_TITLE = "QuokkaForm - Images To Mesh"
+from app.version import APP_TITLE  # noqa: E402  "QuokkaForm Images To Mesh Expert"; older
+# QuokkaForm builds ("QuokkaForm - Images To Mesh") are recognised too (title starts with QuokkaForm)
 DEFAULT_PORT = 7860
 PORT_SPAN = 20  # 7860-7879 are tried before giving up
 
