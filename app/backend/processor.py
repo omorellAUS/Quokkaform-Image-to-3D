@@ -14,7 +14,7 @@ import numpy as np
 import trimesh
 from PIL import Image
 
-from . import background, selection as sam
+from . import background, scale as scaling, selection as sam
 from .background import DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from .exporter import export_meshes
 from .model import MAX_IMAGES, VIDEO_SECONDS, TurntableJob, check_video_seconds, generate_trellis_mesh
@@ -62,8 +62,15 @@ def preprocess_with_note(
     bg_tolerance: float = DEFAULT_TOLERANCE,
     selection: Optional[dict] = None,
     auto_select: bool = False,
+    keep: Optional[dict] = None,
 ) -> Tuple[Image.Image, str]:
     """Return (the exact image that will be fed to TRELLIS, one-line note).
+
+    keep: optional dict that receives the ORIGINAL photo at working
+    resolution ('photo_rgb', HxWx3 uint8) and the object mask on it
+    ('alpha', HxW uint8) whenever a mask was made from the photo (automatic
+    removal or a selection). The turntable scale reference measures those
+    (scale.measure_photo), since the cut-out no longer shows the turntable.
 
     - selection (Select object, SAM 2): {"mask": bool array at working
       resolution} from the UI, or {"points": [(x, y, 1|0)], "box": ...} in
@@ -118,6 +125,7 @@ def preprocess_with_note(
                 )
                 note += _clean_note(st, remove_enclosed)
             rgba = Image.fromarray(np.dstack([rgb, alpha]), "RGBA")
+            _keep(keep, rgb, alpha)
             return background.frame_for_trellis(rgba), note
         if _has_transparency(image):
             return background.frame_for_trellis(image), "own transparency used (no background removal)"
@@ -140,11 +148,13 @@ def preprocess_with_note(
                     sel, anote = None, f"failed ({e}), automatic background removal used"
                 if sel is not None:
                     p, snote = preprocess_with_note(
-                        image, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance, sel
+                        image, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance, sel, keep=keep
                     )
                     # "selected object (SAM 2: ...)" -> the auto-select note + the clean-up part
                     return p, anote + re.sub(r"^selected object \(SAM 2: .*?point\(s\)(, box)?\)", "", snote)
                 note += f"; auto-select: {anote}"
+            arr = np.asarray(rgba)
+            _keep(keep, arr[..., :3], arr[..., 3])
             return background.frame_for_trellis(rgba), note
     except ImportError:
         raise
@@ -158,6 +168,11 @@ def preprocess_with_note(
         return image.convert("RGB"), f"WARNING: background removal failed ({e}); original image used"
 
     return image.convert("RGB"), "background kept (removal off)"
+
+
+def _keep(keep: Optional[dict], rgb, alpha) -> None:
+    if keep is not None:
+        keep["photo_rgb"], keep["alpha"] = np.ascontiguousarray(rgb), np.ascontiguousarray(alpha)
 
 
 def preprocess(input_image: Image.Image, remove_bg: bool = True, **kwargs) -> Image.Image:
@@ -339,13 +354,25 @@ def run_generation(
     video_seconds: float = VIDEO_SECONDS,
     should_stop: Optional[Callable[[], bool]] = None,
     auto_select: bool = False,
+    scale_mode: str = "measure",
+    turntable_mm: Optional[float] = 0.0,
+    known_height_mm: Optional[float] = 0.0,
 ) -> RunResult:
     """Preprocess, TRELLIS, exports; the 360° video (if asked for) is left
     pending in result.video_job for finish_video(). See generate_and_export.
 
     should_stop: optional callable checked at every stage start; True
     raises runtime.Cancelled (batch cancel).
+
+    Known scale (see scale.py): scale_mode 'measure' uses target_size_mm on
+    size_axis; 'turntable' measures the turntable (turntable_mm diameter) in
+    the original photo(s) after background removal and BEFORE TRELLIS runs,
+    so a photo without a detectable disc fails fast (scale.ScaleError) unless
+    known_height_mm is given (which then sets the scale; the estimate is a
+    cross-check). result.extra['scale'] holds the plan and pixel
+    measurements, result.extra['extents_mm'] the exported size.
     """
+    scale_mode = scaling.check_scale_mode(scale_mode)
     bg_model = check_bg_model(bg_model)
     bg_tolerance = check_tolerance(bg_tolerance)
     video_seconds = check_video_seconds(video_seconds)
@@ -356,10 +383,12 @@ def run_generation(
     sam.release()
     timer = StageTimer(progress, should_stop=should_stop)
     label = "Preprocess" if len(images) == 1 else f"Preprocess ({len(images)} images)"
+    keeps = [{} for _ in images]
     with timer.stage(label, 0.0, kind="cpu"):
         results = [
-            preprocess_with_note(im, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance, sel, auto_select)
-            for im, sel in zip(images, sels)
+            preprocess_with_note(im, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance, sel, auto_select,
+                                 keep=kp)
+            for im, sel, kp in zip(images, sels, keeps)
         ]
         sam.release()
         # Free the background model's RAM (~6 GB for BiRefNet on the CPU)
@@ -367,6 +396,12 @@ def run_generation(
         background.release_session()
     processed = [r[0] for r in results]
     notes = [r[1] for r in results]
+    measures = []
+    if scale_mode == "turntable":
+        with timer.stage("Measure turntable", 0.04, kind="cpu"):
+            measures = [scaling.measure_photo(k["photo_rgb"], k["alpha"]) if "alpha" in k else None for k in keeps]
+    plan = scaling.resolve(scale_mode, target_size_mm, size_axis, turntable_mm, known_height_mm, measures)
+    keeps = None
     job = None
     if render_video:
         job = TurntableJob(os.path.join(tempfile.mkdtemp(prefix="video_"), "turntable.mp4"), video_seconds)
@@ -386,15 +421,17 @@ def run_generation(
         )
         with timer.stage("Exports", 0.92, kind="cpu"):
             raw_path = save_raw_mesh(mesh)
+            stats: dict = {}
             paths, info = export_meshes(
                 mesh,
                 list(formats),
-                target_size_mm=target_size_mm,
-                size_axis=size_axis,
+                target_size_mm=plan.target_size_mm,
+                size_axis=plan.size_axis,
                 target_faces=target_faces,
                 quad_faces=quad_faces,
                 flatten=flatten,
                 cut_mm=cut_mm,
+                stats=stats,
             )
         mesh = None
     except BaseException:
@@ -405,10 +442,15 @@ def run_generation(
         notes = [f"Input: {len(images)} images, multi-image mode '{multi_image_mode}' (experimental)"] + [
             f"Image {i}: {n}" for i, n in enumerate(notes, 1)
         ]
-    info = "\n".join(notes) + "\n" + info + "\n" + timer.summary()
+    scale_text = plan.text + "\n" + scaling.bbox_text(stats["extents_mm"], stats["scaled"])
+    info = "\n".join(notes) + "\n" + scale_text + "\n" + info + "\n" + timer.summary()
+    extra = dict(scale=dict(plan.meta, target_size_mm=plan.target_size_mm, size_axis=plan.size_axis,
+                            warning=plan.warning or None),
+                 extents_mm=stats["extents_mm"], scale_text=scale_text)
     return RunResult(
         processed=processed, paths=paths, info=info, raw_path=raw_path, timer=timer,
         single=isinstance(input_image, Image.Image), video_job=job, video_seconds=video_seconds,
+        extra=extra,
     )
 
 
@@ -528,6 +570,7 @@ def export_from_raw(
     progress: Optional[Callable] = None,
     flatten: bool = False,
     cut_mm: Optional[float] = 1.0,
+    stats: Optional[dict] = None,
 ) -> Tuple[dict, str]:
     """Re-export a mesh saved by generate_and_export(); TRELLIS is not run."""
     if not raw_path or not os.path.isfile(raw_path):
@@ -545,6 +588,7 @@ def export_from_raw(
             quad_faces=quad_faces,
             flatten=flatten,
             cut_mm=cut_mm,
+            stats=stats,
         )
     return paths, info + "\n" + timer.summary(vram=False)
 

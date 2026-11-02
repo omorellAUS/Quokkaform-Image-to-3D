@@ -15,7 +15,7 @@ added to the info text instead.
 import threading
 from typing import Callable, List, Optional
 
-from . import history
+from . import history, scale as scaling
 from .background import check_bg_model
 from .errors import friendly_message
 from .exporter import check_target_faces
@@ -40,6 +40,7 @@ def validate_settings(s: dict) -> None:
     check_tolerance(s["bg_tolerance"])
     check_video_seconds(s["video_seconds"])
     check_simplify(s["simplify"])
+    scaling.check_scale_mode(s.get("scale_mode"))
 
 
 def generation_kwargs(s: dict) -> dict:
@@ -66,6 +67,9 @@ def generation_kwargs(s: dict) -> dict:
         render_video=bool(s["render_video"]),
         video_seconds=float(s["video_seconds"] or 12),
         auto_select=bool(s.get("auto_select")),
+        scale_mode=scaling.check_scale_mode(s.get("scale_mode")),
+        turntable_mm=float(s.get("turntable_mm") or 0),
+        known_height_mm=float(s.get("known_height_mm") or 0),
     )
 
 
@@ -162,10 +166,18 @@ class GenerationJob:
                 self.history_note = f"WARNING: could not copy the video to the outputs folder ({e})."
         return path
 
+    def history_extra(self) -> dict:
+        """Extra settings.json entries (scale plan and real-world size, views, ...)."""
+        r = self.result
+        if r is None:
+            return {}
+        return {k: v for k, v in r.extra.items() if k not in ("scale_text",)}
+
     def finish(self) -> None:
         self.recorded = True
         if self.run is not None:
             try:
-                self.run.finish("ok", self.settings, info=self.result.full_info, console="\n".join(self.console))
+                self.run.finish("ok", self.settings, info=self.result.full_info, console="\n".join(self.console),
+                                extra=self.history_extra())
             except OSError as e:
                 self.history_note = f"WARNING: could not write settings.json/log.txt ({e})."

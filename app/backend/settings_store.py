@@ -82,7 +82,10 @@ SCHEMA: Dict[str, tuple] = {
     "render_video": (False, _bool),
     "video_seconds": (12, _num(4, 15, True)),
     "target_size_mm": (100.0, _num(0, 100000)),
-    "size_axis": ("longest", _choice("longest", "x", "y", "z")),
+    "size_axis": ("z", _choice("longest", "x", "y", "z")),   # Height by default (Expert)
+    "scale_mode": ("measure", _choice("measure", "turntable")),
+    "turntable_mm": (0.0, _num(0, 5000)),             # turntable diameter, 0 = not set
+    "known_height_mm": (0.0, _num(0, 100000)),        # optional, with the turntable reference
     "flatten": (False, _bool),
     "cut_mm": (1.0, _num(0.1, 1000)),
     "output_dir": ("", _text),        # "" = default (Documents/QuokkaForm/outputs)

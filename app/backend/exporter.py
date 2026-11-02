@@ -288,10 +288,13 @@ def export_meshes(
     quad_faces: Optional[int] = 0,
     flatten: bool = False,
     cut_mm: Optional[float] = DEFAULT_CUT_MM,
+    stats: Optional[dict] = None,
 ) -> Tuple[dict, str]:
     """Export the raw (Y-up) TRELLIS mesh.
 
     Returns ({format: path}, info text with final size and triangle counts).
+    stats: optional dict that receives 'extents_mm' ([X, Y, Z] of the
+    STL/OBJ/PLY mesh, Z-up) and 'scaled' (True when they are millimetres).
     """
     if output_dir is None:
         output_dir = tempfile.mkdtemp(prefix="mesh_")
@@ -348,6 +351,8 @@ def export_meshes(
         quad_line = f"Quad OBJ: {nq:,} quads" + (f" + {nt:,} triangles" if nt else "") + " (no texture)"
 
     x, y, z = zmesh.extents
+    if stats is not None:
+        stats.update(extents_mm=[round(float(v), 3) for v in (x, y, z)], scaled=scaled)
     unit = "mm" if scaled else "raw units (not scaled)"
     lines = [
         f"Size (STL/OBJ/PLY): {x:.1f} x {y:.1f} x {z:.1f} {unit}  (X x Y x Z, Z-up)",

@@ -17,7 +17,7 @@ paths.apply_env()
 import gradio as gr
 from PIL import Image
 from app import download_models, selection_ui, ui_theme
-from app.backend import batch, envcheck, history, settings_store
+from app.backend import batch, envcheck, history, scale as scaling, settings_store
 from app.backend.background import BG_MODELS, DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from app.backend.errors import check_image, friendly_message
 from app.backend.exporter import check_target_faces
@@ -101,6 +101,9 @@ def run_pipeline(
     output_dir=None,
     save_history=True,
     auto_select=None,
+    scale_mode="measure",
+    turntable_mm=0,
+    known_height_mm=0,
     progress=gr.Progress(),
 ):
     if batch.active() is not None:
@@ -114,6 +117,8 @@ def run_pipeline(
         clean_mask=clean_mask, remove_enclosed=remove_enclosed, bg_tolerance=bg_tolerance,
         render_video=render_video, video_seconds=video_seconds, output_dir=output_dir or "",
         save_history=bool(save_history), auto_select=bool(auto_select),
+        scale_mode=scale_mode or "measure", turntable_mm=float(turntable_mm or 0),
+        known_height_mm=float(known_height_mm or 0),
     )
     try:
         validate_settings(settings)
@@ -146,6 +151,8 @@ def run_pipeline(
             video,                      # 360° preview video (player)
             video,                      # 360° preview video (download)
             job.folder,                 # history folder of this run (re-exports go there too)
+            _scale_md(result.extra),    # Real-world size (mm) + scale notes
+            result.extra.get("scale", {}).get("measures"),  # turntable pixel measurements (re-export)
         )
 
     if result.video_job is None:
@@ -157,6 +164,25 @@ def run_pipeline(
     video = job.render_video(prog)
     job.finish()
     yield outputs(video, job.info())
+
+
+def _scale_md(extra) -> str:
+    """'Real-world size' box: the exported size in mm and how the scale was set."""
+    text = (extra or {}).get("scale_text") or ""
+    if not text:
+        return ""
+    lines = text.splitlines()
+    size = [ln for ln in lines if ln.startswith("Real-world size")]
+    rest = [ln for ln in lines if not ln.startswith("Real-world size")]
+    out = [f"**{size[0]}**" if size else ""] + [f"- {ln}" for ln in rest]
+    return "\n".join(x for x in out if x)
+
+
+def _measures_from_state(state):
+    out = []
+    for m in state or []:
+        out.append(scaling.PhotoMeasure(**m) if isinstance(m, dict) else None)
+    return out
 
 
 def run_preview(
@@ -183,20 +209,28 @@ def run_preview(
 
 def run_reexport(
     raw_path, target_size_mm, size_axis, target_faces, export_quads, quad_faces, flatten, cut_mm,
-    run_folder=None, progress=gr.Progress(),
+    run_folder=None, scale_mode="measure", turntable_mm=0, known_height_mm=0, scale_state=None,
+    progress=gr.Progress(),
 ):
-    """Regenerate every download from the last raw mesh, without TRELLIS."""
+    """Regenerate every download from the last raw mesh, without TRELLIS.
+
+    Turntable mode reuses the pixel measurements of the generation
+    (scale_state), so a corrected diameter or known height re-scales exactly."""
     if not raw_path:
         raise gr.Error("Nothing to re-export yet: click 'Generate 3D' first.")
     try:
         check_target_faces(target_faces)
+        plan = scaling.resolve(scale_mode or "measure", target_size_mm, size_axis, turntable_mm, known_height_mm,
+                               _measures_from_state(scale_state))
     except ValueError as e:
         raise gr.Error(str(e)) from e
+    stats = {}
     try:
         paths, info = export_from_raw(
             raw_path,
-            target_size_mm=float(target_size_mm or 0),
-            size_axis=size_axis,
+            stats=stats,
+            target_size_mm=plan.target_size_mm,
+            size_axis=plan.size_axis,
             target_faces=int(target_faces or 0),
             quad_faces=int(quad_faces or 0) if export_quads else 0,
             flatten=bool(flatten),
@@ -209,6 +243,8 @@ def run_reexport(
         raise _ui_error(e, "Re-export") from None
     finally:
         free_cuda()
+    scale_text = plan.text + "\n" + scaling.bbox_text(stats["extents_mm"], stats["scaled"])
+    info = scale_text + "\n" + info
     if run_folder and os.path.isdir(run_folder):
         try:
             info += f"\nSaved to: {history.save_reexport(run_folder, paths)}"
@@ -222,6 +258,7 @@ def run_reexport(
         paths.get("ply"),
         paths.get("quad_obj"),
         info,
+        _scale_md({"scale_text": scale_text}),
     )
 
 
@@ -351,7 +388,25 @@ def history_load(folder):
         run["processed"], p.get("glb"), p.get("glb"), p.get("obj"), p.get("stl"), p.get("ply"),
         p.get("quad_obj"), info, p.get("raw"), gr.update(interactive=bool(p.get("raw"))),
         p.get("video"), p.get("video"), folder, gr.Tabs(selected="create"),
+        _scale_md({"scale_text": _history_scale_text(run["meta"])}),
+        (run["meta"].get("scale") or {}).get("measures"),
     )
+
+
+def _history_scale_text(meta: dict) -> str:
+    """Scale lines for a past run (settings.json 'scale' + 'extents_mm')."""
+    sc, ext = meta.get("scale") or {}, meta.get("extents_mm")
+    if not ext:
+        return ""
+    lines = []
+    if sc.get("mode") == "turntable":
+        lines.append(f"Scale: turntable reference ({sc.get('turntable_mm') or 0:g} mm diameter)"
+                     + (f", known height {sc['known_height_mm']:g} mm" if sc.get("known_height_mm") else ""))
+    elif sc.get("target_mm"):
+        lines.append(f"Scale: {scaling.AXIS_WORDS.get(sc.get('axis'), sc.get('axis'))} = {sc['target_mm']:g} mm")
+    if sc.get("warning"):
+        lines.append(sc["warning"])
+    return "\n".join(lines + [scaling.bbox_text(ext, bool(sc.get("target_size_mm")))])
 
 
 # ---- Batch ----
@@ -628,21 +683,50 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                     info="One slow rotation; longer videos spin slower (at most 120 frames are rendered).",
                 )
 
-                with gr.Accordion("Print size", open=True):
-                    with gr.Row():
-                        target_size_mm = gr.Number(
-                            value=100, minimum=0, label="Target size (mm), 0 = keep raw size"
+                with gr.Accordion("Known scale (real-world mm)", open=True):
+                    scale_mode = gr.Radio(
+                        choices=[("Measure object (most accurate)", "measure"),
+                                 ("Turntable reference", "turntable")],
+                        value="measure", label="Scale from", elem_classes="qf-banner",
+                        info="Exports (STL/OBJ/PLY in mm, GLB in metres) are scaled uniformly to real size.",
+                    )
+                    with gr.Group(visible=True) as measure_group:
+                        with gr.Row():
+                            target_size_mm = gr.Number(
+                                value=100, minimum=0, label="Measured size (mm), 0 = keep raw size"
+                            )
+                            size_axis = gr.Dropdown(
+                                choices=[
+                                    ("Height Z", "z"),
+                                    ("Width X", "x"),
+                                    ("Depth Y", "y"),
+                                    ("Longest side", "longest"),
+                                ],
+                                value="z",
+                                label="Applies to",
+                            )
+                    with gr.Group(visible=False) as turntable_group:
+                        with gr.Row():
+                            turntable_mm = gr.Number(
+                                value=0, minimum=0, label="Turntable diameter (mm)",
+                                info="Thickness is not needed. The disc must be visible under the object.",
+                            )
+                            known_height_mm = gr.Number(
+                                value=0, minimum=0, label="Known object height (mm, optional)",
+                                info="If entered, it sets the scale and the turntable estimate is a cross-check "
+                                     "(warning above 5% difference).",
+                            )
+                        gr.Markdown(
+                            "Background removal strips the turntable from the model, so QuokkaForm finds the "
+                            "disc's rim (an ellipse) in the **original** photo(s): its long axis is the diameter, "
+                            "which gives mm per pixel; the object's height is corrected for the camera angle. "
+                            "Several photos / video frames: the median. **Approximate** (within a few percent "
+                            "with a clear rim and a low camera); if no disc is found you are asked to measure."
                         )
-                        size_axis = gr.Dropdown(
-                            choices=[
-                                ("Longest side", "longest"),
-                                ("Width X", "x"),
-                                ("Depth Y", "y"),
-                                ("Height Z", "z"),
-                            ],
-                            value="longest",
-                            label="Applies to",
-                        )
+                    scale_mode.change(
+                        lambda m: (gr.update(visible=m == "measure"), gr.update(visible=m == "turntable")),
+                        inputs=scale_mode, outputs=[measure_group, turntable_group], api_name=False,
+                    )
                     with gr.Row():
                         flatten = gr.Checkbox(value=False, label="Flatten base")
                         cut_mm = gr.Number(value=1.0, minimum=0.1, label="Cut height (mm)")
@@ -683,6 +767,8 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
             with gr.Column():
                 gr.Markdown("Outputs", elem_classes="qf-section-title")
                 processed_image = gr.Gallery(label="Processed input(s) (fed to TRELLIS)", columns=3, height=200)
+                scale_md = gr.Markdown(elem_id="qf-scale")  # real-world size (mm) + scale notes
+                scale_state = gr.State(None)  # turntable pixel measurements of the shown result
                 model_viewer = gr.Model3D(label="3D Preview (GLB)")
                 glb_file = gr.File(label="Download GLB")
                 obj_file = gr.File(label="Download OBJ")
@@ -767,6 +853,7 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
         "render_video": render_video, "video_seconds": video_seconds, "target_size_mm": target_size_mm,
         "size_axis": size_axis, "flatten": flatten, "cut_mm": cut_mm,
         "output_dir": output_dir, "save_history": save_history, "auto_select": auto_select,
+        "scale_mode": scale_mode, "turntable_mm": turntable_mm, "known_height_mm": known_height_mm,
     }
     SETTING_KEYS[:] = [k for k in settings_store.KEYS if k in setting_components]
     settings_inputs = [setting_components[k] for k in SETTING_KEYS]
@@ -809,10 +896,13 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
             output_dir,
             save_history,
             auto_select,
+            scale_mode,
+            turntable_mm,
+            known_height_mm,
         ],
         outputs=[
             processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box,
-            raw_mesh, reexport_btn, video_player, video_file, run_folder,
+            raw_mesh, reexport_btn, video_player, video_file, run_folder, scale_md, scale_state,
         ],
     )
 
@@ -827,8 +917,8 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
     reexport_btn.click(
         fn=run_reexport,
         inputs=[raw_mesh, target_size_mm, size_axis, target_faces, export_quads, quad_faces, flatten, cut_mm,
-                run_folder],
-        outputs=[model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box],
+                run_folder, scale_mode, turntable_mm, known_height_mm, scale_state],
+        outputs=[model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box, scale_md],
     )
 
     sel_outputs = [sel_state, sel_photo, sel_view, sel_status]
@@ -867,7 +957,7 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
     hist_load.click(
         history_load, inputs=[hist_sel],
         outputs=[processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box,
-                 raw_mesh, reexport_btn, video_player, video_file, run_folder, tabs],
+                 raw_mesh, reexport_btn, video_player, video_file, run_folder, tabs, scale_md, scale_state],
         api_name="history_load",
     )
 

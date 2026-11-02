@@ -69,12 +69,14 @@ def oom_advice(settings: Optional[dict] = None) -> str:
 
 
 def classify(exc: BaseException) -> str:
-    """Short category name: oom, ram, no_cuda, old_driver, old_gpu, download, corrupt, image,
+    """Short category name: input, oom, ram, no_cuda, old_driver, old_gpu, download, corrupt, image,
     disk, cancelled or other."""
     names = {type(e).__name__ for e in _chain(exc)}
     t = _text(exc)
     if "Cancelled" in names:
         return "cancelled"
+    if names & {"ScaleError", "InputError"}:
+        return "input"
     if is_cuda_oom(exc):
         return "oom"
     if "MemoryError" in names or _any(t, "defaultcpuallocator: can't allocate", "not enough memory",
@@ -121,6 +123,8 @@ def friendly_message(exc: BaseException, action: str = "Generation", settings: O
     raw = f"{type(exc).__name__}: {exc}"
     if kind == "cancelled":
         return f"{action} cancelled."
+    if kind == "input":  # already written for the user (scale.ScaleError, views.InputError)
+        return f"{action} stopped before TRELLIS ran: {exc}"
     if kind == "oom":
         return (f"{action} failed: the graphics card ran out of memory (VRAM). " + oom_advice(settings)
                 + f" {CONSOLE}")
