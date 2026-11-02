@@ -530,6 +530,8 @@ def run_generation(
         extra["views"] = views_meta
     if cleanup:
         extra["cleanup"] = dict(cleanup)
+    if stats.get("cad_quads"):
+        extra["cad_quads"] = {k: v for k, v in stats["cad_quads"].items() if k != "extents"}
     return RunResult(
         processed=processed, paths=paths, info=info, raw_path=raw_path, timer=timer,
         single=isinstance(input_image, Image.Image), video_job=job, video_seconds=video_seconds,

@@ -511,25 +511,47 @@ def _rows_md(rows) -> str:
     def cell(v):
         return str(v).replace("|", "\\|").replace("\n", " ")
 
-    lines = ["| # | Photo | Status | Seconds | Saved to | Message |", "|---|---|---|---|---|---|"]
-    for n, name, status, secs, folder, msg in rows:
-        lines.append(f"| {n} | {cell(name)} | {icon.get(status, status)} | {secs} | "
-                     f"{cell(os.path.basename(folder)) if folder else ''} | {cell(msg)} |")
+    lines = ["| # | Job | Inputs | Status | Seconds | Size mm (W x D x H) | Scale | Saved to | Message |",
+             "|---|---|---|---|---|---|---|---|---|"]
+    for row in rows:
+        n, name, status, secs, folder, msg = row[:6]
+        inputs, size, sc = (list(row[6:9]) + ["", "", ""])[:3]
+        lines.append(f"| {n} | {cell(name)} | {cell(inputs)} | {icon.get(status, status)} | {secs} | {cell(size)} | "
+                     f"{cell(sc)} | {cell(os.path.basename(folder)) if folder else ''} | {cell(msg)} |")
     return "\n".join(lines)
 
 
 def _batch_view(b):
     if b is None:
-        return "No batch run yet.", "", []
+        return "No batch run yet.", "", [], None
     rows = b.rows()
-    return b.summary(), _rows_md(rows), rows
+    report = b.report_path if (not b.running and b.report_path and os.path.isfile(b.report_path)) else None
+    return b.summary(), _rows_md(rows), rows, report
+
+
+def batch_queue(files, folder, recursive=False, subfolders=False):
+    """Load queue: the jobs that Start batch would run, as the per-job settings table."""
+    jobs, notes = batch.collect_jobs(files, folder, bool(recursive), bool(subfolders))
+    if not jobs:
+        raise gr.Error(" ".join(notes) or "Add photos/videos or enter a folder first.")
+    multi = sum(1 for j in jobs if j["kind"] == "multi")
+    vids = sum(1 for j in jobs if j["kind"] == "video")
+    msg = (f"{len(jobs)} job(s) queued ({multi} multi-image object folder(s), {vids} video(s)). Fill in only "
+           "what differs per job; blank cells use the Create-tab settings.")
+    return batch.job_table(jobs), msg + ("\n\n" + " ".join(notes) if notes else "")
 
 
 def batch_run(files, folder, recursive, *values):
-    """Queue photos / a folder and run them one by one with the current settings
-    (API callers may leave settings out: None = the remembered setting)."""
+    """Queue photos / videos / a folder and run them one by one with the current
+    settings (API callers may leave settings out: None = the remembered setting).
+    After the settings come: subfolders (each subfolder = one multi-image
+    object) and jobs_table (per-job settings rows, see batch.JOB_COLUMNS)."""
     import time as _time
 
+    values = list(values)
+    extra = values[len(SETTING_KEYS):] + [None, None]
+    values = values[:len(SETTING_KEYS)]
+    subfolders, jobs_table = bool(extra[0]), extra[1]
     saved = settings_store.load(log=lambda *a, **k: None)
     given = {k: v for k, v in zip(SETTING_KEYS, values) if v is not None}
     settings = _settings_dict(**{**saved, **given})
@@ -537,10 +559,11 @@ def batch_run(files, folder, recursive, *values):
         validate_settings(settings)
     except ValueError as e:
         raise gr.Error(str(e)) from e
-    paths, notes = batch.collect(files, folder, bool(recursive))
-    if not paths:
+    jobs, notes = batch.collect_jobs(files, folder, bool(recursive), subfolders)
+    if not jobs:
         raise gr.Error(" ".join(notes) or "Add photos or enter a folder first.")
-    b = batch.Batch(paths, settings, output_dir=settings.get("output_dir") or "")
+    b = batch.Batch(jobs, settings, output_dir=settings.get("output_dir") or "",
+                    overrides=batch.parse_table(jobs_table))
     try:
         b.start()
     except RuntimeError as e:
@@ -550,13 +573,13 @@ def batch_run(files, folder, recursive, *values):
     last = None
     while b.running:
         rows = b.rows()
-        view = (b.summary() + note, _rows_md(rows), rows)
+        view = (b.summary() + note, _rows_md(rows), rows, None)
         if view != last:
             last = view
             yield view
         _time.sleep(0.5)
-    rows = b.rows()
-    yield b.summary() + note, _rows_md(rows), rows
+    summary, table, rows, report = _batch_view(b)
+    yield summary + note, table, rows, report
 
 
 def _batch_api_fn():
@@ -571,7 +594,9 @@ def _batch_api_fn():
     batch.__signature__ = inspect.Signature(
         [P("files", P.POSITIONAL_OR_KEYWORD, default=None), P("folder", P.POSITIONAL_OR_KEYWORD, default=None),
          P("recursive", P.POSITIONAL_OR_KEYWORD, default=False)]
-        + [P(k, P.POSITIONAL_OR_KEYWORD, default=None) for k in SETTING_KEYS])
+        + [P(k, P.POSITIONAL_OR_KEYWORD, default=None) for k in SETTING_KEYS]
+        + [P("subfolders", P.POSITIONAL_OR_KEYWORD, default=False),
+           P("jobs_table", P.POSITIONAL_OR_KEYWORD, default=None)])
     return batch
 
 
@@ -939,18 +964,36 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
         with gr.Tab("Batch", id="batch"):
             gr.Markdown("Batch", elem_classes="qf-section-title")
             gr.Markdown(
-                "Make one 3D model **per photo** for many photos, using the current settings from the Create tab "
-                "(background, Auto-select, generation, size, export and video settings; the Select-object clicks "
-                "are not used). Each model is saved to its own folder in the outputs folder and appears in "
-                "**History**. A photo that fails is noted and the batch carries on."
+                "Make one 3D model **per photo, video or object folder**, using the current settings from the "
+                "Create tab (background, Auto-select, AI Cleanup, quality preset, Known scale, export, CAD quads and "
+                "video settings; the Select-object clicks are not used). Each model is saved to its own folder in "
+                "the outputs folder and appears in **History**. A job that fails is noted with the reason and the "
+                "batch carries on; at the end a **CSV summary** is saved to the outputs folder (batch_reports)."
             )
             with gr.Row():
-                batch_files = gr.File(label="Photos", file_count="multiple", file_types=["image"], scale=2,
-                                      height=180)
+                batch_files = gr.File(label="Photos / videos", file_count="multiple",
+                                      file_types=["image", ".mp4", ".mov", ".m4v"], scale=2, height=180)
                 with gr.Column(scale=1):
                     batch_folder = gr.Textbox(label="...and/or a folder of photos",
                                               placeholder=r"e.g. C:\Users\me\Pictures\lasts")
                     batch_recursive = gr.Checkbox(value=False, label="Include subfolders")
+                    batch_subfolders = gr.Checkbox(
+                        value=False, label="Each subfolder = one object (multi-image)",
+                        info="All photos in a subfolder are views of ONE object (quality preset picks the best "
+                             "views). Files directly in the folder stay one model each.")
+            with gr.Accordion("Per-job settings (optional)", open=False):
+                gr.Markdown(
+                    "Press **Load queue**, then fill in only what differs per job; a blank cell uses the Create-tab "
+                    "setting. *Scale mode*: measure / turntable. *Size mm* + *Axis* (height, width, depth, longest) "
+                    "for Measure object; *Turntable mm* (+ optional *Known height mm*, which then sets the scale and "
+                    "the turntable is a cross-check). *Preset*: draft / standard / high. *Cleanup*: yes / no. "
+                    "*Quads*: CAD quad OBJ target 200-20,000 (0 = off). A row that cannot be read fails only "
+                    "that job, with the reason."
+                )
+                batch_load = gr.Button("Load queue", size="sm")
+                batch_jobs = gr.Dataframe(headers=batch.JOB_COLUMNS, datatype=["number"] + ["str"] * 10,
+                                          col_count=(len(batch.JOB_COLUMNS), "fixed"), interactive=True,
+                                          type="array", label="Jobs", wrap=True)
             with gr.Row():
                 batch_start = gr.Button("Start batch", variant="primary")
                 batch_stop = gr.Button("Cancel batch", variant="stop")
@@ -958,7 +1001,8 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
             batch_msg = gr.Markdown()
             batch_summary = gr.Markdown("No batch run yet.")
             batch_table = gr.Markdown(elem_id="batch-queue")
-            batch_rows = gr.JSON(visible=False, label="Queue")  # API: [[#, photo, status, s, folder, message]]
+            batch_rows = gr.JSON(visible=False, label="Queue")  # API: [[#, job, status, s, folder, message, inputs, size, scale]]
+            batch_report = gr.File(label="Batch report (CSV)")
             gr.Markdown(
                 "*Cancel stops the current photo at its next step (a running TRELLIS sampling stage finishes "
                 "first, up to a minute) and skips the rest. Closing this page does not stop a batch; open it "
@@ -1124,10 +1168,15 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
     sel_clear.click(selection_ui.clear, inputs=[sel_state, sel_photo], outputs=[sel_state, sel_view, sel_status],
                     api_name="sel_clear")
 
-    batch_start.click(_batch_api_fn(), inputs=[batch_files, batch_folder, batch_recursive] + settings_inputs,
-                      outputs=[batch_summary, batch_table, batch_rows], api_name="batch_run", concurrency_limit=None)
+    batch_load.click(batch_queue, inputs=[batch_files, batch_folder, batch_recursive, batch_subfolders],
+                     outputs=[batch_jobs, batch_msg], api_name="batch_queue", queue=False)
+    batch_start.click(_batch_api_fn(), inputs=[batch_files, batch_folder, batch_recursive] + settings_inputs
+                      + [batch_subfolders, batch_jobs],
+                      outputs=[batch_summary, batch_table, batch_rows, batch_report], api_name="batch_run",
+                      concurrency_limit=None)
     batch_stop.click(batch_cancel, outputs=[batch_msg], api_name="batch_cancel", queue=False)
-    batch_refresh.click(batch_status, outputs=[batch_summary, batch_table, batch_rows], api_name="batch_status", queue=False)
+    batch_refresh.click(batch_status, outputs=[batch_summary, batch_table, batch_rows, batch_report],
+                        api_name="batch_status", queue=False)
 
     hist_outputs = [hist_gallery, hist_runs, hist_root, hist_details, hist_sel, hist_load, hist_open]
     hist_refresh.click(history_list, inputs=[output_dir], outputs=hist_outputs, api_name="history_list")
