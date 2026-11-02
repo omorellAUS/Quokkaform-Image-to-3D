@@ -20,6 +20,7 @@ from app import download_models, selection_ui, ui_theme
 from app.backend import batch, cleanup as ai_cleanup, envcheck, history, scale as scaling, settings_store, video_frames
 from app.backend.background import BG_MODELS, DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from app.backend.errors import check_image, friendly_message
+from app.backend.cad_quads import DEFAULT_QUADS, QUAD_MAX, QUAD_MIN, QUAD_PRESETS
 from app.backend.exporter import check_target_faces
 from app.backend.model import MAX_IMAGES, MULTI_IMAGE_MODES, VIDEO_MODES, VIDEO_RESOLUTIONS, check_video_seconds
 from app.backend.views import MAX_INPUT_IMAGES, PRESET_INFO, PRESETS
@@ -798,9 +799,21 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                         "then decimates the STL/OBJ/PLY further (quadric decimation); decimated OBJ/PLY "
                         "have no texture, the GLB keeps it."
                     )
-                    with gr.Row():
-                        export_quads = gr.Checkbox(value=False, label="Also export quad mesh (OBJ)")
-                        quad_faces = gr.Number(value=2000, minimum=100, precision=0, label="Target quad count")
+                    with gr.Group():
+                        export_quads = gr.Checkbox(
+                            value=False, label="Also export CAD quad OBJ (Fusion 360)",
+                            info="Even, all-quad, watertight mesh in mm (Known scale) for Fusion 360's "
+                                 "Convert Mesh to T-spline / solid body. Saved as model_quads.obj.",
+                        )
+                        quad_faces = gr.Slider(
+                            QUAD_MIN, QUAD_MAX, value=DEFAULT_QUADS, step=1, label="Target quad count",
+                            info=f"{QUAD_MIN:,}-{QUAD_MAX:,} (type an exact value in the box). Fusion converts "
+                                 "1,000-5,000 quads comfortably; 20,000 keeps more detail but is slow to convert.",
+                        )
+                        with gr.Row():
+                            quad_presets = [gr.Button(f"{n:,}", size="sm", scale=0) for n in QUAD_PRESETS]
+                    for _b, _n in zip(quad_presets, QUAD_PRESETS):
+                        _b.click(lambda n=_n: n, outputs=quad_faces, api_name=False, queue=False)
 
                 render_video = gr.Checkbox(
                     value=False, label="Render 360° preview video",

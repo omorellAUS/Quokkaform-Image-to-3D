@@ -40,6 +40,15 @@ def _num(lo, hi, integer=False) -> Callable[[Any], Any]:
     return check
 
 
+def _clamped(lo, hi) -> Callable[[Any], Any]:
+    """Integer clamped into lo..hi (instead of falling back to the default)."""
+    def check(v):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError("not a number")
+        return int(min(hi, max(lo, round(v))))
+    return check
+
+
 def _choice(*choices) -> Callable[[Any], Any]:
     def check(v):
         if v not in choices:
@@ -92,7 +101,7 @@ SCHEMA: Dict[str, tuple] = {
     "texture_mode": (DEFAULT_TEXTURE_MODE, _choice(*TEXTURE_MODES)),
     "target_faces": (0, _num(0, 500000, True)),
     "export_quads": (False, _bool),
-    "quad_faces": (2000, _num(100, 10 ** 7, True)),
+    "quad_faces": (5000, _clamped(200, 20000)),    # CAD quad OBJ target, clamped
     "render_video": (False, _bool),
     "video_seconds": (12, _num(4, 15, True)),
     "video_resolution": (512, _choice(256, 384, 512, 768, 1024)),

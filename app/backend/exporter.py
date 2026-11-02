@@ -30,11 +30,14 @@ quadric edge collapse (fast-simplification, via trimesh). Decimation
 does not carry UVs, so decimated OBJ/PLY lose the texture. The GLB keeps
 its texture and its TRELLIS 'Simplify' level and is not decimated.
 
-Quad mesh
----------
-Optionally an extra model_quads.obj is written: the print mesh (Z-up, mm,
-after decimation) remeshed to quads with Instant Meshes
-(pynanoinstantmeshes). Geometry only, for sculpting/retopology tools.
+Quad mesh (CAD quad OBJ)
+------------------------
+Optionally an extra model_quads.obj is written for Fusion 360 (T-spline /
+solid conversion): the final print mesh (Z-up, mm, after decimation,
+scaling and flattening) remeshed to an even, all-quad, watertight
+manifold mesh of about the target quad count (200-20,000) with Instant
+Meshes (pynanoinstantmeshes) plus clean-up, see cad_quads.py. Geometry
+only.
 
 Flatten base
 ------------
@@ -344,11 +347,20 @@ def export_meshes(
 
     quad_line = None
     if quad_faces and int(quad_faces) > 0:
-        qv, qf = quad_remesh(zmesh, int(quad_faces))
+        # CAD quad OBJ for Fusion 360 (cad_quads: Instant Meshes + manifold / hole clean-up),
+        # from the final print mesh, so it has the same mm size (Known scale) and flat base.
+        from .cad_quads import cad_quad_mesh, report_line, write_obj
+
+        qv, qp, rep = cad_quad_mesh(zmesh, int(quad_faces))
         path = os.path.join(output_dir, "model_quads.obj")
-        nq, nt = write_quad_obj(path, qv, qf)
+        write_obj(path, qv, qp, header=f"{rep['quads']} quads, {rep['triangles']} triangles, "
+                                       f"{'watertight' if rep['watertight'] else 'open'}; units: "
+                                       f"{'mm' if scaled else 'raw'}")
         paths["quad_obj"] = path
-        quad_line = f"Quad OBJ: {nq:,} quads" + (f" + {nt:,} triangles" if nt else "") + " (no texture)"
+        quad_line = report_line(rep, scaled) + " (no texture)"
+        if stats is not None:
+            stats["cad_quads"] = {k: rep[k] for k in ("faces", "quads", "triangles", "quad_ratio", "watertight",
+                                                      "boundary_edges", "nonmanifold_edges", "degenerate", "target")}
 
     x, y, z = zmesh.extents
     if stats is not None:
