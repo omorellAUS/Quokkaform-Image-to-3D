@@ -411,6 +411,8 @@ requests==2.34.2
     #   transformers
 retrying==1.4.2
     # via dash
+rhino3dm==8.35.0
+    # via -r installer/requirements-win.in
 rich==15.0.0
     # via typer
 rpds-py==0.30.0

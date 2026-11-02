@@ -34,6 +34,7 @@ iopath==0.1.10
 trimesh==4.6.6
 fast-simplification==0.2.0
 pynanoinstantmeshes==0.0.3
+rhino3dm==8.35.0
 shapely==2.1.2
 rtree==1.4.0
 mapbox-earcut==1.0.3

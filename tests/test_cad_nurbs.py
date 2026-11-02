@@ -1,0 +1,137 @@
+"""NURBS .3dm export (rhino3dm): planar faces for flat groups, degree-3 NURBS for curved
+groups, deviation from the source mesh, re-read of the file, exporter wiring."""
+import os
+import tempfile
+
+import numpy as np
+import pytest
+
+rhino3dm = pytest.importorskip("rhino3dm")
+
+from app.backend import cad_nurbs as cn, cad_quads as cq, exporter  # noqa: E402
+from tests.fakes import cad_shapes as shp  # noqa: E402
+
+_cache = {}
+MAKERS = {"fillet": shp.fillet_box, "cylinder": shp.cylinder, "chamfer": shp.chamfer_cube,
+          "nfillet": lambda: shp.noisy(shp.fillet_box(), 0.05)}
+
+
+def nurbs(name, target, tol=0.2, spacing=5.0):
+    key = (name, target, tol, spacing)
+    if key not in _cache:
+        mkey = ("mesh", name, target)
+        if mkey not in _cache:
+            _cache[mkey] = cq.cad_quad_mesh(MAKERS[name](), target, return_source=True)
+        v, polys, rep, src = _cache[mkey]
+        path = os.path.join(tempfile.mkdtemp(prefix="nurbs_test_"), "model_nurbs.3dm")
+        r = cn.export_3dm(path, v, polys, rep["groups"], src, tol, spacing)
+        _cache[key] = (r, rep, src)
+    return _cache[key]
+
+
+def test_bspline_basics():
+    k = cn.knots(6)
+    assert len(k) == 6 + 4 and list(k[:4]) == [0] * 4 and list(k[-4:]) == [1] * 4
+    u, v = np.meshgrid(np.linspace(0, 1, 15), np.linspace(0, 1, 12))
+    uv = np.column_stack([u.ravel(), v.ravel()])
+    xyz = np.column_stack([10 * uv[:, 0], 5 * uv[:, 1], 2 * uv[:, 0] * uv[:, 1]])
+    ctrl = cn.fit_surface(uv, xyz, 5, 5, smooth=0.0)        # a bilinear patch is reproduced exactly
+    assert np.abs(cn.evaluate(ctrl, uv[:, 0], uv[:, 1]) - xyz).max() < 1e-6
+    t = uv[:, 0] * 2 * np.pi
+    cyl = np.column_stack([np.cos(t) * 10, np.sin(t) * 10, uv[:, 1] * 20])
+    ctrl = cn.fit_surface(uv, cyl, 12, 4, closed_u=True)    # closed band: u=0 and u=1 edges coincide
+    assert np.abs(ctrl[0] - ctrl[-1]).max() < 1e-9
+
+
+@pytest.mark.parametrize("name,planes,curved", [("fillet", 6, 4), ("cylinder", 2, 1)])
+@pytest.mark.parametrize("target", [1000, 5000])
+def test_deviation_within_tolerance(name, planes, curved, target):
+    r, rep, src = nurbs(name, target)
+    assert r["planes"] == planes and r["nurbs"] == curved and r["meshes"] == 0, r["notes"]
+    assert r["within"], [(f["group"], f["max"]) for f in r["faces"]]
+    assert r["max"] <= 0.2 and r["rms"] <= 0.03
+    assert r["edge_gap"] <= 0.25           # neighbouring faces meet closely (stitchable)
+    assert r["joined"] is False            # best-effort: separate faces
+
+
+def test_tighter_tolerance_adds_control_points():
+    # coarse start (20 mm spacing): the tight tolerance has to refine, the loose one not
+    loose, _, _ = nurbs("fillet", 5000, tol=1.0, spacing=20.0)
+    tight, _, _ = nurbs("fillet", 5000, tol=0.03, spacing=20.0)
+
+    def n(r):
+        return sum(int(np.prod(f["ctrl"])) for f in r["faces"] if f["kind"] == "nurbs")
+
+    assert n(tight) > n(loose)
+    assert tight["max"] <= loose["max"] + 1e-9
+
+
+def test_planar_only_shape():
+    r, rep, _ = nurbs("chamfer", 1000)
+    assert r["planes"] == 26 and r["nurbs"] == 0 and r["max"] < 1e-6
+
+
+def test_noisy_fillet_writes_and_reports():
+    r, rep, _ = nurbs("nfillet", 2000)
+    assert r["planes"] + r["nurbs"] + r["meshes"] == len(set(rep["groups"]))
+    assert r["rms"] < 0.15                 # noise sigma 0.05 mm
+
+
+def test_3dm_reread():
+    import trimesh
+
+    r, rep, src = nurbs("fillet", 1000)
+    back = cn.read_3dm(r["path"])
+    assert back["units"].endswith("Millimeters")
+    objs = back["objects"]
+    assert sorted(o["name"] for o in objs) == sorted(set(rep["groups"]))
+    for o in objs:
+        assert o["type"] == "Brep" and o["valid"]
+        if o["name"].startswith("flat"):
+            assert o["layer"] == "Flat faces" and o["planar"]
+        else:
+            assert o["layer"] == "NURBS surfaces" and o["degree"] == (3, 3) and not o["planar"]
+            assert 4 <= min(o["ctrl"]) and max(o["ctrl"]) <= cn.MAX_CTRL
+    # the stored surfaces are where the mesh is: sample each curved face from the file
+    f = rhino3dm.File3dm.Read(r["path"])
+    for o in f.Objects:
+        if o.Attributes.Name.startswith("curved"):
+            s = o.Geometry.Surfaces[0]
+            du, dv = s.Domain(0), s.Domain(1)
+            pts = [s.PointAt(du.T0 + (du.T1 - du.T0) * a, dv.T0 + (dv.T1 - dv.T0) * b)
+                   for a in np.linspace(0, 1, 9) for b in np.linspace(0, 1, 9)]
+            P = np.array([[p.X, p.Y, p.Z] for p in pts])
+            _, d, _ = trimesh.proximity.closest_point(src, P)
+            assert d.max() < 0.25
+
+
+def test_options_clamped():
+    assert cn.check_nurbs_options(0, 1000) == (0.01, 50.0)
+    with pytest.raises(ValueError):
+        cn.check_nurbs_options("a", 1)
+
+
+def test_exporter_writes_obj_groups_preview_and_3dm(tmp_path):
+    import trimesh
+
+    raw = shp.fillet_box()
+    raw.apply_transform(trimesh.transformations.rotation_matrix(-np.pi / 2, [1, 0, 0]))  # Y-up like TRELLIS
+    stats = {}
+    paths, info = exporter.export_meshes(
+        raw, ["glb", "stl"], output_dir=str(tmp_path), target_size_mm=60, quad_faces=2000, stats=stats,
+        cad_options=dict(align=True, feature_angle=30, group_flat=True, flat_angle=5, adaptive=True, nurbs=True,
+                         nurbs_tolerance=0.2, nurbs_spacing=5))
+    for k in ("quad_obj", "quad_groups_glb", "cad_3dm"):
+        assert k in paths, (k, info)
+    assert (tmp_path / "model_quads.mtl").is_file()
+    st = stats["cad_quads"]
+    assert st["regions"] == 10 and st["flat"] == 6 and st["curved"] == 4 and st["mode"] == "feature"
+    assert st["nurbs"]["within"] and st["nurbs"]["planes"] == 6 and st["nurbs"]["nurbs"] == 4
+    assert "10 regions" in info and "NURBS .3dm:" in info
+    assert len(cn.read_3dm(paths["cad_3dm"])["objects"]) == 10
+    # grouping off: no preview / groups, and the .3dm is skipped with a reason
+    paths2, info2 = exporter.export_meshes(
+        raw, ["stl"], output_dir=str(tmp_path / "b"), target_size_mm=60, quad_faces=1000,
+        cad_options=dict(align=False, group_flat=False, nurbs=True))
+    assert "cad_3dm" not in paths2 and "quad_groups_glb" not in paths2
+    assert "NURBS .3dm not written" in info2

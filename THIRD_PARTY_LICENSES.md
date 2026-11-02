@@ -39,6 +39,7 @@ Legend: ✅ permissive (MIT / BSD / Apache / ISC / PSF / HPND / MPL), 🟡 copyl
 |---|---|---|---|
 | pynanoinstantmeshes 0.0.3 (quad OBJ) | BSD-3-Clause (Instant Meshes, Jakob et al.); wrapper by Mark Boss declares BSD | ✅ | no separate licence file for the wrapper itself |
 | mapbox-earcut 1.0.3 (flatten-base cap) | ISC | ✅ | |
+| rhino3dm 8.35.0 (NURBS .3dm export, openNURBS) | MIT (McNeel) | ✅ | Windows cp310 wheel on PyPI, no dependencies |
 | trimesh 4.6.6, shapely 2.1.2 (BSD-3), rtree 1.4.0 (MIT) | MIT / BSD | ✅ | |
 | fast-simplification 0.2.0 | MIT | ✅ | |
 | xatlas 0.0.10 | MIT | ✅ | |

@@ -34,6 +34,8 @@ CHECKS = [
     ("pymeshfix", "pymeshfix", True, ""),
     ("igraph", "igraph", True, ""),
     ("xatlas", "xatlas", True, ""),
+    ("pynanoinstantmeshes", "Instant Meshes", False, "CAD quad OBJ will not work"),
+    ("rhino3dm", "rhino3dm", False, "NURBS .3dm export will not work"),
     ("gradio", "Gradio", True, ""),
     ("webview", "pywebview", True, "the QuokkaForm window"),
 ]
