@@ -21,7 +21,7 @@ from app.backend import batch, cleanup as ai_cleanup, envcheck, history, scale a
 from app.backend.background import BG_MODELS, DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from app.backend.errors import check_image, friendly_message
 from app.backend.exporter import check_target_faces
-from app.backend.model import MAX_IMAGES, MULTI_IMAGE_MODES, check_video_seconds
+from app.backend.model import MAX_IMAGES, MULTI_IMAGE_MODES, VIDEO_MODES, VIDEO_RESOLUTIONS, check_video_seconds
 from app.backend.views import MAX_INPUT_IMAGES, PRESET_INFO, PRESETS
 from app.backend.selection import SAM_DOWNLOAD_MB
 from app.backend.jobs import GenerationJob, oom_context, validate_settings
@@ -150,6 +150,10 @@ def run_pipeline(
     cleanup_shadows=True,
     cleanup_feather=True,
     feather_px=2,
+    video_resolution=512,
+    video_bg="#000000",
+    video_mode="both",
+    video_gif=False,
     progress=gr.Progress(),
 ):
     if batch.active() is not None:
@@ -168,6 +172,8 @@ def run_pipeline(
         quality_preset=quality_preset or "standard",
         cleanup=bool(cleanup), cleanup_color=bool(cleanup_color), cleanup_shadows=bool(cleanup_shadows),
         cleanup_feather=bool(cleanup_feather), feather_px=int(feather_px or 0),
+        video_resolution=int(video_resolution or 512), video_bg=video_bg or "#000000",
+        video_mode=video_mode or "both", video_gif=bool(video_gif),
     )
     try:
         validate_settings(settings)
@@ -193,6 +199,7 @@ def run_pipeline(
         raise _ui_error(e, "Generation", oom_context(settings, len(images))) from None
 
     def outputs(video, info):
+        gif = result.paths.get("video_gif") if video else None
         return (
             result.processed,           # Image(s) fed to TRELLIS (gallery)
             result.paths.get("glb"),    # 3D Preview
@@ -209,6 +216,7 @@ def run_pipeline(
             job.folder,                 # history folder of this run (re-exports go there too)
             _scale_md(result.extra),    # Real-world size (mm) + scale notes
             result.extra.get("scale", {}).get("measures"),  # turntable pixel measurements (re-export)
+            gif,                        # turntable GIF (optional)
         )
 
     if result.video_job is None:
@@ -467,6 +475,7 @@ def history_load(folder):
         p.get("video"), p.get("video"), folder, gr.Tabs(selected="create"),
         _scale_md({"scale_text": _history_scale_text(run["meta"])}),
         (run["meta"].get("scale") or {}).get("measures"),
+        p.get("video_gif"),
     )
 
 
@@ -802,6 +811,20 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                     4, 15, value=12, step=1, label="Video length (s)",
                     info="One slow rotation; longer videos spin slower (at most 120 frames are rendered).",
                 )
+                with gr.Accordion("Turntable export settings", open=False):
+                    with gr.Row():
+                        video_resolution = gr.Dropdown(
+                            choices=[(f"{r} px", r) for r in VIDEO_RESOLUTIONS], value=512,
+                            label="Resolution (per view)",
+                            info="Colour + normals side by side is twice as wide. Lower VRAM reduces it automatically.",
+                        )
+                        video_mode = gr.Radio(choices=[(v, k) for k, v in VIDEO_MODES.items()], value="both",
+                                              label="Render mode")
+                    with gr.Row():
+                        video_bg = gr.ColorPicker(value="#000000", label="Background colour")
+                        video_gif = gr.Checkbox(value=False, label="Also save a GIF (<= 480 px, loops)")
+                    gr.Markdown("Rendered from the generated model with TRELLIS's own renderer, after the meshes are "
+                                "exported; saved next to them (turntable.mp4 / .gif) and in History.")
 
                 with gr.Accordion("Known scale (real-world mm)", open=True):
                     scale_mode = gr.Radio(
@@ -897,6 +920,7 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                 quad_file = gr.File(label="Download quad mesh (OBJ)")
                 video_player = gr.Video(label="360° preview video", interactive=False)
                 video_file = gr.File(label="Download 360° video (MP4)")
+                gif_file = gr.File(label="Download turntable GIF")
                 info_box = gr.Textbox(label="Export info (size, triangles, timings, VRAM)", lines=6, interactive=False)
 
         with gr.Tab("Batch", id="batch"):
@@ -976,6 +1000,7 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
         "scale_mode": scale_mode, "turntable_mm": turntable_mm, "known_height_mm": known_height_mm,
         "quality_preset": quality_preset, "cleanup": cleanup, "cleanup_color": cleanup_color,
         "cleanup_shadows": cleanup_shadows, "cleanup_feather": cleanup_feather, "feather_px": feather_px,
+        "video_resolution": video_resolution, "video_bg": video_bg, "video_mode": video_mode, "video_gif": video_gif,
     }
     SETTING_KEYS[:] = [k for k in settings_store.KEYS if k in setting_components]
     settings_inputs = [setting_components[k] for k in SETTING_KEYS]
@@ -1029,10 +1054,14 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
             cleanup_shadows,
             cleanup_feather,
             feather_px,
+            video_resolution,
+            video_bg,
+            video_mode,
+            video_gif,
         ],
         outputs=[
             processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box,
-            raw_mesh, reexport_btn, video_player, video_file, run_folder, scale_md, scale_state,
+            raw_mesh, reexport_btn, video_player, video_file, run_folder, scale_md, scale_state, gif_file,
         ],
     )
 
@@ -1096,7 +1125,7 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
     hist_load.click(
         history_load, inputs=[hist_sel],
         outputs=[processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box,
-                 raw_mesh, reexport_btn, video_player, video_file, run_folder, tabs, scale_md, scale_state],
+                 raw_mesh, reexport_btn, video_player, video_file, run_folder, tabs, scale_md, scale_state, gif_file],
         api_name="history_load",
     )
 

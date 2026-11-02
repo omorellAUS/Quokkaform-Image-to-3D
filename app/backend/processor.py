@@ -17,7 +17,8 @@ from PIL import Image
 from . import background, cleanup as ai_cleanup, scale as scaling, selection as sam, views
 from .background import DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from .exporter import export_meshes
-from .model import MAX_IMAGES, VIDEO_SECONDS, TurntableJob, check_video_seconds, generate_trellis_mesh
+from .model import (MAX_IMAGES, VIDEO_SECONDS, TurntableJob, check_video_options, check_video_seconds,
+                    generate_trellis_mesh)
 from .runtime import StageTimer, free_cuda
 
 
@@ -423,6 +424,7 @@ def run_generation(
     known_height_mm: Optional[float] = 0.0,
     quality_preset: Optional[str] = None,
     cleanup: Optional[dict] = None,
+    video_options: Optional[dict] = None,
 ) -> RunResult:
     """Preprocess, TRELLIS, exports; the 360° video (if asked for) is left
     pending in result.video_job for finish_video(). See generate_and_export.
@@ -444,6 +446,8 @@ def run_generation(
     as given. result.extra['views'] records the choice.
 
     cleanup: AI Cleanup options for every image (see preprocess_with_note).
+    video_options: turntable export (model.check_video_options: resolution,
+    background colour, render mode, GIF); None = the defaults.
     """
     scale_mode = scaling.check_scale_mode(scale_mode)
     bg_model = check_bg_model(bg_model)
@@ -476,7 +480,8 @@ def run_generation(
     keeps = None
     job = None
     if render_video:
-        job = TurntableJob(os.path.join(tempfile.mkdtemp(prefix="video_"), "turntable.mp4"), video_seconds)
+        job = TurntableJob(os.path.join(tempfile.mkdtemp(prefix="video_"), "turntable.mp4"), video_seconds,
+                           video_options or check_video_options())
     try:
         mesh = generate_mesh(
             processed if len(processed) > 1 else processed[0],
@@ -554,7 +559,12 @@ def finish_video(result: RunResult, progress: Optional[Callable] = None,
     lines = []
     if ok and os.path.isfile(job.video_path):
         result.paths["video"] = job.video_path
-        lines.append(f"360° preview video: turntable.mp4 ({result.video_seconds:g} s, one rotation)")
+        o = job.options
+        lines.append(f"360° preview video: turntable.mp4 ({result.video_seconds:g} s, one rotation); "
+                     f"{o['resolution']} px, {o['mode']}, background #{''.join(f'{c:02x}' for c in o['bg'])}")
+        if os.path.isfile(job.gif_path):
+            result.paths["video_gif"] = job.gif_path
+            lines.append("360° turntable GIF: turntable.gif")
     else:
         lines.append("WARNING: no 360° preview video (see the notes below / the console); the model is fine.")
     name, dt, _ = timer.stages[-1]

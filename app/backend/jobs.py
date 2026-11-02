@@ -19,7 +19,7 @@ from . import cleanup as ai_cleanup, history, scale as scaling, views
 from .background import check_bg_model
 from .errors import friendly_message
 from .exporter import check_target_faces
-from .model import MULTI_IMAGE_MODES, check_simplify, check_video_seconds
+from .model import MULTI_IMAGE_MODES, check_simplify, check_video_options, check_video_seconds
 from .processor import RunResult, check_tolerance, finish_video, run_generation
 from .runtime import Cancelled, free_cuda
 from .texturing import check_texture_mode
@@ -39,6 +39,7 @@ def validate_settings(s: dict) -> None:
     check_bg_model(s["bg_model"])
     check_tolerance(s["bg_tolerance"])
     check_video_seconds(s["video_seconds"])
+    video_options(s)
     check_simplify(s["simplify"])
     scaling.check_scale_mode(s.get("scale_mode"))
     views.check_preset(s.get("quality_preset"))
@@ -73,7 +74,14 @@ def generation_kwargs(s: dict) -> dict:
         known_height_mm=float(s.get("known_height_mm") or 0),
         quality_preset=views.check_preset(s.get("quality_preset")),
         cleanup=cleanup_options(s),
+        video_options=video_options(s),
     )
+
+
+def video_options(s: dict) -> dict:
+    """Turntable export settings -> model.check_video_options dict (ValueError if bad)."""
+    return check_video_options(s.get("video_resolution", 512), s.get("video_bg", "#000000"),
+                               s.get("video_mode", "both"), s.get("video_gif", False))
 
 
 def cleanup_options(s: dict):

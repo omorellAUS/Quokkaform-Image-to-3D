@@ -77,9 +77,13 @@ def _render_frames(sample, extrinsics, intrinsics, options=None, verbose=True, *
     kind = "normal" if hasattr(sample, "vertices") else "color"
     RENDER_CALLS.append(dict(kind=kind, n=len(extrinsics), resolution=res, bg=options.get("bg_color")))
     frames = []
-    for i, _ in enumerate(extrinsics):
+    bg = options.get("bg_color") or (0, 0, 0)
+    for e in extrinsics:
         f = np.zeros((res, res, 3), np.uint8)
-        f[res // 4: 3 * res // 4, res // 4: 3 * res // 4] = (200, 120, 60) if kind == "color" else (128, 128, 255)
+        if kind == "color":  # the Gaussian renderer paints bg_color (0-1)
+            f[:] = np.round(np.asarray(bg, float) * 255).astype(np.uint8)
+        x = res // 4 + (e[1] * 3) % (res // 4) if isinstance(e, tuple) else res // 4
+        f[res // 4: 3 * res // 4, x: x + res // 2] = (200, 120, 60) if kind == "color" else (128, 128, 255)
         frames.append(f)
     return {kind: frames}
 

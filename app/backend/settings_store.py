@@ -22,6 +22,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+from .colours import parse_colour
 from .background import BG_MODELS, DEFAULT_BG_MODEL, DEFAULT_TOLERANCE
 from .texturing import DEFAULT_TEXTURE_MODE, TEXTURE_MODES
 
@@ -51,6 +52,13 @@ def _bool(v):
     if not isinstance(v, bool):
         raise ValueError("not a bool")
     return v
+
+
+def _colour(v):
+    if not isinstance(v, str):
+        raise ValueError("not a colour")
+    r, g, b = parse_colour(v)
+    return f"#{r:02x}{g:02x}{b:02x}"
 
 
 def _text(v):
@@ -87,6 +95,10 @@ SCHEMA: Dict[str, tuple] = {
     "quad_faces": (2000, _num(100, 10 ** 7, True)),
     "render_video": (False, _bool),
     "video_seconds": (12, _num(4, 15, True)),
+    "video_resolution": (512, _choice(256, 384, 512, 768, 1024)),
+    "video_bg": ("#000000", _colour),
+    "video_mode": ("both", _choice("both", "colour", "normal")),
+    "video_gif": (False, _bool),
     "target_size_mm": (100.0, _num(0, 100000)),
     "size_axis": ("z", _choice("longest", "x", "y", "z")),   # Height by default (Expert)
     "scale_mode": ("measure", _choice("measure", "turntable")),

@@ -7,7 +7,7 @@ Output history: every run is saved to its own folder.
         thumb.png              small preview for the History tab
         model.glb / .obj / .stl / .ply / model_quads.obj (+ OBJ material files)
         raw.glb                the raw TRELLIS mesh (Re-export works from History)
-        turntable.mp4          360° video (if rendered)
+        turntable.mp4 / .gif   360° turntable video (if rendered; GIF optional)
         settings.json          every setting + status, timings, app/model info
         log.txt                the Export info text and the console output of the run
 
@@ -229,6 +229,10 @@ class Run:
         dst = self.folder / "turntable.mp4"
         shutil.copy2(path, dst)
         self.meta["files"]["video"] = dst.name
+        gif = os.path.splitext(path)[0] + ".gif"
+        if os.path.isfile(gif):
+            shutil.copy2(gif, self.folder / "turntable.gif")
+            self.meta["files"]["video_gif"] = "turntable.gif"
         return str(dst)
 
     def add_reexport(self, paths: Dict[str, str], now=None) -> Path:
@@ -327,7 +331,7 @@ def load_run(folder: str) -> dict:
     tmp = Path(tempfile.mkdtemp(prefix="history_"))
     paths = {}
     names = {"glb": "model.glb", "obj": "model.obj", "stl": "model.stl", "ply": "model.ply",
-             "quad_obj": "model_quads.obj", "video": "turntable.mp4", "raw": "raw.glb"}
+             "quad_obj": "model_quads.obj", "video": "turntable.mp4", "video_gif": "turntable.gif", "raw": "raw.glb"}
     for f in d.iterdir():
         if f.is_file() and f.suffix.lower() not in (".json", ".txt"):
             shutil.copy2(f, tmp / f.name)

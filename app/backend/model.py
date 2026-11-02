@@ -15,6 +15,7 @@ from PIL import Image
 
 import time
 
+from .colours import parse_colour
 from .runtime import StageTimer, free_cuda, free_vram_bytes
 from .texturing import bake_texture_fast, check_texture_mode
 
@@ -121,6 +122,47 @@ def offload_pipeline() -> bool:
     return True
 
 
+VIDEO_RESOLUTIONS = (256, 384, 512, 768, 1024)
+VIDEO_MODES = {"both": "Colour + normals side by side", "colour": "Colour", "normal": "Normals (shape)"}
+GIF_MAX_SIDE = 480
+GIF_MAX_FPS = 12
+
+
+def check_video_options(resolution=VIDEO_RESOLUTION, bg="#000000", mode="both", gif=False) -> dict:
+    """Turntable export options -> dict(resolution, bg (r, g, b 0-255), mode, gif); ValueError if bad."""
+    res = int(resolution or VIDEO_RESOLUTION)
+    if res not in VIDEO_RESOLUTIONS:
+        raise ValueError(f"Video resolution must be one of {', '.join(map(str, VIDEO_RESOLUTIONS))} px, got {res}.")
+    mode = (mode or "both").lower()
+    if mode == "color":
+        mode = "colour"
+    if mode not in VIDEO_MODES:
+        raise ValueError(f"Unknown video render mode '{mode}'. Use one of: {', '.join(VIDEO_MODES)}")
+    return dict(resolution=res, bg=parse_colour(bg), mode=mode, gif=bool(gif))
+
+
+def composite_bg(frame: np.ndarray, bg: tuple) -> np.ndarray:
+    """Replace the renderer's pure-black background (normal pass) with bg."""
+    if tuple(bg) == (0, 0, 0):
+        return frame
+    out = frame.copy()
+    out[(frame == 0).all(axis=-1)] = np.asarray(bg, dtype=frame.dtype)
+    return out
+
+
+def write_gif(path: str, frames: list, fps: float) -> None:
+    """Small looping GIF (<= GIF_MAX_SIDE px, <= GIF_MAX_FPS) with Pillow."""
+    step = max(1, int(np.ceil(fps / GIF_MAX_FPS)))
+    sel = frames[::step]
+    h, w = sel[0].shape[:2]
+    s = min(1.0, GIF_MAX_SIDE / max(h, w))
+    ims = [Image.fromarray(f).resize((max(1, int(w * s)), max(1, int(h * s))), Image.Resampling.LANCZOS)
+           if s < 1 else Image.fromarray(f) for f in sel]
+    ims = [im.convert("P", palette=Image.Palette.ADAPTIVE, colors=128) for im in ims]
+    ims[0].save(path, save_all=True, append_images=ims[1:], duration=int(round(1000 * step / fps)), loop=0,
+                optimize=False, disposal=2)
+
+
 def check_video_seconds(seconds) -> float:
     s = float(VIDEO_SECONDS if seconds is None else seconds)
     lo, hi = VIDEO_SECONDS_RANGE
@@ -129,18 +171,23 @@ def check_video_seconds(seconds) -> float:
     return s
 
 
-def video_plan(free_bytes: Optional[int], has_gaussian: bool, seconds: float = VIDEO_SECONDS) -> dict:
+def video_plan(free_bytes: Optional[int], has_gaussian: bool, seconds: float = VIDEO_SECONDS,
+               resolution: int = VIDEO_RESOLUTION) -> dict:
     """Video settings for the free VRAM (None = unknown/no CUDA: full quality).
 
     The clip always lasts `seconds` (one rotation); low VRAM renders fewer,
     smaller frames and plays them slower instead of shortening it.
+    resolution: the chosen size per pass (never raised by the plan).
     """
     frames = int(min(VIDEO_MAX_FRAMES, max(VIDEO_MIN_FRAMES, round(10 * seconds))))
-    plan = dict(resolution=VIDEO_RESOLUTION, frames=frames, colour=has_gaussian, reduced=False)
+    plan = dict(resolution=int(resolution), frames=frames, colour=has_gaussian, reduced=False)
     gb = None if free_bytes is None else free_bytes / 1024 ** 3
     if gb is not None and gb < VIDEO_FULL_FREE_GB:
         plan.update(frames=max(30, frames // 2), reduced=True)
-        plan.update(resolution=384) if gb >= VIDEO_LOW_FREE_GB else plan.update(resolution=256, colour=False)
+        if gb >= VIDEO_LOW_FREE_GB:
+            plan.update(resolution=min(384, plan["resolution"]))
+        else:
+            plan.update(resolution=256, colour=False)
     plan["fps"] = plan["frames"] / seconds
     return plan
 
@@ -159,10 +206,10 @@ def _smaller_plans(plan: dict, seconds: float) -> list:
     return out
 
 
-def _plan_cost(plan: dict, per_frame: dict, measured_res: int) -> float:
+def _plan_cost(plan: dict, per_frame: dict, measured_res: int, keys: Optional[list] = None) -> float:
     """Seconds to render a plan, from the measured seconds per frame per pass."""
     scale = (plan["resolution"] / measured_res) ** 2
-    keys = ["normal"] + (["color"] if plan["colour"] else [])
+    keys = keys or ["normal"] + (["color"] if plan["colour"] else [])
     return sum(plan["frames"] * per_frame[k] * scale for k in keys)
 
 
@@ -185,7 +232,7 @@ class VideoAbandoned(Exception):
 
 def render_turntable(mesh_result, gaussian, video_path: str, notes: Optional[list] = None,
                      time_cap: Optional[float] = None, seconds: float = VIDEO_SECONDS,
-                     should_stop=None) -> bool:
+                     should_stop=None, options: Optional[dict] = None) -> bool:
     """Write a 360-degree turntable MP4 of the decoded TRELLIS result; True if written.
 
     Full plan: colour (Gaussians) left, mesh normals right, 1024 x 512,
@@ -212,11 +259,23 @@ def render_turntable(mesh_result, gaussian, video_path: str, notes: Optional[lis
        one chunk (about 2 s at the measured speed).
     should_stop: optional callable; True abandons the video (batch cancel).
     Reasons go to notes (shown in the info box).
+
+    options (check_video_options): resolution per pass, background colour
+    (Gaussian renderer bg_color; the black background of the normal pass is
+    replaced), render mode 'both' / 'colour' / 'normal' (colour without
+    Gaussians falls back to normals, with a note) and gif=True to also
+    write <video>.gif next to the MP4.
     """
     import imageio
     from trellis.utils import render_utils as ru
 
     notes = notes if notes is not None else []
+    opts = options or check_video_options()
+    mode = opts["mode"]
+    if mode == "colour" and gaussian is None:
+        notes.append("360° video: colour needs the texture (Gaussians); normals rendered instead.")
+        mode = "normal"
+    bg = tuple(opts["bg"])
     cap = VIDEO_TIME_CAP_S if time_cap is None else time_cap
     t0 = time.perf_counter()
     free_cuda()
@@ -227,7 +286,7 @@ def render_turntable(mesh_result, gaussian, video_path: str, notes: Optional[lis
             f"360° video: only {before / 1024 ** 3:.1f} GB VRAM free, so the TRELLIS models were "
             f"moved to system RAM ({free / 1024 ** 3:.1f} GB free now); they move back for the next generation."
         )
-    plan = video_plan(free, gaussian is not None, seconds)
+    plan = video_plan(free, gaussian is not None and mode != "normal", seconds, opts["resolution"])
     if plan["reduced"]:
         notes.append(
             f"360° video reduced to {plan['resolution']} px, {plan['frames']} frames"
@@ -244,13 +303,19 @@ def render_turntable(mesh_result, gaussian, video_path: str, notes: Optional[lis
 
     def render(key, extr, intr, res):
         t = time.perf_counter()
-        out = ru.render_frames(samples[key], extr, intr, {"resolution": res, "bg_color": (0, 0, 0)}, verbose=False)
-        frames = out[key]
+        bg_color = tuple(c / 255.0 for c in bg) if key == "color" else (0, 0, 0)
+        out = ru.render_frames(samples[key], extr, intr, {"resolution": res, "bg_color": bg_color}, verbose=False)
+        frames = out[key] if key == "color" else [composite_bg(f, bg) for f in out[key]]
         out = None
         t1 = time.perf_counter()
         free_cuda()
         timing["render"], timing["free"] = t1 - t, time.perf_counter() - t1
         return frames
+
+    def pass_list(p):
+        if mode == "colour" and p["colour"]:
+            return ["color"]
+        return ["normal"] + (["color"] if p["colour"] else [])
 
     def check(done, total):
         elapsed = time.perf_counter() - t0
@@ -265,7 +330,7 @@ def render_turntable(mesh_result, gaussian, video_path: str, notes: Optional[lis
 
     try:
         # ---- probe: frame 0 (warm-up) and frame 1 (timed) of each pass ----
-        passes = ["normal"] + (["color"] if plan["colour"] else [])
+        passes = pass_list(plan)
         extr, intr = cameras(plan["frames"])
         rendered = {k: [] for k in passes}
         per_frame = {}
@@ -276,14 +341,17 @@ def render_turntable(mesh_result, gaussian, video_path: str, notes: Optional[lis
             rendered[key] += render(key, extr[1:2], intr[1:2], plan["resolution"])
             per_frame[key] = timing["render"]
             check(0, 1)
-        per_frame.setdefault("color", per_frame["normal"])
+        first = per_frame[passes[0]]
+        per_frame.setdefault("color", first)
+        per_frame.setdefault("normal", first)
         overhead = timing["free"]  # cache clean-up after every chunk
         remaining = cap - (time.perf_counter() - t0)
         measured_res = plan["resolution"]
 
         def cost_of(p):
-            chunks = -(-p["frames"] // VIDEO_CHUNK) * (2 if p["colour"] else 1)
-            return _plan_cost(p, per_frame, measured_res) + chunks * overhead
+            keys = pass_list(p)
+            chunks = -(-p["frames"] // VIDEO_CHUNK) * len(keys)
+            return _plan_cost(p, per_frame, measured_res, keys) + chunks * overhead
 
         cost = cost_of(plan)
         if cost > 0.85 * remaining:
@@ -301,7 +369,7 @@ def render_turntable(mesh_result, gaussian, video_path: str, notes: Optional[lis
                 f"{'' if new['colour'] else ', normals only'} to fit the {cap:.0f} s time limit "
                 f"(full plan estimated at {cost:.0f} s)."
             )
-            plan, passes = new, ["normal"] + (["color"] if new["colour"] else [])
+            plan, passes = new, pass_list(new)
             extr, intr = cameras(plan["frames"])
             rendered = {k: [] for k in passes}
         n, res = plan["frames"], plan["resolution"]
@@ -327,11 +395,16 @@ def render_turntable(mesh_result, gaussian, video_path: str, notes: Optional[lis
         return False
     finally:
         free_cuda()
-    if "color" in passes:
+    if "color" in passes and "normal" in passes:
         frames = [np.concatenate([c, m], axis=1) for c, m in zip(rendered["color"], rendered["normal"])]
     else:
-        frames = rendered["normal"]
+        frames = rendered[passes[0]]
     imageio.mimsave(video_path, frames, fps=plan["fps"])
+    if opts.get("gif"):
+        try:
+            write_gif(os.path.splitext(video_path)[0] + ".gif", frames, plan["fps"])
+        except Exception as e:  # the MP4 is still there
+            notes.append(f"360° GIF could not be written: {type(e).__name__}: {e}")
     return True
 
 
@@ -345,12 +418,17 @@ class TurntableJob:
     them again whatever happens.
     """
 
-    def __init__(self, video_path: str, seconds: float = VIDEO_SECONDS):
+    def __init__(self, video_path: str, seconds: float = VIDEO_SECONDS, options: Optional[dict] = None):
         self.video_path = video_path
         self.seconds = check_video_seconds(seconds)
+        self.options = options or check_video_options()
         self.mesh = None
         self.gaussian = None
         self.notes: list = []
+
+    @property
+    def gif_path(self) -> str:
+        return os.path.splitext(self.video_path)[0] + ".gif"
 
     @property
     def ready(self) -> bool:
@@ -378,7 +456,7 @@ class TurntableJob:
             to_device(mesh, device)
             to_device(gaussian, device)
             return render_turntable(mesh, gaussian, self.video_path, notes, time_cap=time_cap,
-                                    seconds=self.seconds, should_stop=should_stop)
+                                    seconds=self.seconds, should_stop=should_stop, options=self.options)
         except Exception as e:  # the mesh is still worth having
             print(f"WARNING: 360° preview video failed: {type(e).__name__}: {e}", flush=True)
             notes.append(f"360° video failed: {type(e).__name__}: {e}")
