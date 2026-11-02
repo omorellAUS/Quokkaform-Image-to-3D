@@ -1,10 +1,45 @@
-<p align="left"><img src="app/assets/quokkaform_logo.png" alt="QuokkaForm - Images To Mesh" height="110"></p>
+<p align="left"><img src="app/assets/quokkaform_logo.png" alt="QuokkaForm Images To Mesh Expert" height="110"></p>
 
 # QuokkaForm – Images To Mesh
 
-QuokkaForm (formerly *Free Image-to-3D*) is a free, open-source, local image-to-3D tool. Upload a photo of a real object (or 2-6 photos of it from different sides) and get a downloadable, printable mesh (GLB, OBJ, STL, PLY): background removal, then TRELLIS on your NVIDIA GPU, all on your own PC.
+**QuokkaForm Images To Mesh Expert** (version 1.0.0, Expert edition)
+
+QuokkaForm (formerly *Free Image-to-3D*) is a free, open-source, local image-to-3D tool. Upload a photo of a real object (or several photos of it from different sides, or a short walk-around video) and get a downloadable, printable mesh (GLB, OBJ, STL, PLY): background removal, then TRELLIS on your NVIDIA GPU, all on your own PC.
 
 > Free to use, but some parts it depends on (nvdiffrast, the Inria gaussian rasteriser) are **non-commercial / research only**; see [LICENCE_FINDINGS.md](LICENCE_FINDINGS.md) before using it for paid work.
+
+## What's new in the Expert edition (1.0.0)
+
+- **Known scale** (Create tab and Batch, saved in History). Two modes:
+  - **Measure object** (default): measure one side of the real object (**Height** by default, or width, depth or longest side) and enter it in mm.
+  - **Turntable reference**: enter the turntable's diameter in mm. QuokkaForm finds the disc in the *original* photo with an OpenCV ellipse fit. The major axis is the diameter, which gives mm per pixel, and the object's height is corrected for the viewing angle (minor/major ratio). With several photos or video frames the median is used. This is an estimate (about ±5% on a clear photo); if no disc is found you are asked to measure the object instead.
+  - Enter a **known height** together with the diameter and the known height sets the scale, with the turntable estimate as a cross-check. Both values are shown, with a warning if they differ by more than about 5%.
+  - The real-world bounding box (width x depth x height in mm) is shown after every run.
+- **Quality presets for multi-image** (TRELLIS multi-image conditioning, stochastic or multidiffusion): **Draft** (1 image), **Standard** (up to 3) and **High** (4-8). QuokkaForm automatically picks the sharpest, most varied views, and each one goes through background removal. Beyond about 8 views the gains are small. Multi-image mode is still **experimental** in TRELLIS.
+- **Video input** (MP4/MOV, 10-15 s walking round the object):
+  - frames are sampled and scored for sharpness (Laplacian variance), and blurry and near-duplicate frames are dropped;
+  - evenly spread frames are picked for the preset and shown in a gallery where you can untick frames;
+  - the chosen frames then go through the multi-image pipeline.
+- **AI Cleanup** before generation, each step with its own on/off switch, a before/after preview, and applied automatically in Batch:
+  - background removal (BiRefNet);
+  - edge refinement and feathering;
+  - shadow reduction (LAB);
+  - auto brightness, contrast and white balance.
+- **Turntable export**: an MP4 plus an optional GIF, with a choice of resolution, background colour and render mode (colour, normals or both). It is saved with the outputs and in History.
+- **CAD quad OBJ for Fusion 360**:
+  - target quad count with a slider from 200 to 20,000, a number box, and quick buttons for 1,000, 5,000 and 20,000;
+  - the mesh is remeshed with Instant Meshes (BSD) into clean, evenly sized quads (100% quads in tests), and is watertight with no non-manifold or degenerate faces;
+  - it is in mm (Known scale) and the Export info reports the quad ratio;
+  - in Fusion 360, use *Insert Mesh* and then *Convert Mesh* (quad faceted / T-spline).
+- **Batch polish**:
+  - queue a whole folder; **each subfolder can be one multi-image object**, and videos are jobs too;
+  - an optional **per-job settings** table (scale, preset, cleanup, quads), where a blank cell uses the Create-tab setting;
+  - progress, with the batch carrying on when a job fails;
+  - an on-screen summary of what succeeded and what failed (with reasons), plus a **CSV report** in `outputs\batch_reports\`.
+
+## Updating
+
+Updating from 0.9.x: close QuokkaForm, then run **QuokkaForm-Setup-1.0.0.exe** over the installed version. You do not need to uninstall first. The Expert edition uses the same installer ID, the same install folder (`%LOCALAPPDATA%\Programs\QuokkaForm`) and the same data folder (`%LOCALAPPDATA%\QuokkaForm`), so the Python runtime (about 3.5 GB), packages and models are reused. Setup only checks them, which takes a few minutes. Settings, History and outputs are kept. There are no new packages: everything the Expert features use (OpenCV, imageio-ffmpeg, Instant Meshes, trimesh) is already in the 0.9.2 lock file. Portable ZIP users: extract `QuokkaForm-1.0.0-portable.zip` and start `QuokkaForm.cmd` (it reuses the same runtime).
 
 ## Screenshots
 
@@ -16,7 +51,7 @@ QuokkaForm (formerly *Free Image-to-3D*) is a free, open-source, local image-to-
 
 *(Placeholders: add the PNGs under `docs/screenshots/`.)*
 
-**Current status: Beta (v0.2)**  
+**Current status: 1.0.0 Expert edition**  
 Single-image and (experimental) multi-image modes use TRELLIS (`microsoft/TRELLIS-image-large`) on an NVIDIA CUDA GPU. The alpha used TripoSR.
 
 ## Modes
@@ -56,7 +91,7 @@ Single-image and (experimental) multi-image modes use TRELLIS (`microsoft/TRELLI
 
 ## Install (Windows app)
 
-Download **QuokkaForm-Setup-0.9.2.exe** (or the portable ZIP) and run it. No Python, Git, CUDA toolkit or admin rights needed: it installs per user to `%LOCALAPPDATA%\Programs\QuokkaForm`, sets up its own Python 3.10 and packages on first run (10-30 min) and opens QuokkaForm in its **own window** (no browser, no console). Full steps, where files live and repair: [INSTALL_WINDOWS.txt](INSTALL_WINDOWS.txt).
+Download **QuokkaForm-Setup-1.0.0.exe** (or the portable ZIP) and run it. No Python, Git, CUDA toolkit or admin rights needed: it installs per user to `%LOCALAPPDATA%\Programs\QuokkaForm`, sets up its own Python 3.10 and packages on first run (10-30 min) and opens QuokkaForm in its **own window** (no browser, no console). Full steps, where files live and repair: [INSTALL_WINDOWS.txt](INSTALL_WINDOWS.txt).
 
 - Windows SmartScreen may warn because the installer is not code-signed: click **More info > Run anyway**.
 - Needs an NVIDIA GPU (12 GB+ VRAM recommended, 8 GB minimum), driver 551.61+, about 15 GB free, and the Microsoft Edge WebView2 Runtime (on Windows 11 already; the installer offers it).
@@ -75,7 +110,7 @@ Download **QuokkaForm-Setup-0.9.2.exe** (or the portable ZIP) and run it. No Pyt
 
 1. Install Python 3.10 from [python.org](https://www.python.org/downloads/) and check **Add python.exe to PATH**.
 2. Download or clone this repo (`git clone https://github.com/omorellAUS/Image-to-3D_Meshtastic.git`; the repository keeps its old name) and open the folder.
-3. Double-click `start.bat` (the window title and banner say *QuokkaForm - Images To Mesh*).
+3. Double-click `start.bat` (the window title and banner say *QuokkaForm Images To Mesh Expert*).
    - It creates a Python 3.10 virtual environment
    - Clones TRELLIS into `TRELLIS\` if needed
    - Installs PyTorch 2.5.1 (CUDA 12.4) and the other dependencies (first run only; run `start.bat --reinstall` to force a reinstall)
@@ -154,7 +189,12 @@ python app/main.py
 │       ├── texturing.py        # Texture bake modes (fast / quality / none)
 │       ├── runtime.py          # GPU memory clean-up, stage timings
 │       ├── errors.py           # Plain-language error messages
-│       ├── batch.py            # Batch mode: queue, per-photo jobs, cancel
+│       ├── batch.py            # Batch mode: queue, object folders, per-job settings, CSV report
+│       ├── scale.py            # Known scale: measure object / turntable reference (ellipse fit)
+│       ├── views.py            # Quality presets, sharp + diverse view picking
+│       ├── video_frames.py     # Video input: frame sampling, blur / duplicate filter
+│       ├── cleanup.py          # AI Cleanup: colour, shadows, edge feathering
+│       ├── cad_quads.py        # CAD quad OBJ (Instant Meshes, watertight all-quad)
 │       ├── history.py          # Output history: run folders, listing, loading
 │       ├── jobs.py             # One generation + its history folder (Create tab and Batch)
 │       ├── settings_store.py   # Remembered settings (JSON in the user config dir)
