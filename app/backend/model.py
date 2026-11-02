@@ -390,7 +390,7 @@ class TurntableJob:
             free_cuda()
 
 
-MAX_IMAGES = 6
+MAX_IMAGES = 8  # views sent to TRELLIS (views.MAX_VIEWS); beyond ~8 the gains are small
 # Simplify = fraction of TRELLIS's faces removed before hole filling (pyvista
 # decimate). 0.95 is TRELLIS's default; 0.5 keeps half (~10x the faces of 0.95).
 SIMPLIFY_RANGE = (0.5, 0.98)
@@ -437,7 +437,7 @@ def generate_trellis_mesh(
 ) -> "trimesh.Trimesh":
     """Run TRELLIS and build the (textured) Y-up mesh.
 
-    image is one image or a list of 1-6 views of the same object. One image
+    image is one image or a list of 1-8 views of the same object. One image
     is equivalent to pipe.run(formats=['mesh', 'gaussian']); several are
     equivalent to pipe.run_multi_image(..., mode=multi_image_mode): every
     view is encoded, and both samplers are wrapped in

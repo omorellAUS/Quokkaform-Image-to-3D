@@ -25,7 +25,7 @@ from app.backend import paths
 from app.backend import selection as sam
 from app.backend.background import working_image
 from app.backend.errors import friendly_message
-from app.backend.model import MAX_IMAGES
+from app.backend.views import MAX_INPUT_IMAGES as MAX_IMAGES  # photos accepted; the preset picks the views
 
 MODES = [("Keep (+)", "keep"), ("Remove (−)", "remove"), ("Box (2 clicks)", "box")]
 
@@ -142,7 +142,7 @@ def _view(state, photo):
         lines.append(f"Photos with a selection: {', '.join(sel) if sel else 'none'}.")
     if len(state["order"]) > MAX_IMAGES:
         lines.append(
-            f"**Too many photos: {len(state['order'])} uploaded, Generate uses at most {MAX_IMAGES}.** "
+            f"**Too many photos: {len(state['order'])} uploaded, Generate picks from at most {MAX_IMAGES}.** "
             f"Clear the gallery (x) and upload your best {MAX_IMAGES}; selections you made are kept "
             "for photos you upload again."
         )

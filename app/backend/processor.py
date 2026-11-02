@@ -14,7 +14,7 @@ import numpy as np
 import trimesh
 from PIL import Image
 
-from . import background, scale as scaling, selection as sam
+from . import background, scale as scaling, selection as sam, views
 from .background import DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from .exporter import export_meshes
 from .model import MAX_IMAGES, VIDEO_SECONDS, TurntableJob, check_video_seconds, generate_trellis_mesh
@@ -51,6 +51,20 @@ def _selections_for(images: list, selections) -> list:
     if len(sel) > len(images):
         raise ValueError(f"{len(sel)} selections for {len(images)} image(s).")
     return sel + [None] * (len(images) - len(sel))
+
+
+def pick_inputs(images: list, sels: list, quality_preset: Optional[str]):
+    """Quality preset -> (images, selections, note, views meta) with at most MAX_IMAGES views.
+
+    quality_preset None keeps the images as they are (1 to MAX_IMAGES)."""
+    k = len(images)
+    if quality_preset is None:
+        if not 1 <= k <= MAX_IMAGES:
+            raise ValueError(f"Use 1 to {MAX_IMAGES} images, got {k}.")
+        return images, sels, "", None
+    idx, note = views.select_for_preset(images, quality_preset)
+    meta = dict(preset=views.check_preset(quality_preset), picked=[i + 1 for i in idx], of=k)
+    return [images[i] for i in idx], [sels[i] for i in idx], note, meta
 
 
 def preprocess_with_note(
@@ -189,16 +203,17 @@ def preview_cutout(
     bg_tolerance: float = DEFAULT_TOLERANCE,
     selections: Optional[Sequence[Optional[dict]]] = None,
     auto_select: bool = False,
+    quality_preset: Optional[str] = None,
 ) -> Tuple[List[Image.Image], str]:
     """The image(s) TRELLIS would get, without loading TRELLIS.
 
     selections: one entry per image (None = automatic), see
     preprocess_with_note. SAM 2 stays loaded (the user is still selecting).
+    quality_preset: pick the views first, as run_generation does.
     """
     images = [input_image] if isinstance(input_image, Image.Image) else list(input_image)
-    if not 1 <= len(images) <= MAX_IMAGES:
-        raise ValueError(f"Use 1 to {MAX_IMAGES} images, got {len(images)}.")
     sels = _selections_for(images, selections)
+    images, sels, vnote, _ = pick_inputs(images, sels, quality_preset)
     timer = StageTimer()
     out, notes = [], []
     with timer.stage("Preview cutout", 0.0, kind="cpu"):
@@ -208,6 +223,8 @@ def preview_cutout(
             )
             out.append(p)
             notes.append(f"Image {i}: {note}" if len(images) > 1 else note)
+    if vnote:
+        notes.insert(0, vnote)
     return out, "\n".join(notes) + "\n" + timer.summary(vram=False)
 
 
@@ -357,6 +374,7 @@ def run_generation(
     scale_mode: str = "measure",
     turntable_mm: Optional[float] = 0.0,
     known_height_mm: Optional[float] = 0.0,
+    quality_preset: Optional[str] = None,
 ) -> RunResult:
     """Preprocess, TRELLIS, exports; the 360° video (if asked for) is left
     pending in result.video_job for finish_video(). See generate_and_export.
@@ -371,15 +389,19 @@ def run_generation(
     known_height_mm is given (which then sets the scale; the estimate is a
     cross-check). result.extra['scale'] holds the plan and pixel
     measurements, result.extra['extents_mm'] the exported size.
+
+    quality_preset ('draft' / 'standard' / 'high', views.py): with more
+    photos than the preset allows (up to views.MAX_INPUT_IMAGES), the
+    sharpest, most different ones are picked; None = use the 1-8 images
+    as given. result.extra['views'] records the choice.
     """
     scale_mode = scaling.check_scale_mode(scale_mode)
     bg_model = check_bg_model(bg_model)
     bg_tolerance = check_tolerance(bg_tolerance)
     video_seconds = check_video_seconds(video_seconds)
     images = [input_image] if isinstance(input_image, Image.Image) else list(input_image)
-    if not 1 <= len(images) <= MAX_IMAGES:
-        raise ValueError(f"Use 1 to {MAX_IMAGES} images, got {len(images)}.")
     sels = _selections_for(images, selections)
+    images, sels, views_note, views_meta = pick_inputs(images, sels, quality_preset)
     sam.release()
     timer = StageTimer(progress, should_stop=should_stop)
     label = "Preprocess" if len(images) == 1 else f"Preprocess ({len(images)} images)"
@@ -442,11 +464,15 @@ def run_generation(
         notes = [f"Input: {len(images)} images, multi-image mode '{multi_image_mode}' (experimental)"] + [
             f"Image {i}: {n}" for i, n in enumerate(notes, 1)
         ]
+    if views_note:
+        notes.insert(0, views_note)
     scale_text = plan.text + "\n" + scaling.bbox_text(stats["extents_mm"], stats["scaled"])
     info = "\n".join(notes) + "\n" + scale_text + "\n" + info + "\n" + timer.summary()
     extra = dict(scale=dict(plan.meta, target_size_mm=plan.target_size_mm, size_axis=plan.size_axis,
                             warning=plan.warning or None),
                  extents_mm=stats["extents_mm"], scale_text=scale_text)
+    if views_meta:
+        extra["views"] = views_meta
     return RunResult(
         processed=processed, paths=paths, info=info, raw_path=raw_path, timer=timer,
         single=isinstance(input_image, Image.Image), video_job=job, video_seconds=video_seconds,
@@ -515,7 +541,7 @@ def generate_and_export(
 ) -> Tuple[Union[Image.Image, List[Image.Image]], dict, str, str]:
     """Image(s) -> (image(s) fed to TRELLIS, {format: path}, info text, raw mesh path).
 
-    input_image is one image or a list of 1-6 views of the same object
+    input_image is one image or a list of 1-8 views of the same object
     (several views use TRELLIS multi-image conditioning, multi_image_mode
     'stochastic' or 'multidiffusion'). The first return value is a list
     when a list was given. Background removal applies to every image.

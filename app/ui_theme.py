@@ -15,7 +15,7 @@ TAGLINE = "Images To Mesh"
 TITLE = f"{APP_NAME} - {TAGLINE}"
 FAVICON = str(ASSETS / "quokkaform.ico")
 LOGO_HEADER = ASSETS / "quokkaform_logo_header.png"  # trimmed, 220 px high (crisp at 2x)
-DESCRIPTION = ("Turn a photo of a real object (or 2-6 photos of it from different sides) into a "
+DESCRIPTION = ("Turn a photo of a real object (or up to 8 photos of it from different sides) into a "
                "downloadable, printable 3D mesh: background removal, then TRELLIS on your NVIDIA GPU.")
 
 # Brand colours (sampled from the logo)

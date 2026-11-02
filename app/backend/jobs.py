@@ -15,7 +15,7 @@ added to the info text instead.
 import threading
 from typing import Callable, List, Optional
 
-from . import history, scale as scaling
+from . import history, scale as scaling, views
 from .background import check_bg_model
 from .errors import friendly_message
 from .exporter import check_target_faces
@@ -41,6 +41,7 @@ def validate_settings(s: dict) -> None:
     check_video_seconds(s["video_seconds"])
     check_simplify(s["simplify"])
     scaling.check_scale_mode(s.get("scale_mode"))
+    views.check_preset(s.get("quality_preset"))
 
 
 def generation_kwargs(s: dict) -> dict:
@@ -70,6 +71,7 @@ def generation_kwargs(s: dict) -> dict:
         scale_mode=scaling.check_scale_mode(s.get("scale_mode")),
         turntable_mm=float(s.get("turntable_mm") or 0),
         known_height_mm=float(s.get("known_height_mm") or 0),
+        quality_preset=views.check_preset(s.get("quality_preset")),
     )
 
 

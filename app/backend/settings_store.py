@@ -62,6 +62,7 @@ def _text(v):
 # key -> (default, validator). Keys match the UI component names in main.py.
 SCHEMA: Dict[str, tuple] = {
     "multi_image_mode": ("stochastic", _choice("stochastic", "multidiffusion")),
+    "quality_preset": ("standard", _choice("draft", "standard", "high")),
     "remove_bg": (True, _bool),
     "bg_model": (DEFAULT_BG_MODEL, _choice(*BG_MODELS)),
     "clean_mask": (True, _bool),

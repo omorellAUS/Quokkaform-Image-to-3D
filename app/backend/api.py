@@ -63,7 +63,7 @@ def generate(
 ):
     """Image(s) -> one mesh file.
 
-    Send one image as 'file' or 1-6 views of the same object as repeated
+    Send one image as 'file' or 1-8 views of the same object as repeated
     'files' fields (both may be combined; 'file' comes first). Several
     images use TRELLIS multi-image conditioning (experimental),
     multi_image_mode 'stochastic' (default) or 'multidiffusion'.
@@ -125,7 +125,7 @@ def generate(
         raise HTTPException(status_code=400, detail="bg_tolerance must be between 0 and 100")
     uploads = ([file] if file is not None else []) + list(files or [])
     if not uploads:
-        raise HTTPException(status_code=400, detail="Send an image as 'file' or 1-6 images as 'files'.")
+        raise HTTPException(status_code=400, detail="Send an image as 'file' or 1-8 images as 'files'.")
     if len(uploads) > MAX_IMAGES:
         raise HTTPException(status_code=400, detail=f"Too many images: {len(uploads)}, the maximum is {MAX_IMAGES}.")
 

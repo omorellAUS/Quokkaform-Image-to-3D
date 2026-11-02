@@ -22,6 +22,7 @@ from app.backend.background import BG_MODELS, DEFAULT_BG_MODEL, DEFAULT_TOLERANC
 from app.backend.errors import check_image, friendly_message
 from app.backend.exporter import check_target_faces
 from app.backend.model import MAX_IMAGES, MULTI_IMAGE_MODES, check_video_seconds
+from app.backend.views import MAX_INPUT_IMAGES, PRESET_INFO, PRESETS
 from app.backend.selection import SAM_DOWNLOAD_MB
 from app.backend.jobs import GenerationJob, oom_context, validate_settings
 from app.backend.processor import check_tolerance, export_from_raw, preview_cutout
@@ -36,13 +37,14 @@ _gallery_images = selection_ui._gallery_images
 
 
 def _collect_images(input_mode, input_image, multi_images):
-    """Images to send to TRELLIS for the chosen input mode (1-6) or gr.Error."""
+    """Images for the chosen input mode or gr.Error (the quality preset then picks
+    at most MAX_IMAGES views of a multi-image set)."""
     if input_mode == "multi":
         images = _gallery_images(multi_images)
         if not images:
-            raise gr.Error("Multiple images: upload 2 to 6 photos of the same object first.")
-        if len(images) > MAX_IMAGES:
-            raise gr.Error(f"Too many photos: {len(images)} uploaded, the maximum is {MAX_IMAGES}.")
+            raise gr.Error("Multiple images: upload 2 or more photos of the same object first.")
+        if len(images) > MAX_INPUT_IMAGES:
+            raise gr.Error(f"Too many photos: {len(images)} uploaded, the maximum is {MAX_INPUT_IMAGES}.")
         labels = [f"Photo {i}" for i in range(1, len(images) + 1)]
     else:
         if input_image is None:
@@ -104,6 +106,7 @@ def run_pipeline(
     scale_mode="measure",
     turntable_mm=0,
     known_height_mm=0,
+    quality_preset="standard",
     progress=gr.Progress(),
 ):
     if batch.active() is not None:
@@ -119,6 +122,7 @@ def run_pipeline(
         save_history=bool(save_history), auto_select=bool(auto_select),
         scale_mode=scale_mode or "measure", turntable_mm=float(turntable_mm or 0),
         known_height_mm=float(known_height_mm or 0),
+        quality_preset=quality_preset or "standard",
     )
     try:
         validate_settings(settings)
@@ -187,7 +191,7 @@ def _measures_from_state(state):
 
 def run_preview(
     input_image, input_mode, multi_images, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance,
-    sel_state=None, auto_select=None,
+    sel_state=None, auto_select=None, quality_preset="standard",
 ):
     """Show the image(s) TRELLIS would get (background removal + clean-up + framing), no TRELLIS."""
     images = _collect_images(input_mode, input_image, multi_images)
@@ -201,6 +205,7 @@ def run_preview(
             images, remove_bg=remove_bg, bg_model=bg_model, clean_mask=bool(clean_mask),
             remove_enclosed=bool(remove_enclosed), bg_tolerance=bg_tolerance,
             selections=selection_ui.selections_for(images, sel_state), auto_select=bool(auto_select),
+            quality_preset=quality_preset or "standard",
         )
     except Exception as e:
         raise _ui_error(e, "Preview") from None
@@ -538,7 +543,7 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
         with gr.Tab("Create", id="create"), gr.Row():
             with gr.Column():
                 input_mode = gr.Radio(
-                    choices=[("Single image", "single"), (f"Multiple images (2-{MAX_IMAGES}, experimental)", "multi")],
+                    choices=[("Single image", "single"), ("Multiple images of one object (experimental)", "multi")],
                     value="single",
                     label="Input", elem_classes="qf-banner",
                 )
@@ -547,7 +552,7 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                                            elem_classes="qf-banner")
                 with gr.Group(visible=False) as multi_group:
                     multi_images = gr.Gallery(
-                        label=f"Upload 2-{MAX_IMAGES} photos of the same object",
+                        label=f"Upload 2-{MAX_INPUT_IMAGES} photos of the same object (the preset picks up to {MAX_IMAGES})",
                         type="pil", format="png", columns=3, height=300, interactive=True,
                     )
                     multi_image_mode = gr.Dropdown(
@@ -564,10 +569,16 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                         "*Multidiffusion*: every step averages all photos, usually more consistent but the two "
                         "sampling stages take roughly N times longer for N photos."
                     )
+                quality_preset = gr.Radio(
+                    choices=[(p["label"], k) for k, p in PRESETS.items()], value="standard",
+                    label="Quality preset (multiple images / video)", info=PRESET_INFO, visible=False,
+                    elem_classes="qf-banner",
+                )
                 input_mode.change(
-                    lambda mode: (gr.update(visible=mode == "single"), gr.update(visible=mode == "multi")),
+                    lambda mode: (gr.update(visible=mode == "single"), gr.update(visible=mode == "multi"),
+                                  gr.update(visible=mode != "single")),
                     inputs=input_mode,
-                    outputs=[single_group, multi_group],
+                    outputs=[single_group, multi_group, quality_preset],
                 )
                 remove_bg = gr.Checkbox(value=True, label="Remove background")
                 with gr.Accordion("Background removal", open=False):
@@ -854,6 +865,7 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
         "size_axis": size_axis, "flatten": flatten, "cut_mm": cut_mm,
         "output_dir": output_dir, "save_history": save_history, "auto_select": auto_select,
         "scale_mode": scale_mode, "turntable_mm": turntable_mm, "known_height_mm": known_height_mm,
+        "quality_preset": quality_preset,
     }
     SETTING_KEYS[:] = [k for k in settings_store.KEYS if k in setting_components]
     settings_inputs = [setting_components[k] for k in SETTING_KEYS]
@@ -899,6 +911,7 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
             scale_mode,
             turntable_mm,
             known_height_mm,
+            quality_preset,
         ],
         outputs=[
             processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box,
@@ -909,7 +922,7 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
     preview_btn.click(
         fn=run_preview,
         inputs=[input_image, input_mode, multi_images, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance,
-                sel_state, auto_select],
+                sel_state, auto_select, quality_preset],
         outputs=[processed_image, info_box],
         api_name="preview_cutout",
     )
