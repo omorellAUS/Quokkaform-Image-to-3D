@@ -31,6 +31,9 @@ QuokkaForm (formerly *Free Image-to-3D*) is a free, open-source, local image-to-
   - the mesh is remeshed with Instant Meshes (BSD) into clean, evenly sized quads (100% quads in tests), and is watertight with no non-manifold or degenerate faces;
   - it is in mm (Known scale) and the Export info reports the quad ratio;
   - in Fusion 360, use *Insert Mesh* and then *Convert Mesh* (quad faceted / T-spline).
+  - **Align quads to features** (on by default, *Feature angle* 30°): quad edges run along the sharp edges and creases, which are snapped exactly onto the original edges, and along the borders of flat faces, so CAD edges stay crisp after conversion;
+  - **Group flat faces** (*Flatness angle* 5°): flat areas are found by region growing and saved as OBJ groups (`g` / `usemtl` flat_001 ..., curved areas curved_001 ..., with a small .mtl); **Adaptive density** makes bigger quads on flat faces and smaller ones on curved areas, still matching the target count. The region count is shown under the downloads with a preview coloured by group (model_quads_groups.glb);
+  - **NURBS surfaces on rounded edges (.3dm)** (off by default): model_nurbs.3dm (rhino3dm / openNURBS, MIT) in mm, which Fusion 360 and Rhino open. Flat groups become planar trimmed faces; curved groups (fillets, rounded edges) become degree-3 NURBS surfaces fitted by least squares to the quad patch and the mesh. *NURBS fit tolerance* (default 0.2 mm) and *control-point spacing* (default 5 mm) set the density; Export info reports the max and RMS deviation from the mesh in mm and the largest gap between neighbouring faces. The faces are separate objects (rhino3dm cannot join them): in Fusion 360 use *Surface > Stitch* with a tolerance a little above the reported gap to get a closed body. Holes in flat faces are not cut (their outlines are added as curves), and patches that are not disc- or band-shaped are kept as mesh objects; on organic shapes expect mostly free-form NURBS patches.
 - **Batch polish**:
   - queue a whole folder; **each subfolder can be one multi-image object**, and videos are jobs too;
   - an optional **per-job settings** table (scale, preset, cleanup, quads), where a blank cell uses the Create-tab setting;
@@ -195,6 +198,8 @@ python app/main.py
 │       ├── video_frames.py     # Video input: frame sampling, blur / duplicate filter
 │       ├── cleanup.py          # AI Cleanup: colour, shadows, edge feathering
 │       ├── cad_quads.py        # CAD quad OBJ (Instant Meshes, watertight all-quad)
+│       ├── cad_features.py     # feature-aligned quad patches, flat-face groups
+│       ├── cad_nurbs.py        # NURBS / planar faces, .3dm (rhino3dm)
 │       ├── history.py          # Output history: run folders, listing, loading
 │       ├── jobs.py             # One generation + its history folder (Create tab and Batch)
 │       ├── settings_store.py   # Remembered settings (JSON in the user config dir)
@@ -383,7 +388,7 @@ Runs saved by the earlier *Image-to-3D* version in `Documents\Image-to-3D\output
 (the real Windows Documents folder, also when OneDrive has moved it; change it with **Outputs folder** or `IMG3D_OUTPUT_DIR`). `<name>` is the optional **Run name** (batch mode uses the file name). Each folder holds:
 
 - `input_1.png` ... the photo(s) as uploaded, `processed_1.png` ... what TRELLIS got, `thumb.png`
-- `model.glb`, `model.obj` (+ material files), `model.stl`, `model.ply`, `model_quads.obj` (if asked for), `raw.glb` (the raw TRELLIS mesh, so Re-export works later)
+- `model.glb`, `model.obj` (+ material files), `model.stl`, `model.ply`, `model_quads.obj` + `model_quads.mtl` and `model_quads_groups.glb` (if asked for), `model_nurbs.3dm` (if asked for), `raw.glb` (the raw TRELLIS mesh, so Re-export works later)
 - `turntable.mp4` (if the 360° video was rendered)
 - `settings.json` (every setting, status ok / failed / cancelled, the error if any) and `log.txt` (the Export info text and the console output of that run)
 
