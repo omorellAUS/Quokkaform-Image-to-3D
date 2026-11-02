@@ -36,7 +36,7 @@ from PIL import Image
 from app.version import EDITION as _EDITION, VERSION as _VERSION  # noqa: E402
 
 APP_VERSION = f"{_VERSION} {_EDITION}"
-MESH_KEYS = ("glb", "obj", "stl", "ply", "quad_obj")
+MESH_KEYS = ("glb", "obj", "stl", "ply", "quad_obj", "quad_groups_glb", "cad_3dm")
 
 
 # ------------------------------------------------------------------ folders
@@ -333,7 +333,8 @@ def load_run(folder: str) -> dict:
     tmp = Path(tempfile.mkdtemp(prefix="history_"))
     paths = {}
     names = {"glb": "model.glb", "obj": "model.obj", "stl": "model.stl", "ply": "model.ply",
-             "quad_obj": "model_quads.obj", "video": "turntable.mp4", "video_gif": "turntable.gif", "raw": "raw.glb"}
+             "quad_obj": "model_quads.obj", "quad_groups_glb": "model_quads_groups.glb",
+             "cad_3dm": "model_nurbs.3dm", "video": "turntable.mp4", "video_gif": "turntable.gif", "raw": "raw.glb"}
     for f in d.iterdir():
         if f.is_file() and f.suffix.lower() not in (".json", ".txt"):
             shutil.copy2(f, tmp / f.name)

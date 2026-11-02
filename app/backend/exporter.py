@@ -292,6 +292,7 @@ def export_meshes(
     flatten: bool = False,
     cut_mm: Optional[float] = DEFAULT_CUT_MM,
     stats: Optional[dict] = None,
+    cad_options: Optional[dict] = None,
 ) -> Tuple[dict, str]:
     """Export the raw (Y-up) TRELLIS mesh.
 
@@ -350,17 +351,50 @@ def export_meshes(
         # CAD quad OBJ for Fusion 360 (cad_quads: Instant Meshes + manifold / hole clean-up),
         # from the final print mesh, so it has the same mm size (Known scale) and flat base.
         from .cad_quads import cad_quad_mesh, report_line, write_obj
+        from .cad_features import groups_preview
 
-        qv, qp, rep = cad_quad_mesh(zmesh, int(quad_faces))
+        co = dict(cad_options or {})
+        qv, qp, rep, qsrc = cad_quad_mesh(
+            zmesh, int(quad_faces), align=co.get("align", True), feature_angle=co.get("feature_angle"),
+            group_flat=co.get("group_flat", True), flat_angle=co.get("flat_angle"),
+            adaptive=co.get("adaptive", True), return_source=True)
         path = os.path.join(output_dir, "model_quads.obj")
         write_obj(path, qv, qp, header=f"{rep['quads']} quads, {rep['triangles']} triangles, "
                                        f"{'watertight' if rep['watertight'] else 'open'}; units: "
-                                       f"{'mm' if scaled else 'raw'}")
+                                       f"{'mm' if scaled else 'raw'}", groups=rep.get("groups"))
         paths["quad_obj"] = path
         quad_line = report_line(rep, scaled) + " (no texture)"
+        if rep.get("groups") is not None:
+            gpath = os.path.join(output_dir, "model_quads_groups.glb")
+            try:
+                groups_preview(qv, qp, rep["groups"]).export(gpath)
+                paths["quad_groups_glb"] = gpath
+            except Exception as e:  # the preview is optional
+                quad_line += f"\nRegions preview not written ({e})."
+        nurbs = None
+        if co.get("nurbs"):
+            from . import cad_nurbs
+
+            npath = os.path.join(output_dir, "model_nurbs.3dm")
+            try:
+                if rep.get("groups") is None:
+                    raise cad_nurbs.NurbsError("needs 'Align quads to features' or 'Group flat faces'")
+                nurbs = cad_nurbs.export_3dm(npath, qv, qp, rep["groups"], qsrc,
+                                             co.get("nurbs_tolerance", cad_nurbs.DEFAULT_TOLERANCE_MM),
+                                             co.get("nurbs_spacing", cad_nurbs.DEFAULT_SPACING_MM))
+                paths["cad_3dm"] = npath
+                quad_line += "\n" + cad_nurbs.report_line(nurbs)
+            except Exception as e:
+                quad_line += f"\nNURBS .3dm not written: {e}"
         if stats is not None:
-            stats["cad_quads"] = {k: rep[k] for k in ("faces", "quads", "triangles", "quad_ratio", "watertight",
-                                                      "boundary_edges", "nonmanifold_edges", "degenerate", "target")}
+            st = {k: rep[k] for k in ("faces", "quads", "triangles", "quad_ratio", "watertight",
+                                      "boundary_edges", "nonmanifold_edges", "degenerate", "target")}
+            feat = rep.get("features") or {}
+            st.update({k: feat[k] for k in ("mode", "regions", "flat", "curved", "adaptive", "note") if k in feat})
+            if nurbs is not None:
+                st["nurbs"] = {k: nurbs[k] for k in ("planes", "nurbs", "meshes", "max", "rms", "edge_gap",
+                                                     "tolerance", "within")}
+            stats["cad_quads"] = st
 
     x, y, z = zmesh.extents
     if stats is not None:

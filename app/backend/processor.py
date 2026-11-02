@@ -425,6 +425,7 @@ def run_generation(
     quality_preset: Optional[str] = None,
     cleanup: Optional[dict] = None,
     video_options: Optional[dict] = None,
+    cad_options: Optional[dict] = None,
 ) -> RunResult:
     """Preprocess, TRELLIS, exports; the 360° video (if asked for) is left
     pending in result.video_job for finish_video(). See generate_and_export.
@@ -506,6 +507,7 @@ def run_generation(
                 size_axis=plan.size_axis,
                 target_faces=target_faces,
                 quad_faces=quad_faces,
+                cad_options=cad_options,
                 flatten=flatten,
                 cut_mm=cut_mm,
                 stats=stats,
@@ -602,6 +604,7 @@ def generate_and_export(
     selections: Optional[Sequence[Optional[dict]]] = None,
     video_seconds: float = VIDEO_SECONDS,
     auto_select: bool = False,
+    cad_options: Optional[dict] = None,
 ) -> Tuple[Union[Image.Image, List[Image.Image]], dict, str, str]:
     """Image(s) -> (image(s) fed to TRELLIS, {format: path}, info text, raw mesh path).
 
@@ -637,7 +640,7 @@ def generate_and_export(
         flatten=flatten, cut_mm=cut_mm, multi_image_mode=multi_image_mode, bg_model=bg_model,
         clean_mask=clean_mask, remove_enclosed=remove_enclosed, bg_tolerance=bg_tolerance,
         render_video=render_video, selections=selections, video_seconds=video_seconds,
-        auto_select=auto_select,
+        auto_select=auto_select, cad_options=cad_options,
     )
     finish_video(result, progress)
     return result.processed_out, result.paths, result.full_info, result.raw_path
@@ -661,6 +664,7 @@ def export_from_raw(
     flatten: bool = False,
     cut_mm: Optional[float] = 1.0,
     stats: Optional[dict] = None,
+    cad_options: Optional[dict] = None,
 ) -> Tuple[dict, str]:
     """Re-export a mesh saved by generate_and_export(); TRELLIS is not run."""
     if not raw_path or not os.path.isfile(raw_path):
@@ -676,6 +680,7 @@ def export_from_raw(
             size_axis=size_axis,
             target_faces=target_faces,
             quad_faces=quad_faces,
+            cad_options=cad_options,
             flatten=flatten,
             cut_mm=cut_mm,
             stats=stats,

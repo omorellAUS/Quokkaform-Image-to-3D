@@ -25,7 +25,7 @@ from app.backend.exporter import check_target_faces
 from app.backend.model import MAX_IMAGES, MULTI_IMAGE_MODES, VIDEO_MODES, VIDEO_RESOLUTIONS, check_video_seconds
 from app.backend.views import MAX_INPUT_IMAGES, PRESET_INFO, PRESETS
 from app.backend.selection import SAM_DOWNLOAD_MB
-from app.backend.jobs import GenerationJob, oom_context, validate_settings
+from app.backend.jobs import GenerationJob, cad_options, oom_context, validate_settings
 from app.backend.processor import check_tolerance, export_from_raw, preview_cleanup, preview_cutout
 from app.backend.runtime import free_cuda, release_exception
 from app.backend.texturing import DEFAULT_TEXTURE_MODE, TEXTURE_MODES, check_texture_mode
@@ -155,6 +155,14 @@ def run_pipeline(
     video_bg="#000000",
     video_mode="both",
     video_gif=False,
+    quad_align=True,
+    quad_feature_angle=30,
+    quad_group_flat=True,
+    quad_flat_angle=5,
+    quad_adaptive=True,
+    cad_nurbs=False,
+    nurbs_tolerance=0.2,
+    nurbs_spacing=5,
     progress=gr.Progress(),
 ):
     if batch.active() is not None:
@@ -175,6 +183,8 @@ def run_pipeline(
         cleanup_feather=bool(cleanup_feather), feather_px=int(feather_px or 0),
         video_resolution=int(video_resolution or 512), video_bg=video_bg or "#000000",
         video_mode=video_mode or "both", video_gif=bool(video_gif),
+        **_cad_settings(quad_align, quad_feature_angle, quad_group_flat, quad_flat_angle, quad_adaptive,
+                        cad_nurbs, nurbs_tolerance, nurbs_spacing),
     )
     try:
         validate_settings(settings)
@@ -218,6 +228,9 @@ def run_pipeline(
             _scale_md(result.extra),    # Real-world size (mm) + scale notes
             result.extra.get("scale", {}).get("measures"),  # turntable pixel measurements (re-export)
             gif,                        # turntable GIF (optional)
+            _regions_md(result.paths),  # CAD regions (flat / curved groups) + NURBS summary
+            result.paths.get("quad_groups_glb"),  # regions preview (coloured by group)
+            result.paths.get("cad_3dm"),  # NURBS .3dm (optional)
         )
 
     if result.video_job is None:
@@ -229,6 +242,36 @@ def run_pipeline(
     video = job.render_video(prog)
     job.finish()
     yield outputs(video, job.info())
+
+
+def _cad_settings(align, feature_angle, group_flat, flat_angle, adaptive, nurbs, tol, spacing) -> dict:
+    return dict(quad_align=bool(align), quad_feature_angle=float(feature_angle or 30),
+                quad_group_flat=bool(group_flat), quad_flat_angle=float(flat_angle or 5),
+                quad_adaptive=bool(adaptive), cad_nurbs=bool(nurbs), nurbs_tolerance=float(tol or 0.2),
+                nurbs_spacing=float(spacing or 5))
+
+
+def _regions_md(paths) -> str:
+    """'CAD regions' line under the regions preview: group counts from the quad OBJ."""
+    obj = (paths or {}).get("quad_obj")
+    if not obj or not os.path.isfile(obj):
+        return ""
+    groups = set()
+    try:
+        with open(obj) as fh:
+            for line in fh:
+                if line.startswith("g "):
+                    groups.add(line.split(None, 1)[1].strip())
+    except OSError:
+        return ""
+    if not groups:
+        return "**CAD regions:** none (grouping off: one uniform quad mesh)"
+    flat = sum(1 for g in groups if g.startswith("flat"))
+    text = (f"**CAD regions: {len(groups)}** ({flat} flat, {len(groups) - flat} curved), "
+            "saved as OBJ groups (g / usemtl) in model_quads.obj")
+    if (paths or {}).get("cad_3dm"):
+        text += "; NURBS / planar faces in model_nurbs.3dm"
+    return text
 
 
 def _scale_md(extra) -> str:
@@ -296,6 +339,8 @@ def run_cleanup_preview(
 def run_reexport(
     raw_path, target_size_mm, size_axis, target_faces, export_quads, quad_faces, flatten, cut_mm,
     run_folder=None, scale_mode="measure", turntable_mm=0, known_height_mm=0, scale_state=None,
+    quad_align=True, quad_feature_angle=30, quad_group_flat=True, quad_flat_angle=5, quad_adaptive=True,
+    cad_nurbs=False, nurbs_tolerance=0.2, nurbs_spacing=5,
     progress=gr.Progress(),
 ):
     """Regenerate every download from the last raw mesh, without TRELLIS.
@@ -319,6 +364,8 @@ def run_reexport(
             size_axis=plan.size_axis,
             target_faces=int(target_faces or 0),
             quad_faces=int(quad_faces or 0) if export_quads else 0,
+            cad_options=cad_options(_cad_settings(quad_align, quad_feature_angle, quad_group_flat, quad_flat_angle,
+                                                  quad_adaptive, cad_nurbs, nurbs_tolerance, nurbs_spacing)),
             flatten=bool(flatten),
             cut_mm=float(cut_mm or 0),
             progress=lambda frac, desc: progress(frac, desc=desc),
@@ -345,6 +392,9 @@ def run_reexport(
         paths.get("quad_obj"),
         info,
         _scale_md({"scale_text": scale_text}),
+        _regions_md(paths),
+        paths.get("quad_groups_glb"),
+        paths.get("cad_3dm"),
     )
 
 
@@ -477,6 +527,7 @@ def history_load(folder):
         _scale_md({"scale_text": _history_scale_text(run["meta"])}),
         (run["meta"].get("scale") or {}).get("measures"),
         p.get("video_gif"),
+        _regions_md(p), p.get("quad_groups_glb"), p.get("cad_3dm"),
     )
 
 
@@ -837,6 +888,45 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                         )
                         with gr.Row():
                             quad_presets = [gr.Button(f"{n:,}", size="sm", scale=0) for n in QUAD_PRESETS]
+                        quad_align = gr.Checkbox(
+                            value=True, label="Align quads to features",
+                            info="Quad edges run along sharp edges and creases (snapped onto them) and the "
+                                 "borders of flat faces, so CAD edges stay crisp. Off: even quads everywhere.",
+                        )
+                        quad_feature_angle = gr.Slider(
+                            5, 90, value=30, step=1, label="Feature angle (°)",
+                            info="An edge counts as sharp when its faces meet at more than this angle.",
+                        )
+                        quad_group_flat = gr.Checkbox(
+                            value=True, label="Group flat faces",
+                            info="Flat areas become their own regions (flat_001 ...), curved ones curved_001 ...; "
+                                 "saved as OBJ groups and shown below the downloads.",
+                        )
+                        quad_flat_angle = gr.Slider(
+                            0.5, 30, value=5, step=0.5, label="Flatness angle (°)",
+                            info="Faces within this angle of the region's plane belong to one flat face. "
+                                 "Raise it for noisy scans.",
+                        )
+                        quad_adaptive = gr.Checkbox(
+                            value=True, label="Adaptive density",
+                            info="Bigger quads on flat faces, smaller on curved areas; the total still "
+                                 "matches the target count.",
+                        )
+                        cad_nurbs = gr.Checkbox(
+                            value=False, label="NURBS surfaces on rounded edges (.3dm)",
+                            info="Also saves model_nurbs.3dm (Rhino format, opens in Fusion 360): flat groups "
+                                 "as planar trimmed faces, curved groups as degree-3 NURBS surfaces fitted "
+                                 "to the mesh. Faces are separate: stitch them in your CAD tool.",
+                        )
+                        nurbs_tolerance = gr.Slider(
+                            0.01, 2, value=0.2, step=0.01, label="NURBS fit tolerance (mm)",
+                            info="Control points are added until the surfaces are within this distance "
+                                 "of the mesh (or the 40 x 40 limit is reached; Export info shows the result).",
+                        )
+                        nurbs_spacing = gr.Slider(
+                            1, 30, value=5, step=0.5, label="NURBS control-point spacing (mm)",
+                            info="Starting density: smaller = more control points, closer but wavier fits.",
+                        )
                     for _b, _n in zip(quad_presets, QUAD_PRESETS):
                         _b.click(lambda n=_n: n, outputs=quad_faces, api_name=False, queue=False)
 
@@ -956,6 +1046,9 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                 stl_file = gr.File(label="Download STL")
                 ply_file = gr.File(label="Download PLY")
                 quad_file = gr.File(label="Download quad mesh (OBJ)")
+                regions_md = gr.Markdown(elem_id="qf-regions")  # CAD region count
+                regions_viewer = gr.Model3D(label="CAD regions preview (coloured by group)")
+                nurbs_file = gr.File(label="Download NURBS surfaces (.3dm)")
                 video_player = gr.Video(label="360° preview video", interactive=False)
                 video_file = gr.File(label="Download 360° video (MP4)")
                 gif_file = gr.File(label="Download turntable GIF")
@@ -1058,6 +1151,9 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
         "quality_preset": quality_preset, "cleanup": cleanup, "cleanup_color": cleanup_color,
         "cleanup_shadows": cleanup_shadows, "cleanup_feather": cleanup_feather, "feather_px": feather_px,
         "video_resolution": video_resolution, "video_bg": video_bg, "video_mode": video_mode, "video_gif": video_gif,
+        "quad_align": quad_align, "quad_feature_angle": quad_feature_angle, "quad_group_flat": quad_group_flat,
+        "quad_flat_angle": quad_flat_angle, "quad_adaptive": quad_adaptive, "cad_nurbs": cad_nurbs,
+        "nurbs_tolerance": nurbs_tolerance, "nurbs_spacing": nurbs_spacing,
     }
     SETTING_KEYS[:] = [k for k in settings_store.KEYS if k in setting_components]
     settings_inputs = [setting_components[k] for k in SETTING_KEYS]
@@ -1115,10 +1211,19 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
             video_bg,
             video_mode,
             video_gif,
+            quad_align,
+            quad_feature_angle,
+            quad_group_flat,
+            quad_flat_angle,
+            quad_adaptive,
+            cad_nurbs,
+            nurbs_tolerance,
+            nurbs_spacing,
         ],
         outputs=[
             processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box,
             raw_mesh, reexport_btn, video_player, video_file, run_folder, scale_md, scale_state, gif_file,
+            regions_md, regions_viewer, nurbs_file,
         ],
     )
 
@@ -1142,8 +1247,10 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
     reexport_btn.click(
         fn=run_reexport,
         inputs=[raw_mesh, target_size_mm, size_axis, target_faces, export_quads, quad_faces, flatten, cut_mm,
-                run_folder, scale_mode, turntable_mm, known_height_mm, scale_state],
-        outputs=[model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box, scale_md],
+                run_folder, scale_mode, turntable_mm, known_height_mm, scale_state, quad_align, quad_feature_angle,
+                quad_group_flat, quad_flat_angle, quad_adaptive, cad_nurbs, nurbs_tolerance, nurbs_spacing],
+        outputs=[model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box, scale_md,
+                 regions_md, regions_viewer, nurbs_file],
     )
 
     sel_outputs = [sel_state, sel_photo, sel_view, sel_status]
@@ -1187,7 +1294,8 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
     hist_load.click(
         history_load, inputs=[hist_sel],
         outputs=[processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box,
-                 raw_mesh, reexport_btn, video_player, video_file, run_folder, tabs, scale_md, scale_state, gif_file],
+                 raw_mesh, reexport_btn, video_player, video_file, run_folder, tabs, scale_md, scale_state, gif_file,
+                 regions_md, regions_viewer, nurbs_file],
         api_name="history_load",
     )
 

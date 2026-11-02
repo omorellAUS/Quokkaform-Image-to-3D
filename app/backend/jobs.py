@@ -60,6 +60,7 @@ def generation_kwargs(s: dict) -> dict:
         size_axis=s["size_axis"],
         target_faces=int(s["target_faces"] or 0),
         quad_faces=int(s["quad_faces"] or 0) if s["export_quads"] else 0,
+        cad_options=cad_options(s),
         flatten=bool(s["flatten"]),
         cut_mm=float(s["cut_mm"] or 0),
         bg_model=check_bg_model(s["bg_model"]),
@@ -82,6 +83,24 @@ def video_options(s: dict) -> dict:
     """Turntable export settings -> model.check_video_options dict (ValueError if bad)."""
     return check_video_options(s.get("video_resolution", 512), s.get("video_bg", "#000000"),
                                s.get("video_mode", "both"), s.get("video_gif", False))
+
+
+def cad_options(s: dict) -> dict:
+    """CAD quad OBJ / NURBS settings -> exporter cad_options (defaults for missing keys)."""
+    from .cad_features import check_angle
+    from .cad_nurbs import check_nurbs_options
+
+    tol, spacing = check_nurbs_options(s.get("nurbs_tolerance", 0.2), s.get("nurbs_spacing", 5.0))
+    return dict(
+        align=bool(s.get("quad_align", True)),
+        feature_angle=check_angle(s.get("quad_feature_angle"), 30.0, 5.0, 90.0),
+        group_flat=bool(s.get("quad_group_flat", True)),
+        flat_angle=check_angle(s.get("quad_flat_angle"), 5.0, 0.5, 30.0),
+        adaptive=bool(s.get("quad_adaptive", True)),
+        nurbs=bool(s.get("cad_nurbs", False)),
+        nurbs_tolerance=tol,
+        nurbs_spacing=spacing,
+    )
 
 
 def cleanup_options(s: dict):

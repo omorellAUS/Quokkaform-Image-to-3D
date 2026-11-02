@@ -49,6 +49,15 @@ def _clamped(lo, hi) -> Callable[[Any], Any]:
     return check
 
 
+def _fclamped(lo, hi) -> Callable[[Any], Any]:
+    """Float clamped into lo..hi."""
+    def check(v):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v:
+            raise ValueError("not a number")
+        return float(min(hi, max(lo, float(v))))
+    return check
+
+
 def _choice(*choices) -> Callable[[Any], Any]:
     def check(v):
         if v not in choices:
@@ -102,6 +111,14 @@ SCHEMA: Dict[str, tuple] = {
     "target_faces": (0, _num(0, 500000, True)),
     "export_quads": (False, _bool),
     "quad_faces": (5000, _clamped(200, 20000)),    # CAD quad OBJ target, clamped
+    "quad_align": (True, _bool),                   # quad edges on creases / sharp edges
+    "quad_feature_angle": (30.0, _fclamped(5.0, 90.0)),   # degrees: dihedral above this = crease
+    "quad_group_flat": (True, _bool),              # flat faces as OBJ groups (region growing)
+    "quad_flat_angle": (5.0, _fclamped(0.5, 30.0)),       # degrees: normal spread inside a flat face
+    "quad_adaptive": (True, _bool),                # coarser quads on flat faces, finer on curved
+    "cad_nurbs": (False, _bool),                   # NURBS / planar faces as .3dm (rhino3dm)
+    "nurbs_tolerance": (0.2, _fclamped(0.01, 5.0)),       # mm, wanted max deviation of the fit
+    "nurbs_spacing": (5.0, _fclamped(0.5, 50.0)),         # mm between NURBS control points (start)
     "render_video": (False, _bool),
     "video_seconds": (12, _num(4, 15, True)),
     "video_resolution": (512, _choice(256, 384, 512, 768, 1024)),
