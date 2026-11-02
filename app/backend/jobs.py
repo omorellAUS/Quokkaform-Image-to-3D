@@ -84,8 +84,9 @@ def oom_context(s: dict, n_images: int = 1) -> dict:
 class GenerationJob:
     def __init__(self, images: list, settings: dict, name: Optional[str] = None, save: bool = True,
                  output_dir: str = "", kind: str = "single", source_names: Optional[List[str]] = None,
-                 log: Callable = print):
+                 log: Callable = print, meta: Optional[dict] = None):
         self.images = images
+        self.meta = dict(meta or {})  # extra settings.json entries (e.g. the video the frames came from)
         self.settings = dict(settings)
         self.result: Optional[RunResult] = None
         self.run: Optional[history.Run] = None
@@ -114,7 +115,8 @@ class GenerationJob:
         try:
             self.run.finish(status, self.settings, info=self.result.full_info if self.result else "",
                             console="\n".join(self.console),
-                            error=friendly_message(e, action, oom_context(self.settings, len(self.images))))
+                            error=friendly_message(e, action, oom_context(self.settings, len(self.images))),
+                            extra=self.history_extra())
         except OSError:
             pass
 
@@ -171,9 +173,10 @@ class GenerationJob:
     def history_extra(self) -> dict:
         """Extra settings.json entries (scale plan and real-world size, views, ...)."""
         r = self.result
-        if r is None:
-            return {}
-        return {k: v for k, v in r.extra.items() if k not in ("scale_text",)}
+        out = dict(self.meta)
+        if r is not None:
+            out.update({k: v for k, v in r.extra.items() if k not in ("scale_text",)})
+        return out
 
     def finish(self) -> None:
         self.recorded = True

@@ -17,7 +17,7 @@ paths.apply_env()
 import gradio as gr
 from PIL import Image
 from app import download_models, selection_ui, ui_theme
-from app.backend import batch, envcheck, history, scale as scaling, settings_store
+from app.backend import batch, envcheck, history, scale as scaling, settings_store, video_frames
 from app.backend.background import BG_MODELS, DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from app.backend.errors import check_image, friendly_message
 from app.backend.exporter import check_target_faces
@@ -36,10 +36,46 @@ MAX_SEED = 2**31 - 1
 _gallery_images = selection_ui._gallery_images
 
 
-def _collect_images(input_mode, input_image, multi_images):
+def _video_images(video_state, video_pick):
+    """The extracted video frames the user left ticked."""
+    st = video_state or {}
+    frames, labels = st.get("frames") or [], st.get("labels") or []
+    if not frames:
+        raise gr.Error("Video: upload an MP4 / MOV walk-around clip and press 'Extract frames' first.")
+    pick = set(labels if video_pick is None else video_pick)
+    images = [f for f, lb in zip(frames, labels) if lb in pick]
+    if not images:
+        raise gr.Error("Video: every frame is unticked; tick at least one.")
+    return images
+
+
+def video_extract(video_file, quality_preset="standard"):
+    """Video tab: sample, score and pick frames; the user can untick some."""
+    path = getattr(video_file, "name", None) or (video_file.get("path") if isinstance(video_file, dict) else video_file)
+    if not path:
+        raise gr.Error("Upload a video first (MP4 or MOV, 10-15 s walking round the object).")
+    try:
+        out = video_frames.extract(str(path), quality_preset or "standard")
+    except ValueError as e:
+        raise gr.Error(str(e)) from None
+    state = dict(frames=out["frames"], labels=out["labels"], times=out["times"], stats=out["stats"])
+    gallery = [(f, lb) for f, lb in zip(out["frames"], out["labels"])]
+    return state, gallery, gr.update(choices=out["labels"], value=out["labels"]), out["note"]
+
+
+def video_show_picked(video_state, video_pick):
+    st = video_state or {}
+    pick = set(video_pick or [])
+    return [(f, lb) for f, lb in zip(st.get("frames") or [], st.get("labels") or []) if lb in pick]
+
+
+def _collect_images(input_mode, input_image, multi_images, video_state=None, video_pick=None):
     """Images for the chosen input mode or gr.Error (the quality preset then picks
     at most MAX_IMAGES views of a multi-image set)."""
-    if input_mode == "multi":
+    if input_mode == "video":
+        images = _video_images(video_state, video_pick)
+        labels = [f"Frame {i}" for i in range(1, len(images) + 1)]
+    elif input_mode == "multi":
         images = _gallery_images(multi_images)
         if not images:
             raise gr.Error("Multiple images: upload 2 or more photos of the same object first.")
@@ -107,11 +143,13 @@ def run_pipeline(
     turntable_mm=0,
     known_height_mm=0,
     quality_preset="standard",
+    video_state=None,
+    video_pick=None,
     progress=gr.Progress(),
 ):
     if batch.active() is not None:
         raise gr.Error("A batch is running (Batch tab). Wait for it to finish or cancel it first.")
-    images = _collect_images(input_mode, input_image, multi_images)
+    images = _collect_images(input_mode, input_image, multi_images, video_state, video_pick)
     settings = _settings_dict(
         multi_image_mode=multi_image_mode, remove_bg=remove_bg, seed=seed, ss_steps=ss_steps, ss_cfg=ss_cfg,
         slat_steps=slat_steps, slat_cfg=slat_cfg, simplify=simplify, texture_size=texture_size,
@@ -132,8 +170,15 @@ def run_pipeline(
     def prog(frac, desc):
         progress(frac, desc=desc)
 
+    meta = {}
+    kind = "multi" if len(images) > 1 else "single"
+    if input_mode == "video":
+        kind = "video"
+        meta["video"] = dict((video_state or {}).get("stats") or {},
+                             frames_used=[t for t, lb in zip(video_state.get("times", []), video_state.get("labels", []))
+                                          if video_pick is None or lb in video_pick])
     job = GenerationJob(images, settings, name=(run_name or "").strip() or None, save=bool(save_history),
-                        output_dir=output_dir or "", kind="multi" if len(images) > 1 else "single")
+                        output_dir=output_dir or "", kind=kind, meta=meta)
     try:
         result = job.generate(selection_ui.selections_for(images, sel_state), prog)
     except Exception as e:
@@ -191,10 +236,10 @@ def _measures_from_state(state):
 
 def run_preview(
     input_image, input_mode, multi_images, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance,
-    sel_state=None, auto_select=None, quality_preset="standard",
+    sel_state=None, auto_select=None, quality_preset="standard", video_state=None, video_pick=None,
 ):
     """Show the image(s) TRELLIS would get (background removal + clean-up + framing), no TRELLIS."""
-    images = _collect_images(input_mode, input_image, multi_images)
+    images = _collect_images(input_mode, input_image, multi_images, video_state, video_pick)
     try:
         bg_model = check_bg_model(bg_model)
         bg_tolerance = check_tolerance(bg_tolerance)
@@ -543,7 +588,8 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
         with gr.Tab("Create", id="create"), gr.Row():
             with gr.Column():
                 input_mode = gr.Radio(
-                    choices=[("Single image", "single"), ("Multiple images of one object (experimental)", "multi")],
+                    choices=[("Single image", "single"), ("Multiple images of one object (experimental)", "multi"),
+                             ("Walk-around video (experimental)", "video")],
                     value="single",
                     label="Input", elem_classes="qf-banner",
                 )
@@ -569,6 +615,18 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                         "*Multidiffusion*: every step averages all photos, usually more consistent but the two "
                         "sampling stages take roughly N times longer for N photos."
                     )
+                with gr.Group(visible=False) as video_group:
+                    video_file = gr.File(label="Walk-around video (MP4 / MOV, 10-15 s)", file_count="single",
+                                         file_types=list(video_frames.VIDEO_EXTS), height=120)
+                    video_extract_btn = gr.Button("Extract frames")
+                    video_note = gr.Markdown(
+                        "Walk slowly once round the object (10-15 s), keeping it in frame. Frames are sampled, "
+                        "blurry and near-duplicate ones dropped, and evenly spread sharp frames chosen (as many "
+                        "as the quality preset allows). Untick any you do not want."
+                    )
+                    video_gallery = gr.Gallery(label="Chosen frames", columns=4, height=220, allow_preview=True)
+                    video_pick = gr.CheckboxGroup(choices=[], value=[], label="Use these frames")
+                    video_state = gr.State(None)
                 quality_preset = gr.Radio(
                     choices=[(p["label"], k) for k, p in PRESETS.items()], value="standard",
                     label="Quality preset (multiple images / video)", info=PRESET_INFO, visible=False,
@@ -576,10 +634,17 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                 )
                 input_mode.change(
                     lambda mode: (gr.update(visible=mode == "single"), gr.update(visible=mode == "multi"),
-                                  gr.update(visible=mode != "single")),
+                                  gr.update(visible=mode != "single"), gr.update(visible=mode == "video")),
                     inputs=input_mode,
-                    outputs=[single_group, multi_group, quality_preset],
+                    outputs=[single_group, multi_group, quality_preset, video_group],
                 )
+                video_extract_btn.click(video_extract, inputs=[video_file, quality_preset],
+                                        outputs=[video_state, video_gallery, video_pick, video_note],
+                                        api_name="video_extract")
+                video_file.upload(video_extract, inputs=[video_file, quality_preset],
+                                  outputs=[video_state, video_gallery, video_pick, video_note], api_name=False)
+                video_pick.change(video_show_picked, inputs=[video_state, video_pick], outputs=video_gallery,
+                                  api_name=False)
                 remove_bg = gr.Checkbox(value=True, label="Remove background")
                 with gr.Accordion("Background removal", open=False):
                     bg_model = gr.Dropdown(
@@ -912,6 +977,8 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
             turntable_mm,
             known_height_mm,
             quality_preset,
+            video_state,
+            video_pick,
         ],
         outputs=[
             processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box,
@@ -922,7 +989,7 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
     preview_btn.click(
         fn=run_preview,
         inputs=[input_image, input_mode, multi_images, remove_bg, bg_model, clean_mask, remove_enclosed, bg_tolerance,
-                sel_state, auto_select, quality_preset],
+                sel_state, auto_select, quality_preset, video_state, video_pick],
         outputs=[processed_image, info_box],
         api_name="preview_cutout",
     )
