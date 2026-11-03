@@ -45,6 +45,7 @@ DEFAULT_TOLERANCE_MM = 0.2
 DEFAULT_SPACING_MM = 5.0
 MAX_CTRL = 40
 DEGREE = 3
+SMOOTHING = (1e-3, 1e-4, 1e-2)  # bending penalties tried per control-point grid
 
 
 class NurbsError(RuntimeError):
@@ -291,11 +292,16 @@ def fit_curved(V, polys, source, tolerance, spacing, samples=None):
     nu, nv = min(nu, cap), min(nv, cap)
     best = None
     for _ in range(6):
-        ctrl = fit_surface(uv, pts, nu, nv, w, closed_u=periodic)
-        surf = _surface_samples(ctrl, uv_all, periodic)
-        d = _deviation(surf, source)
-        res = dict(ctrl=ctrl, max=float(d.max()), rms=float(np.sqrt(np.mean(d ** 2))), n=(nu, nv),
-                   kind="band" if periodic else "disc")
+        res = None
+        for smooth in SMOOTHING:  # a stiffer surface wiggles less where the samples are sparse
+            ctrl = fit_surface(uv, pts, nu, nv, w, smooth=smooth, closed_u=periodic)
+            d = _deviation(_surface_samples(ctrl, uv_all, periodic), source)
+            r_ = dict(ctrl=ctrl, max=float(d.max()), rms=float(np.sqrt(np.mean(d ** 2))), n=(nu, nv),
+                      kind="band" if periodic else "disc", smooth=smooth)
+            if res is None or r_["max"] < res["max"]:
+                res = r_
+            if res["max"] <= tolerance:
+                break
         if best is None or res["max"] < best["max"]:
             best = res
         if res["max"] <= tolerance or (nu >= cap and nv >= cap):

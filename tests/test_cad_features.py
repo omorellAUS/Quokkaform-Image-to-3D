@@ -180,3 +180,9 @@ def test_settings_defaults_and_clamps():
                       nurbs=True, nurbs_tolerance=0.2, nurbs_spacing=5.0)
     assert jobs.generation_kwargs({**d, "export_quads": True})["cad_options"]["align"] is True
     assert cf.check_angle("x", 30, 5, 90) == 30 and cf.check_angle(1, 30, 5, 90) == 5
+
+
+def test_align_only_has_no_groups():
+    v, polys, rep, _ = run("fillet", 1000, group_flat=False)
+    check_clean(rep, 1000)
+    assert rep["groups"] is None and "regions" not in cq.report_line(rep)

@@ -378,7 +378,7 @@ def export_meshes(
             npath = os.path.join(output_dir, "model_nurbs.3dm")
             try:
                 if rep.get("groups") is None:
-                    raise cad_nurbs.NurbsError("needs 'Align quads to features' or 'Group flat faces'")
+                    raise cad_nurbs.NurbsError("needs 'Group flat faces' (the faces come from the groups)")
                 nurbs = cad_nurbs.export_3dm(npath, qv, qp, rep["groups"], qsrc,
                                              co.get("nurbs_tolerance", cad_nurbs.DEFAULT_TOLERANCE_MM),
                                              co.get("nurbs_spacing", cad_nurbs.DEFAULT_SPACING_MM))

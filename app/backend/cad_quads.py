@@ -351,6 +351,8 @@ def cad_quad_mesh(mesh: trimesh.Trimesh, target_quads: int = DEFAULT_QUADS, trie
     v = v - shift
     rep["target"] = target
     rep["extents"] = [float(x) for x in (hi - lo)]
+    if not group_flat:  # patches from the creases alone are not exported as groups
+        groups = None
     rep["groups"] = groups
     if groups is not None:
         names = sorted(set(groups))
