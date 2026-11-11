@@ -482,6 +482,37 @@ def check_simplify(value) -> float:
     return v
 
 
+# CAD quad OBJ / .3dm source: TRELLIS's mesh with fewer faces removed than the
+# print mesh (Simplify 0.95 keeps 1 face in 20 and rounds panel edges and folds;
+# 0.8 keeps 1 in 5). Only made when quads are exported. QF_CAD_SIMPLIFY overrides
+# (a value >= Simplify turns it off: quads then come from the print mesh).
+CAD_SIMPLIFY = float(os.environ.get("QF_CAD_SIMPLIFY", "0.8"))
+
+
+def _cad_source(vertices, faces, ratio: float, timer: StageTimer):
+    """Y-up trimesh of the less simplified, hole-filled TRELLIS mesh (None on failure)."""
+    from trellis.utils import postprocessing_utils as pu
+
+    try:
+        with timer.stage("CAD source mesh", 0.56):
+            cv, cf_ = pu.postprocess_mesh(
+                vertices.copy(), faces.copy(),
+                simplify=ratio > 0, simplify_ratio=ratio, fill_holes=True,
+                fill_holes_max_hole_size=0.04,
+                fill_holes_max_hole_nbe=int(250 * np.sqrt(1 - ratio)),
+                fill_holes_resolution=1024, fill_holes_num_views=1000,
+                debug=False, verbose=False,
+            )
+        print(f"[stage] CAD source mesh: {len(cv):,} vertices, {len(cf_):,} faces", flush=True)
+        return _untextured_trimesh(cv, cf_)
+    except Exception as e:  # never lose the main export over the optional CAD source
+        print(f"[cad] less simplified CAD source skipped ({type(e).__name__}: {e})", flush=True)
+        timer.notes.append("CAD quads made from the print mesh (the less simplified source failed).")
+        return None
+    finally:
+        free_cuda()
+
+
 def _finish_own_video(mesh, job: Optional[TurntableJob], timer: StageTimer):
     """generate_trellis_mesh(video_path=...): render the video now, at the end."""
     if job is not None:
@@ -512,8 +543,13 @@ def generate_trellis_mesh(
     video_path: Optional[str] = None,
     video_seconds: float = VIDEO_SECONDS,
     video_job: Optional[TurntableJob] = None,
+    cad_simplify: Optional[float] = None,
 ) -> "trimesh.Trimesh":
     """Run TRELLIS and build the (textured) Y-up mesh.
+
+    cad_simplify: also post-process a less simplified copy (this fraction of faces
+    removed, below 'simplify') for the CAD quad OBJ / .3dm, kept as
+    mesh.metadata["cad_source"] (Y-up like the mesh); skipped if it fails.
 
     image is one image or a list of 1-8 views of the same object. One image
     is equivalent to pipe.run(formats=['mesh', 'gaussian']); several are
@@ -604,10 +640,13 @@ def generate_trellis_mesh(
                 mesh_result = video_job.capture_mesh(mesh_result)
             free_cuda()
 
+        cad_source = None
         with timer.stage("Simplify + fill holes", 0.55):
             vertices = mesh_result.vertices.cpu().numpy()
             faces = mesh_result.faces.cpu().numpy()
             mesh_result = None
+            if cad_simplify is not None and 0 <= float(cad_simplify) < simplify:
+                cad_source = _cad_source(vertices, faces, float(cad_simplify), timer)
             vertices, faces = pu.postprocess_mesh(
                 vertices, faces,
                 simplify=simplify > 0,
@@ -624,6 +663,8 @@ def generate_trellis_mesh(
 
         if texture_mode == "none":
             result = _untextured_trimesh(vertices, faces)
+            if cad_source is not None:
+                result.metadata["cad_source"] = cad_source
             return _finish_own_video(result, own_job, timer)
 
         with timer.stage("UV unwrap", 0.65, kind="cpu"):
@@ -655,6 +696,8 @@ def generate_trellis_mesh(
         observations = extrinsics = intrinsics = None
         result = _textured_trimesh(vertices, faces, uvs, texture)
         texture = None
+        if cad_source is not None:
+            result.metadata["cad_source"] = cad_source
         return _finish_own_video(result, own_job, timer)
     except BaseException:
         if own_job is not None:

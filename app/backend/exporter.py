@@ -358,7 +358,22 @@ def export_meshes(
 
         co = dict(cad_options or {})
         qmesh = zmesh
-        if decimated:
+        cad_src = raw.metadata.get("cad_source")
+        if isinstance(cad_src, trimesh.Trimesh) and len(cad_src.faces) > len(raw.faces):
+            # less simplified TRELLIS mesh (model.CAD_SIMPLIFY): more source detail for the
+            # quads, moved, scaled and flattened like the print mesh
+            qmesh = print_mesh(cad_src)
+            if scaled:
+                qmesh.apply_scale(factor)
+            place_on_plate(qmesh, up_axis=2)
+            if flattened:
+                fq, _ = flatten_base(qmesh, flat_cut)
+                if fq is not qmesh:
+                    fq.apply_scale(refit)
+                    qmesh = place_on_plate(fq, up_axis=2)
+            if stats is not None:
+                stats["cad_source_faces"] = int(len(cad_src.faces))
+        elif decimated:
             # quads from the full-detail mesh (the triangle target is for STL/OBJ/PLY only),
             # moved, scaled and flattened exactly like the print mesh
             qmesh = zfull.copy()
@@ -380,6 +395,8 @@ def export_meshes(
                                        f"{'mm' if scaled else 'raw'}", groups=rep.get("groups"))
         paths["quad_obj"] = path
         quad_line = report_line(rep, scaled) + " (no texture)"
+        if isinstance(cad_src, trimesh.Trimesh) and qmesh is not zmesh and len(cad_src.faces) > len(raw.faces):
+            quad_line += f"; made from a less simplified mesh ({len(cad_src.faces):,} triangles)"
         if rep.get("groups") is not None:
             gpath = os.path.join(output_dir, "model_quads_groups.glb")
             try:

@@ -48,6 +48,9 @@ import trimesh
 
 FEATURE_ANGLE = 30.0     # degrees: dihedral above this = crease
 FLAT_ANGLE = 5.0         # degrees: normal deviation allowed inside a flat region
+FLAT_SMOOTH_ROUNDS = 3   # normal smoothing (1-ring rounds, never across creases) before the flat test
+FLAT_PCT = 0.9           # percentile of neighbour normal angles that must be under FLAT_ANGLE
+FLAT_RHO = 0.04          # flat test radius, fraction of the bounding-box diagonal
 ADAPTIVE_FLAT_SCALE = 2.0  # flat quads are this much larger (edge length) than curved
 
 
@@ -119,7 +122,7 @@ def _segment(m, h, align, feature_angle, group_flat, flat_angle, flat_tol):
         n = m.face_normals
         # light smoothing (1 ring, never across a crease) against scan / TRELLIS noise
         ns = n.copy()
-        for _ in range(3):  # 3 rounds of 1-ring averaging
+        for _ in range(FLAT_SMOOTH_ROUNDS):  # rounds of 1-ring averaging
             acc = ns * area[:, None]
             np.add.at(acc, smooth_pairs[:, 0], ns[smooth_pairs[:, 1]] * area[smooth_pairs[:, 1], None])
             np.add.at(acc, smooth_pairs[:, 1], ns[smooth_pairs[:, 0]] * area[smooth_pairs[:, 0], None])
@@ -127,7 +130,7 @@ def _segment(m, h, align, feature_angle, group_flat, flat_angle, flat_tol):
         # a face is a flat candidate if the surface stays within the flatness angle
         # over a neighbourhood of radius rho (a cylinder of radius r has rho/r rad)
         c = m.triangles_center
-        rho = max(0.04 * diag, 2.0 * float(np.sqrt(np.median(area))))
+        rho = max(FLAT_RHO * diag, 2.0 * float(np.sqrt(np.median(area))))
         rng = np.random.default_rng(0)
         sample = np.arange(F) if F <= 12000 else rng.choice(F, 12000, replace=False)
         from scipy.spatial import cKDTree
@@ -147,7 +150,7 @@ def _segment(m, h, align, feature_angle, group_flat, flat_angle, flat_tol):
         # one loops over rows in Python and warned on rows with no valid neighbour)
         srt = np.sort(np.where(same, angs, np.inf), axis=1)
         cnt = same.sum(1)
-        pos = 0.9 * np.maximum(cnt - 1, 0)
+        pos = FLAT_PCT * np.maximum(cnt - 1, 0)
         lo_i = np.floor(pos).astype(int)
         hi_i = np.minimum(lo_i + 1, np.maximum(cnt - 1, 0))
         rows = np.arange(len(srt))

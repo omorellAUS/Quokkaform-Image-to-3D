@@ -17,7 +17,7 @@ from PIL import Image
 from . import background, cleanup as ai_cleanup, scale as scaling, selection as sam, views
 from .background import DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from .exporter import export_meshes
-from .model import (MAX_IMAGES, VIDEO_SECONDS, TurntableJob, check_video_options, check_video_seconds,
+from .model import (CAD_SIMPLIFY, MAX_IMAGES, VIDEO_SECONDS, TurntableJob, check_video_options, check_video_seconds,
                     generate_trellis_mesh)
 from .runtime import StageTimer, free_cuda
 
@@ -327,6 +327,7 @@ def generate_mesh(
     video_path: Optional[str] = None,
     video_seconds: float = VIDEO_SECONDS,
     video_job: Optional[TurntableJob] = None,
+    cad_simplify: Optional[float] = None,
 ) -> trimesh.Trimesh:
     """Run TRELLIS on already preprocessed image(s) and clean up the mesh.
 
@@ -347,7 +348,9 @@ def generate_mesh(
         video_path=video_path,
         video_seconds=video_seconds,
         video_job=video_job,
+        cad_simplify=cad_simplify,
     )
+    cad_source = mesh.metadata.pop("cad_source", None)
 
     with timer.stage("Clean-up", 0.88, kind="cpu"):
         mesh = mesh.copy()
@@ -362,6 +365,8 @@ def generate_mesh(
         mesh = remove_small_components(mesh)
 
         mesh.fix_normals()
+    if cad_source is not None:
+        mesh.metadata["cad_source"] = cad_source   # exporter: CAD quads from this mesh
     return mesh
 
 
@@ -496,6 +501,7 @@ def run_generation(
             multi_image_mode=multi_image_mode,
             video_job=job,
             video_seconds=video_seconds,
+            cad_simplify=CAD_SIMPLIFY if quad_faces and int(quad_faces) > 0 else None,
         )
         with timer.stage("Exports", 0.92, kind="cpu"):
             raw_path = save_raw_mesh(mesh)
