@@ -35,7 +35,7 @@ Quad mesh (CAD quad OBJ)
 Optionally an extra model_quads.obj is written for Fusion 360 (T-spline /
 solid conversion): the final print mesh (Z-up, mm, after decimation,
 scaling and flattening) remeshed to an even, all-quad, watertight
-manifold mesh of about the target quad count (200-20,000) with Instant
+manifold mesh of about the target quad count (200-100,000) with Instant
 Meshes (pynanoinstantmeshes) plus clean-up, see cad_quads.py. Geometry
 only.
 
@@ -307,6 +307,7 @@ def export_meshes(
     # Z-up print mesh, decimated first (if asked) so the target size is
     # exact for the mesh that is actually written.
     zmesh = print_mesh(raw)
+    zfull = zmesh
     target_faces = check_target_faces(target_faces)
     decimated = bool(target_faces) and 0 < int(target_faces) < len(zmesh.faces)
     if decimated:
@@ -319,6 +320,7 @@ def export_meshes(
 
     flat_line = None
     flattened = False
+    flat_cut = refit = None
     if flatten:
         if not scaled:
             flat_line = "Flatten base skipped: needs a target size in mm."
@@ -328,6 +330,7 @@ def export_meshes(
             if flat is not zmesh:
                 # Keep the requested size exact for the mesh that is written.
                 refit = scale_factor(flat.extents, target_size_mm, size_axis)
+                flat_cut = cut
                 flat.apply_scale(refit)
                 zmesh = place_on_plate(flat, up_axis=2)
                 flattened = True
@@ -354,8 +357,21 @@ def export_meshes(
         from .cad_features import groups_preview
 
         co = dict(cad_options or {})
+        qmesh = zmesh
+        if decimated:
+            # quads from the full-detail mesh (the triangle target is for STL/OBJ/PLY only),
+            # moved, scaled and flattened exactly like the print mesh
+            qmesh = zfull.copy()
+            if scaled:
+                qmesh.apply_scale(factor)
+            place_on_plate(qmesh, up_axis=2)
+            if flattened:
+                fq, _ = flatten_base(qmesh, flat_cut)
+                if fq is not qmesh:
+                    fq.apply_scale(refit)
+                    qmesh = place_on_plate(fq, up_axis=2)
         qv, qp, rep, qsrc = cad_quad_mesh(
-            zmesh, int(quad_faces), align=co.get("align", True), feature_angle=co.get("feature_angle"),
+            qmesh, int(quad_faces), align=co.get("align", True), feature_angle=co.get("feature_angle"),
             group_flat=co.get("group_flat", True), flat_angle=co.get("flat_angle"),
             adaptive=co.get("adaptive", True), return_source=True)
         path = os.path.join(output_dir, "model_quads.obj")
