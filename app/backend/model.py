@@ -111,6 +111,27 @@ VIDEO_LOW_FREE_GB = 1.0             # below this: normals only, 256 px
 VIDEO_TIME_CAP_S = float(os.environ.get("IMG3D_VIDEO_TIMEOUT", "90"))
 
 
+# TRELLIS models only needed for sampling; decode / bake use the decoders
+SAMPLER_MODELS = ("sparse_structure_flow_model", "slat_flow_model", "sparse_structure_decoder")
+
+
+def _offload_samplers(pipe) -> None:
+    """Move the flow models to system RAM before decode (get_pipeline moves them back).
+    QF_KEEP_SAMPLERS=1 keeps them on the GPU (faster back-to-back runs on big cards)."""
+    global _offloaded
+    if not os.environ.get("QF_KEEP_SAMPLERS"):
+        models = getattr(pipe, "models", None) or {}
+        moved = False
+        for name in SAMPLER_MODELS:
+            mdl = models.get(name)
+            if mdl is not None and hasattr(mdl, "to"):
+                mdl.to("cpu")
+                moved = True
+        if moved and pipe is _pipeline:
+            _offloaded = True
+    free_cuda()
+
+
 def offload_pipeline() -> bool:
     """Move the cached TRELLIS models to system RAM (back on the next get_pipeline)."""
     global _offloaded
@@ -622,10 +643,11 @@ def generate_trellis_mesh(
                 with _sampler(pipe, "slat_sampler", n, steps, multi_image_mode):
                     slat = pipe.sample_slat(cond, coords, slat_params)
             cond = coords = None
-            # Return the sampler's cached blocks before the decoder allocates: with
-            # reserved VRAM above the card's size the Windows driver spills to shared
-            # system memory and decode slows ~30x (107.8 s vs 3.4 s on a 12 GB card).
-            free_cuda()
+            # Room for the decoder: the flow models are done (moved to system RAM, back
+            # on the next run) and the sampler's cached blocks go back to the driver.
+            # With reserved VRAM above the card's size the Windows driver spills to
+            # shared system memory and decode slows ~30x (107.8 s vs 3.4 s, 12 GB card).
+            _offload_samplers(pipe)
             with timer.stage("Decode", 0.5):
                 # No Gaussians needed without a texture: skip that decoder.
                 formats = ["mesh"] if texture_mode == "none" else ["mesh", "gaussian"]

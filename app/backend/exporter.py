@@ -401,10 +401,15 @@ def export_meshes(
                 if fq is not qmesh:
                     fq.apply_scale(refit)
                     qmesh = place_on_plate(fq, up_axis=2)
-        qv, qp, rep, qsrc = cad_quad_mesh(
-            qmesh, int(quad_faces), align=co.get("align", True), feature_angle=co.get("feature_angle"),
-            group_flat=co.get("group_flat", True), flat_angle=co.get("flat_angle"),
-            adaptive=co.get("adaptive", True), return_source=True)
+        import contextlib
+
+        from . import cad_features as _cf
+
+        with _cf.flat_test(**_cf.HARD_SURFACE_FLAT_TEST) if sharp > 0 else contextlib.nullcontext():
+            qv, qp, rep, qsrc = cad_quad_mesh(
+                qmesh, int(quad_faces), align=co.get("align", True), feature_angle=co.get("feature_angle"),
+                group_flat=co.get("group_flat", True), flat_angle=co.get("flat_angle"),
+                adaptive=co.get("adaptive", True), return_source=True)
         path = os.path.join(output_dir, "model_quads.obj")
         write_obj(path, qv, qp, header=f"{rep['quads']} quads, {rep['triangles']} triangles, "
                                        f"{'watertight' if rep['watertight'] else 'open'}; units: "

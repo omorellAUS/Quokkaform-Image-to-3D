@@ -40,6 +40,7 @@ cad_quads falls back to the plain uniform remesh (groups still assigned).
 No GPL code anywhere.
 """
 
+import contextlib
 from collections import defaultdict
 from typing import Dict, List, Optional, Tuple
 
@@ -51,6 +52,9 @@ FLAT_ANGLE = 5.0         # degrees: normal deviation allowed inside a flat regio
 FLAT_SMOOTH_ROUNDS = 3   # normal smoothing (1-ring rounds, never across creases) before the flat test
 FLAT_PCT = 0.9           # percentile of neighbour normal angles that must be under FLAT_ANGLE
 FLAT_RHO = 0.04          # flat test radius, fraction of the bounding-box diagonal
+# Hard-surface models (after sharpen.py): panels are small next to the model, so the
+# flat test looks at a smaller neighbourhood and tolerates a few stray normals
+HARD_SURFACE_FLAT_TEST = dict(FLAT_SMOOTH_ROUNDS=3, FLAT_PCT=0.75, FLAT_RHO=0.01)
 ADAPTIVE_FLAT_SCALE = 2.0  # flat quads are this much larger (edge length) than curved
 
 
@@ -92,7 +96,7 @@ def segment(m: trimesh.Trimesh, h: float, align: bool = True, feature_angle: flo
     """Face labels, {label: 'flat' | 'curved'} and the number of crease edges (cached on
     the mesh, so the uniform fallback does not segment the same mesh twice)."""
     key = (len(m.faces), round(float(h), 9), bool(align), float(feature_angle), bool(group_flat),
-           float(flat_angle), flat_tol)
+           float(flat_angle), flat_tol, FLAT_SMOOTH_ROUNDS, FLAT_PCT, FLAT_RHO)
     cache = m.metadata.get("_segment_cache")
     if cache and cache[0] == key:
         labels, kinds, n = cache[1]
@@ -1396,3 +1400,15 @@ def split_curved_groups(v: np.ndarray, polys: List[List[int]], groups: List[str]
     for i, lb in enumerate(curved, 1):
         new_names[lb] = f"curved_{i:03d}"
     return [new_names[lb] for lb in out_lab], split
+
+
+@contextlib.contextmanager
+def flat_test(**values):
+    """Temporarily change the flat-test knobs (FLAT_SMOOTH_ROUNDS, FLAT_PCT, FLAT_RHO)."""
+    g = globals()
+    old = {k: g[k] for k in values}
+    g.update(values)
+    try:
+        yield
+    finally:
+        g.update(old)

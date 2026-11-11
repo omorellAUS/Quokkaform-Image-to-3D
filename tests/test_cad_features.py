@@ -177,7 +177,8 @@ def test_settings_defaults_and_clamps():
     assert v["nurbs_tolerance"] == 5.0 and v["nurbs_spacing"] == 0.5
     co = jobs.cad_options({**d, "quad_align": False, "cad_nurbs": True})
     assert co == dict(align=False, feature_angle=30.0, group_flat=True, flat_angle=5.0, adaptive=True,
-                      nurbs=True, nurbs_tolerance=0.2, nurbs_spacing=5.0)
+                      nurbs=True, nurbs_tolerance=0.2, nurbs_spacing=5.0, sharpen=0.0)
+    assert jobs.cad_options({**d, "hard_surface": True, "hard_surface_strength": 0.7})["sharpen"] == 0.7
     assert jobs.generation_kwargs({**d, "export_quads": True})["cad_options"]["align"] is True
     assert cf.check_angle("x", 30, 5, 90) == 30 and cf.check_angle(1, 30, 5, 90) == 5
 
