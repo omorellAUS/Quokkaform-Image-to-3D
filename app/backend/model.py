@@ -586,6 +586,10 @@ def generate_trellis_mesh(
                 with _sampler(pipe, "slat_sampler", n, steps, multi_image_mode):
                     slat = pipe.sample_slat(cond, coords, slat_params)
             cond = coords = None
+            # Return the sampler's cached blocks before the decoder allocates: with
+            # reserved VRAM above the card's size the Windows driver spills to shared
+            # system memory and decode slows ~30x (107.8 s vs 3.4 s on a 12 GB card).
+            free_cuda()
             with timer.stage("Decode", 0.5):
                 # No Gaussians needed without a texture: skip that decoder.
                 formats = ["mesh"] if texture_mode == "none" else ["mesh", "gaussian"]
