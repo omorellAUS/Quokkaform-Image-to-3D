@@ -88,7 +88,8 @@ def prepare(mesh: trimesh.Trimesh, min_part_fraction: float = 0.01) -> trimesh.T
         m = trimesh.util.concatenate(keep)
     if not m.is_watertight:
         trimesh.repair.fill_holes(m)
-    trimesh.repair.fix_normals(m)
+    from .cad_rebuild import fix_normals_fast
+    fix_normals_fast(m)
     return m
 
 
@@ -475,6 +476,8 @@ def cad_quad_mesh(mesh: trimesh.Trimesh, target_quads: int = DEFAULT_QUADS, trie
         # feature mode keeps its crease samples (already on the surface): projection only
         v, polys, fit = _fit(v, polys, sd, h, relax=feat["mode"] != "feature", groups=groups)
     polys, groups = _orient(v, polys, groups, h)
+    polys, groups = _remove_doublets(v, polys, groups)
+    v, polys = _split_pinched(v, polys)
     v, polys = _compact(v, polys)
     rep = analyse(v, polys)
     rep["fit"] = fit
@@ -499,6 +502,112 @@ def cad_quad_mesh(mesh: trimesh.Trimesh, target_quads: int = DEFAULT_QUADS, trie
         src.apply_translation(-shift)
         return v, polys, rep, src
     return v, polys, rep
+
+
+def _remove_doublets(v: np.ndarray, polys: List[List[int]], groups=None, rounds: int = 8,
+                     max_angle: float = 40.0):
+    """A vertex used by only two quads (a 'doublet': the two quads share two edges and
+    fold onto each other) is a classic remesher defect; CAD importers see two nearly
+    coincident faces. Merge the pair into one quad [a, x, b, y] and drop the vertex.
+    Runs after _orient, so both quads are wound the same way. A pair folded across a
+    crease (normals more than max_angle apart, e.g. a cube edge split by one vertex in
+    the feature-aligned mesh) is a valid layout and is kept."""
+    v = np.asarray(v, float)
+    cos_lim = np.cos(np.radians(max_angle))
+
+    def nrm(p):
+        P = v[p]
+        n = np.cross(P[2] - P[0], P[3] - P[1])
+        return n / (np.linalg.norm(n) + 1e-30)
+
+    polys = [list(p) for p in polys]
+    groups = list(groups) if groups is not None else None
+    for _ in range(rounds):
+        inc = defaultdict(list)
+        for i, p in enumerate(polys):
+            for x in p:
+                inc[x].append(i)
+        dead = set()
+        changed = False
+        for vtx, fs in inc.items():
+            if len(fs) != 2 or fs[0] in dead or fs[1] in dead:
+                continue
+            p, q = polys[fs[0]], polys[fs[1]]
+            if len(p) != 4 or len(q) != 4:
+                continue
+            k = p.index(vtx)
+            a, x, b = p[(k + 1) % 4], p[(k + 2) % 4], p[(k + 3) % 4]
+            j = q.index(vtx)
+            if q[(j + 1) % 4] != b or q[(j + 3) % 4] != a:
+                continue  # not wound as expected: leave it
+            y = q[(j + 2) % 4]
+            if y != x and float(np.dot(nrm(p), nrm(q))) < cos_lim:
+                continue
+            dead.add(fs[1])
+            changed = True
+            if y == x:
+                dead.add(fs[0])  # two copies of the same triangle + vtx: both go
+            else:
+                polys[fs[0]] = [a, x, b, y]
+        if not changed:
+            break
+        keep = [i for i in range(len(polys)) if i not in dead]
+        polys = [polys[i] for i in keep]
+        if groups is not None:
+            groups = [groups[i] for i in keep]
+    return polys, groups
+
+
+def _split_pinched(v: np.ndarray, polys: List[List[int]]):
+    """A vertex where two closed fans of quads only touch (an hourglass point) is not a
+    manifold vertex: CAD importers and watertight checks reject it. Give each fan its own
+    copy of the vertex (the polygons are consistently wound at this point)."""
+    if not polys:
+        return v, polys
+    lens = np.fromiter((len(p) for p in polys), int, len(polys))
+    flat = np.fromiter((x for p in polys for x in p), int, int(lens.sum()))
+    start = np.repeat(np.cumsum(lens) - lens, lens)
+    pos = np.arange(len(flat)) - start
+    ln = np.repeat(lens, lens)
+    nxt = flat[start + (pos + 1) % ln]
+    prv = flat[start + (pos - 1) % ln]
+    n = len(flat)
+    # corner c at vertex x with incoming edge prv->x; the polygon across its outgoing
+    # edge x->nxt holds the edge nxt->x, i.e. the corner at x with incoming edge nxt->x
+    key_in = prv.astype(np.int64) * (int(flat.max()) + 1) + flat
+    key_out = nxt.astype(np.int64) * (int(flat.max()) + 1) + flat
+    order = np.argsort(key_in)
+    k_sorted = key_in[order]
+    idx = np.searchsorted(k_sorted, key_out)
+    idx = np.clip(idx, 0, n - 1)
+    ok = k_sorted[idx] == key_out
+    if not ok.any():
+        return v, polys
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    a = np.nonzero(ok)[0]
+    b = order[idx[ok]]
+    g = coo_matrix((np.ones(len(a)), (a, b)), shape=(n, n))
+    _, lab = connected_components(g, directed=False)
+    # fans per vertex: distinct corner components among its corners
+    pair = np.unique(np.stack([flat, lab], 1), axis=0)
+    cnt = np.bincount(pair[:, 0], minlength=len(v))
+    if (cnt <= 1).all():
+        return v, polys
+    v = np.asarray(v, float)
+    new_v = [v]
+    remap = {}
+    nv = len(v)
+    for x in np.nonzero(cnt > 1)[0]:
+        for fan in pair[pair[:, 0] == x][1:, 1]:
+            remap[(int(x), int(fan))] = nv
+            new_v.append(v[x][None])
+            nv += 1
+    flat2 = flat.copy()
+    for (x, fan), j in remap.items():
+        flat2[(flat == x) & (lab == fan)] = j
+    out = np.split(flat2, np.cumsum(lens)[:-1])
+    return np.vstack(new_v), [list(map(int, p)) for p in out]
 
 
 def write_obj(path: str, verts: np.ndarray, polys: List[List[int]], header: str = "",

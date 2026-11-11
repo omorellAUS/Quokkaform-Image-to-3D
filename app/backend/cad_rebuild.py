@@ -85,6 +85,53 @@ class SurfaceDistance:
 
 # ------------------------------------------------------------------ rebuild
 
+def fix_normals_fast(m: trimesh.Trimesh, multibody: bool = True) -> trimesh.Trimesh:
+    """Consistent winding and outward normals per connected part, in place (a vectorised
+    trimesh.repair.fix_normals: that one walks the faces in Python and took ~3 s per call
+    on a 100k-face mesh). Faces whose orientation is ambiguous (non-orientable patches)
+    are left as they are."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    F = np.asarray(m.faces)
+    nf = len(F)
+    if nf == 0:
+        return m
+    adj = np.asarray(m.face_adjacency)
+    flip = np.zeros(nf, bool)
+    if len(adj):
+        e = np.asarray(m.face_adjacency_edges)
+        a, b = e[:, 0:1], e[:, 1:2]
+        F0, F1 = F[adj[:, 0]], F[adj[:, 1]]
+        d0 = ((F0 == a) & (np.roll(F0, -1, 1) == b)).any(1)
+        d1 = ((F1 == a) & (np.roll(F1, -1, 1) == b)).any(1)
+        rel = (d0 == d1).astype(int)          # 1: one of the two must be flipped
+        # doubled graph: node f = face as is, f + nf = face flipped
+        i = np.concatenate([adj[:, 0], adj[:, 0] + nf])
+        j = np.concatenate([adj[:, 1] + rel * nf, adj[:, 1] + (1 - rel) * nf])
+        g = coo_matrix((np.ones(len(i)), (i, j)), shape=(2 * nf, 2 * nf))
+        _, lab = connected_components(g, directed=False)
+        cp, cm = lab[:nf], lab[nf:]
+        flip = (cp != cm) & (cp > cm)
+    if flip.any():
+        F = F.copy()
+        F[flip] = F[flip][:, ::-1]
+    if multibody and len(adj):
+        g = coo_matrix((np.ones(len(adj)), (adj[:, 0], adj[:, 1])), shape=(nf, nf))
+        ncomp, comp = connected_components(g, directed=False)
+    else:
+        ncomp, comp = 1, np.zeros(nf, int)
+    V = np.asarray(m.vertices, float)
+    vol = np.einsum("ij,ij->i", V[F[:, 0]], np.cross(V[F[:, 1]], V[F[:, 2]]))
+    inv = np.bincount(comp, weights=vol, minlength=ncomp) < 0
+    if inv.any():
+        F = F.copy() if not flip.any() else F
+        sel = inv[comp]
+        F[sel] = F[sel][:, ::-1]
+    if flip.any() or inv.any():
+        m.faces = F
+    return m
+
+
 def smooth_surface(m: trimesh.Trimesh, target_quads: int, max_iter: int = 2) -> trimesh.Trimesh:
     """The surface the quads are projected onto. A raw mesh with fewer triangles than
     the quads need is Loop-subdivided first (1-2 rounds), so a high quad count follows a
@@ -258,9 +305,7 @@ def rebuild(mesh: trimesh.Trimesh, quad_size: float, max_res: int = MAX_RES,
     # the projection compares normals)
     src_w = src.copy()
     try:
-        trimesh.repair.fix_winding(src_w)
-        if src_w.volume < 0:
-            src_w.invert()
+        fix_normals_fast(src_w)
     except Exception:
         pass
     sd = SurfaceDistance(src_w, max_edge=1.5 * vox)
@@ -372,10 +417,10 @@ def rebuild(mesh: trimesh.Trimesh, quad_size: float, max_res: int = MAX_RES,
     del field
     # exactly onto the original surface (marching cubes is within a fraction of a voxel)
     rb = _project_mesh(rb, sd_fit, max_move=0.75 * vox)
-    trimesh.repair.fix_normals(rb, multibody=True)
+    fix_normals_fast(rb)
     if coarse is not None:
         coarse = _project_mesh(coarse, sd_fit, max_move=0.75 * vox)
-        trimesh.repair.fix_normals(coarse, multibody=True)
+        fix_normals_fast(coarse)
         if not coarse.is_watertight:
             coarse = None
     rb.metadata["t_min"] = t_min
@@ -475,7 +520,7 @@ def _repair_closed(m: trimesh.Trimesh) -> Optional[trimesh.Trimesh]:
             m.remove_unreferenced_vertices()
         m = _fan_fill_holes(m)
         m.update_faces(m.nondegenerate_faces())
-        trimesh.repair.fix_winding(m)
+        fix_normals_fast(m)
         if m.is_watertight and m.is_winding_consistent:
             if m.volume < 0:
                 m.invert()

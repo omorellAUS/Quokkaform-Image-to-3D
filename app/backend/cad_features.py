@@ -143,9 +143,16 @@ def _segment(m, h, align, feature_angle, group_flat, flat_angle, flat_tol):
         same = valid & (comp[nb] == comp[:, None])
         cosang = np.einsum("ij,ikj->ik", ns, ns[nb])
         angs = np.degrees(np.arccos(np.clip(cosang, -1, 1)))
-        angs = np.where(same, angs, np.nan)
-        with np.errstate(all="ignore"):
-            dev = np.nan_to_num(np.nanpercentile(angs, 90, axis=1), nan=0.0)
+        # 90th percentile of the valid angles per row (np.nanpercentile, vectorised: that
+        # one loops over rows in Python and warned on rows with no valid neighbour)
+        srt = np.sort(np.where(same, angs, np.inf), axis=1)
+        cnt = same.sum(1)
+        pos = 0.9 * np.maximum(cnt - 1, 0)
+        lo_i = np.floor(pos).astype(int)
+        hi_i = np.minimum(lo_i + 1, np.maximum(cnt - 1, 0))
+        rows = np.arange(len(srt))
+        a_lo, a_hi = srt[rows, lo_i], srt[rows, hi_i]
+        dev = np.where(cnt > 0, a_lo + (pos - lo_i) * np.where(np.isfinite(a_hi), a_hi - a_lo, 0.0), 0.0)
         cand = dev < flat_angle
         tol = flat_tol if flat_tol else max(0.004 * diag, 1e-6)
         cos_lim = np.cos(np.radians(flat_angle))
