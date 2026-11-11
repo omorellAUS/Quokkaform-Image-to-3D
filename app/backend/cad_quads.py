@@ -321,6 +321,30 @@ def _uniform(m: trimesh.Trimesh, target: int, tries: int, crease: float = 0.0):
         if abs(off) <= COUNT_TOLERANCE and rep["watertight"]:
             break
         request = max(4, int(round(request / (1 + off))))
+    # thin parts (claws, spike tips) can be pinched off by the remesher and are then
+    # dropped as loose bits; the lattice shifts with the count, so a few nearby counts
+    # are tried and the one that keeps the most in one piece wins (Godzilla 20k:
+    # 70 -> 6 quads lost)
+    from . import cad_rebuild as cr
+
+    def lost(polys):
+        sz = np.bincount(cr.components(polys))
+        return int(sz.sum() - sz.max())
+
+    if best[2]["watertight"] and not os.environ.get("QF_NO_RETRY_PINCH"):
+        best_lost = lost(best[1])
+        req0 = max(int(np.ceil(target / 4.0)), 4)
+        for fac in (0.98, 1.02, 0.96, 1.04):
+            if best_lost == 0:
+                break
+            v, f = _remesh(m, max(4, int(round(req0 * fac))), crease)
+            v, polys = clean_polys(v, f)
+            rep = analyse(v, polys)
+            if not rep["watertight"] or abs(rep["faces"] / target - 1) > COUNT_TOLERANCE:
+                continue
+            ls = lost(polys)
+            if ls < best_lost:
+                best, best_lost = (v, polys, rep), ls
     return best
 
 
@@ -369,12 +393,19 @@ def _weld_only(mesh: trimesh.Trimesh, min_part_fraction: float = 0.002) -> trime
     return m
 
 
-def _fit(v, polys, sd, h, relax=True, groups=None):
-    """Quad vertices back onto the original surface (detail), tangential relaxation."""
+ADAPT_ROUNDS = int(os.environ.get("QF_ADAPT_ROUNDS", 8))      # curvature-adaptive vertex placement in the uniform remesh
+ADAPT_RATIO = float(os.environ.get("QF_ADAPT_RATIO", 3.0))     # neighbour weight on the most detailed areas vs smooth ones
+
+
+def _fit(v, polys, sd, h, relax=True, groups=None, density=None):
+    """Quad vertices back onto the original surface (detail), tangential relaxation;
+    with density: more quads on detailed areas first (cad_rebuild.fit_to_surface)."""
     from . import cad_rebuild as cr
 
+    rounds = 0 if (density is None or os.environ.get("QF_NO_ADAPT")) else ADAPT_ROUNDS
     try:
-        v2, fit = cr.fit_to_surface(v, polys, sd, max_move=1.5 * h, relax_rounds=3 if relax else 0)
+        v2, fit = cr.fit_to_surface(v, polys, sd, max_move=1.5 * h, relax_rounds=(1 if rounds else 3) if relax else 0,
+                                    density=density, adapt_rounds=rounds, adapt_ratio=ADAPT_RATIO)
         return v2, polys, fit
     except Exception as e:
         return v, polys, dict(error=str(e))
@@ -464,7 +495,8 @@ def cad_quad_mesh(mesh: trimesh.Trimesh, target_quads: int = DEFAULT_QUADS, trie
             feat.update(mode="feature", adaptive=bool(info["adaptive"]), crease_edges=int(info["crease_edges"]))
         except Exception as e:  # FeatureError or anything unexpected: never lose the export
             v, polys, rep = _uniform(m, target, tries, crease=_crease(align, fa))
-            v, polys, fit = _fit(v, polys, sd, h, relax=True)
+            v, polys, fit = _fit(v, polys, sd, h, relax=True,
+                                 density=cr.detail_density(m, h) if adaptive else None)
             fitted = True
             feat["note"] = f"feature-aligned remesh not possible ({e}); uniform quads used"
             try:
@@ -477,7 +509,8 @@ def cad_quad_mesh(mesh: trimesh.Trimesh, target_quads: int = DEFAULT_QUADS, trie
         v, polys, rep = _uniform(m, target, tries, crease=_crease(align, fa))
     if not fitted:
         # feature mode keeps its crease samples (already on the surface): projection only
-        v, polys, fit = _fit(v, polys, sd, h, relax=feat["mode"] != "feature", groups=groups)
+        v, polys, fit = _fit(v, polys, sd, h, relax=feat["mode"] != "feature", groups=groups,
+                             density=cr.detail_density(m, h) if (adaptive and feat["mode"] != "feature") else None)
     polys, groups = _orient(v, polys, groups, h)
     polys, groups = _remove_doublets(v, polys, groups, max_angle=40.0 if feat["mode"] == "feature" else 180.0)
     v, polys = _split_pinched(v, polys)

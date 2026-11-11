@@ -142,7 +142,10 @@ def smooth_surface(m: trimesh.Trimesh, target_quads: int, max_iter: int = 2,
     it = 0
     while n * 4 ** it < 2 * int(target_quads) and it < max_iter:
         it += 1
-    if not it or os.environ.get("QF_NO_DENSIFY"):
+    if not it or not os.environ.get("QF_SMOOTH_TARGET"):
+        # off by default (Godzilla, 1.0.0): projecting onto a Loop-smoothed copy wiped
+        # out scales and fine folds at 50k-100k quads (RMS 0.018 vs 0.012 mm on the
+        # exact surface); the exact source surface is the target
         return m
     try:
         v, f = np.asarray(m.vertices, float), np.asarray(m.faces)
@@ -621,9 +624,42 @@ def _neighbours(polys: List[List[int]], n: int):
     return e
 
 
+def detail_density(m: trimesh.Trimesh, h: float, strength: float = 1.0):
+    """Per-face 'detail' of a closed mesh (0 = flat or gently curved .. 1 = spikes, scales,
+    claws): the bending between neighbouring faces, scaled by the quad size h (a bend that
+    a quad of size h spans), spread over about 1.5 h. Returns (face centres, value) for a
+    nearest-neighbour lookup, or None."""
+    from scipy.spatial import cKDTree
+    try:
+        adj, ang = m.face_adjacency, m.face_adjacency_angles
+        c = np.zeros(len(m.faces))
+        np.maximum.at(c, adj[:, 0], ang)
+        np.maximum.at(c, adj[:, 1], ang)
+        # dihedral per unit length -> bend over one quad
+        el = np.sqrt(np.maximum(m.area_faces, 1e-30) * 2.0)
+        bend = np.clip(c * h / np.maximum(el, 1e-12), 0, np.pi)
+        cen = m.triangles_center
+        tree = cKDTree(cen)
+        k = int(min(32, len(cen)))
+        dist, idx = tree.query(cen, k=k, distance_upper_bound=1.5 * h)
+        valid = np.isfinite(dist)
+        idx = np.where(valid, idx, 0)
+        sm = np.where(valid, bend[idx], 0).sum(1) / np.maximum(valid.sum(1), 1)
+        hi = float(np.percentile(sm, 95)) or 1.0
+        return cen, np.clip(sm / hi, 0, 1) * float(strength)
+    except Exception:
+        return None
+
+
 def fit_to_surface(verts: np.ndarray, polys: List[List[int]], sd: SurfaceDistance, max_move: float,
-                   fixed: Optional[np.ndarray] = None, relax_rounds: int = 3) -> Tuple[np.ndarray, dict]:
-    """Project quad vertices onto the original surface, tangential relaxation, no flips."""
+                   fixed: Optional[np.ndarray] = None, relax_rounds: int = 3,
+                   density=None, adapt_rounds: int = 0, adapt_ratio: float = 3.0) -> Tuple[np.ndarray, dict]:
+    """Project quad vertices onto the original surface, tangential relaxation, no flips.
+
+    density = detail_density(...): adapt_rounds of weighted tangential smoothing first
+    pull vertices towards detailed areas (weights up to adapt_ratio), so spikes, scales
+    and claws get smaller quads and smooth areas bigger ones (same quad count and
+    connectivity), each round projected back onto the surface."""
     v = np.asarray(verts, float).copy()
     n = len(v)
     fixed_mask = np.zeros(n, bool)
@@ -653,6 +689,27 @@ def fit_to_surface(verts: np.ndarray, polys: List[List[int]], sd: SurfaceDistanc
         return _guarded_move(x, tgt, polys, tri_faces=arr), d
 
     v, d_first = project(v)
+    if density is not None and adapt_rounds > 0:
+        from scipy.spatial import cKDTree
+        dc, dv = density
+        tree = cKDTree(dc)
+        a_, b_ = edges[:, 0], edges[:, 1]
+        for _ in range(adapt_rounds):
+            _, nn = tree.query(v)
+            wv = 1.0 + (adapt_ratio - 1.0) * dv[nn]
+            vn = vnormals(v)
+            acc = np.zeros_like(v)
+            ws = np.zeros(n)
+            np.add.at(acc, a_, wv[b_, None] * v[b_])
+            np.add.at(ws, a_, wv[b_])
+            np.add.at(acc, b_, wv[a_, None] * v[a_])
+            np.add.at(ws, b_, wv[a_])
+            avg = acc / np.maximum(ws, 1e-30)[:, None]
+            delta = 0.5 * (avg - v)
+            delta -= (delta * vn).sum(1, keepdims=True) * vn
+            delta[fixed_mask] = 0
+            v = _guarded_move(v, v + delta, polys, tri_faces=arr)
+            v, _ = project(v)
     for _ in range(relax_rounds):
         vn = vnormals(v)   # tangent plane
         acc = np.zeros_like(v)
