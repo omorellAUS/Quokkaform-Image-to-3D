@@ -186,6 +186,13 @@ def build(out: Path, trellis_src=None, uv_zip=None, python=None, make_zip=True) 
         shutil.copy2(REPO / name, dest / name)
     write_notices(dest)
     (dest / "VERSION.txt").write_text(f"{APP_NAME} {VERSION}\n", encoding="utf-8")
+    # build id in the app (shown in the Export info), so a report tells which build ran
+    try:
+        rev = subprocess.run(["git", "-C", str(REPO), "log", "-1", "--format=%h %cs"], capture_output=True,
+                             text=True, check=True).stdout.strip()
+    except Exception:
+        rev = "unknown"
+    (dest / "app" / "BUILD.txt").write_text(rev + "\n", encoding="utf-8")
 
     uvz = Path(uv_zip) if uv_zip else fetch(UV_ZIP, cache / f"uv-{UV_VERSION}-x86_64-pc-windows-msvc.zip", UV_SHA256)
     if uv_zip and sha256(uvz) != UV_SHA256:

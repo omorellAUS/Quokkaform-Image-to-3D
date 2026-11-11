@@ -186,6 +186,8 @@ class GenerationJob:
             text += f"\nSaved to: {self.run.folder}"
         if self.history_note:
             text += "\n" + self.history_note
+        from app.version import APP_TITLE, BUILD, VERSION
+        text += f"\nApp: {APP_TITLE} {VERSION} (build {BUILD})"
         return text
 
     def render_video(self, progress: Optional[Callable] = None,

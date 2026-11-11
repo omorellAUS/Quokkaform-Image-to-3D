@@ -30,3 +30,4 @@ TripoSR/
 dist/
 installer/wheels/*.whl
 installer/Output/
+app/BUILD.txt
