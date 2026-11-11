@@ -109,3 +109,16 @@ def test_report_says_when_the_target_was_clamped():
     assert "asked for 150,000" in cq.report_line(rep)
     rep["requested"] = 100000
     assert "asked for" not in cq.report_line(rep)
+
+
+def test_unfold_removes_a_folded_quad():
+    from app.backend.cad_quads import _unfold
+    n = 6
+    v = np.array([[x, y, 0.0] for y in range(n) for x in range(n)])
+    polys = [[y * n + x, y * n + x + 1, (y + 1) * n + x + 1, (y + 1) * n + x]
+             for y in range(n - 1) for x in range(n - 1)]
+    v[2 * n + 2] = [4.6, 4.4, 0.3]   # dragged over its neighbours: quads fold back
+    _, before = _unfold(v.copy(), polys, rounds=1)  # count before the one move
+    v2, left = _unfold(v, polys)
+    assert before > 0 and left == 0
+    assert np.abs(v2[2 * n + 2] - [2, 2, 0]).max() < 0.6

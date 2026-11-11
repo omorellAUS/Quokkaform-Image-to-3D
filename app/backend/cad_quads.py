@@ -512,6 +512,8 @@ def cad_quad_mesh(mesh: trimesh.Trimesh, target_quads: int = DEFAULT_QUADS, trie
         v, polys, fit = _fit(v, polys, sd, h, relax=feat["mode"] != "feature", groups=groups,
                              density=cr.detail_density(m, h) if (adaptive and feat["mode"] != "feature") else None)
     polys, groups = _orient(v, polys, groups, h)
+    if feat["mode"] != "feature":  # feature quads sit on crease samples: leave them
+        v, feat["folds_left"] = _unfold(v, polys, sd)
     polys, groups = _remove_doublets(v, polys, groups, max_angle=40.0 if feat["mode"] == "feature" else 180.0)
     v, polys = _split_pinched(v, polys)
     v, polys = _compact(v, polys)
@@ -548,6 +550,71 @@ def cad_quad_mesh(mesh: trimesh.Trimesh, target_quads: int = DEFAULT_QUADS, trie
         src.apply_translation(-shift)
         return v, polys, rep, src
     return v, polys, rep
+
+
+def _unfold(v: np.ndarray, polys: List[List[int]], sd=None, rounds: int = 12, cos_fold: float = -0.3):
+    """Quads folded back onto a neighbour (normals more than ~107 degrees apart, shown
+    as yellow backfaces in Fusion) appear where the projection meets a feature thinner
+    than the quads (a ridge, a claw tip). Their corners are moved to the average of
+    their neighbours until no fold is left (or rounds run out), then put back onto the
+source surface wherever that does not fold them again. Returns (v, folds left)."""
+    from . import cad_rebuild as cr
+
+    if not polys:
+        return v, 0
+    v = np.asarray(v, float).copy()
+    arr = cr._pad(polys)
+    lens = np.fromiter((len(p) for p in polys), int, len(polys))
+    flat = np.fromiter((x for p in polys for x in p), np.int64, int(lens.sum()))
+    start = np.repeat(np.cumsum(lens) - lens, lens)
+    pos = np.arange(len(flat)) - start
+    nxt = flat[start + (pos + 1) % np.repeat(lens, lens)]
+    owner = np.repeat(np.arange(len(polys)), lens)
+    key = np.minimum(flat, nxt) * (int(flat.max()) + 1) + np.maximum(flat, nxt)
+    order = np.argsort(key, kind="stable")
+    ks, ow = key[order], owner[order]
+    same = ks[1:] == ks[:-1]
+    fa, fb = ow[:-1][same], ow[1:][same]
+    edges = cr._neighbours(polys, len(v))
+    deg = np.bincount(edges.reshape(-1), minlength=len(v)).astype(float)
+    def folds(x):
+        n = cr._poly_normals(x, arr, None)
+        n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-30)
+        bad = (n[fa] * n[fb]).sum(1) < cos_fold
+        return bad, np.unique(np.r_[fa[bad], fb[bad]])
+
+    left = 0
+    moved = np.zeros(len(v), bool)
+    for _ in range(rounds):
+        bad, fq = folds(v)
+        left = int(bad.sum())
+        if not left:
+            break
+        mv = np.zeros(len(v), bool)
+        mv[np.unique(arr[fq].ravel())] = True
+        moved |= mv
+        acc = np.zeros_like(v)
+        np.add.at(acc, edges[:, 0], v[edges[:, 1]])
+        np.add.at(acc, edges[:, 1], v[edges[:, 0]])
+        avg = acc / np.maximum(deg, 1)[:, None]
+        v[mv] = avg[mv]
+    if sd is not None and moved.any():
+        idx = np.flatnonzero(moved)
+        on = v.copy()
+        on[idx] = sd.query(v[idx])[0]
+        for _ in range(4):
+            bad, fq = folds(on)
+            if len(fq) == 0:
+                break
+            back = np.zeros(len(v), bool)
+            back[np.unique(arr[fq].ravel())] = True
+            back &= moved & (on != v).any(1)
+            if not back.any():
+                break
+            on[back] = v[back]
+        v = on
+        left = int(folds(v)[0].sum())
+    return v, left
 
 
 def _remove_doublets(v: np.ndarray, polys: List[List[int]], groups=None, rounds: int = 8,
