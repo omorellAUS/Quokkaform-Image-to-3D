@@ -476,7 +476,7 @@ def cad_quad_mesh(mesh: trimesh.Trimesh, target_quads: int = DEFAULT_QUADS, trie
         # feature mode keeps its crease samples (already on the surface): projection only
         v, polys, fit = _fit(v, polys, sd, h, relax=feat["mode"] != "feature", groups=groups)
     polys, groups = _orient(v, polys, groups, h)
-    polys, groups = _remove_doublets(v, polys, groups)
+    polys, groups = _remove_doublets(v, polys, groups, max_angle=40.0 if feat["mode"] == "feature" else 180.0)
     v, polys = _split_pinched(v, polys)
     v, polys = _compact(v, polys)
     rep = analyse(v, polys)
@@ -511,7 +511,8 @@ def _remove_doublets(v: np.ndarray, polys: List[List[int]], groups=None, rounds:
     coincident faces. Merge the pair into one quad [a, x, b, y] and drop the vertex.
     Runs after _orient, so both quads are wound the same way. A pair folded across a
     crease (normals more than max_angle apart, e.g. a cube edge split by one vertex in
-    the feature-aligned mesh) is a valid layout and is kept."""
+    the feature-aligned mesh) is a valid layout and is kept; in the uniform mesh a
+    doublet is always a fold (max_angle 180)."""
     v = np.asarray(v, float)
     cos_lim = np.cos(np.radians(max_angle))
 
@@ -541,7 +542,7 @@ def _remove_doublets(v: np.ndarray, polys: List[List[int]], groups=None, rounds:
             if q[(j + 1) % 4] != b or q[(j + 3) % 4] != a:
                 continue  # not wound as expected: leave it
             y = q[(j + 2) % 4]
-            if y != x and float(np.dot(nrm(p), nrm(q))) < cos_lim:
+            if y != x and max_angle < 180 and float(np.dot(nrm(p), nrm(q))) < cos_lim:
                 continue
             dead.add(fs[1])
             changed = True
