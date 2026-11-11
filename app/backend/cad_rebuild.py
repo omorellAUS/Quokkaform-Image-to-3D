@@ -132,10 +132,12 @@ def fix_normals_fast(m: trimesh.Trimesh, multibody: bool = True) -> trimesh.Trim
     return m
 
 
-def smooth_surface(m: trimesh.Trimesh, target_quads: int, max_iter: int = 2) -> trimesh.Trimesh:
+def smooth_surface(m: trimesh.Trimesh, target_quads: int, max_iter: int = 2,
+                   crease_deg: float = 30.0) -> trimesh.Trimesh:
     """The surface the quads are projected onto. A raw mesh with fewer triangles than
     the quads need is Loop-subdivided first (1-2 rounds), so a high quad count follows a
-    smooth surface instead of copying the flat triangles (no 'mosaic' look)."""
+    smooth surface instead of copying the flat triangles (no 'mosaic' look). Sharp
+    edges (dihedral above crease_deg) are not rounded."""
     n = len(m.faces)
     it = 0
     while n * 4 ** it < 2 * int(target_quads) and it < max_iter:
@@ -143,7 +145,24 @@ def smooth_surface(m: trimesh.Trimesh, target_quads: int, max_iter: int = 2) -> 
     if not it or os.environ.get("QF_NO_DENSIFY"):
         return m
     try:
-        v, f = trimesh.remesh.subdivide_loop(np.asarray(m.vertices, float), np.asarray(m.faces), iterations=it)
+        v, f = np.asarray(m.vertices, float), np.asarray(m.faces)
+        for _ in range(it):
+            vl, fl = trimesh.remesh.subdivide_loop(v, f, iterations=1)
+            vf, ff = trimesh.remesh.subdivide(v, f)
+            if len(vl) != len(vf) or not np.array_equal(fl, ff):
+                v, f = vl, fl
+                continue
+            # creases stay sharp: around edges with a dihedral above the crease angle the
+            # plain midpoint split is kept (Loop would round them off)
+            flat = trimesh.Trimesh(vf, ff, process=False)
+            ang = flat.face_adjacency_angles
+            sharp = np.zeros(len(vf), bool)
+            sharp[flat.face_adjacency_edges[ang > np.radians(crease_deg)].ravel()] = True
+            if sharp.any():
+                ring = np.zeros(len(vf), bool)
+                ring[ff[sharp[ff].any(1)].ravel()] = True
+                sharp |= ring
+            v, f = np.where(sharp[:, None], vf, vl), fl
         out = trimesh.Trimesh(v, f, process=False)
         if not np.isfinite(out.vertices).all():
             return m
