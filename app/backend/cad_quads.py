@@ -388,11 +388,14 @@ def _orient(v, polys, groups, h=None):
     comp = cr.components(polys)
     sizes = np.bincount(comp)
     if len(sizes) > 1:
-        vol = np.zeros(len(sizes))
+        tri, owner = [], []
         for i, p in enumerate(polys):
-            a = v[p[0]]
             for k in range(1, len(p) - 1):
-                vol[comp[i]] += np.dot(a, np.cross(v[p[k]], v[p[k + 1]])) / 6.0
+                tri.append((p[0], p[k], p[k + 1]))
+                owner.append(i)
+        T = v[np.asarray(tri, np.int64)]
+        tv = np.einsum("ij,ij->i", T[:, 0], np.cross(T[:, 1], T[:, 2])) / 6.0
+        vol = np.bincount(comp[np.asarray(owner)], weights=tv, minlength=len(sizes))
         hh = float(h) if h else float(np.sqrt(_areas(v, polys).mean()))
         small = (sizes < max(8, 0.005 * len(polys))) | (np.abs(vol) < 2.0 * hh ** 3)
         small[np.argmax(sizes)] = False

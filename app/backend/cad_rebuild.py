@@ -714,15 +714,16 @@ def orient_polys(verts: np.ndarray, polys: List[List[int]]) -> Tuple[List[List[i
     out = [p[::-1] if f else p for p, f in zip(polys, flipped)]
     # outward: signed volume per part
     v = np.asarray(verts, float)
-    vol = np.zeros(nc)
-    for i, p in enumerate(out):
-        a = v[p[0]]
-        for k in range(1, len(p) - 1):
-            vol[comp[i]] += np.dot(a, np.cross(v[p[k]], v[p[k + 1]]))
-    for i in range(len(out)):
-        if vol[comp[i]] < 0:
-            out[i] = out[i][::-1]
-            flipped[i] = not flipped[i]
+    tri = [(p[0], p[k], p[k + 1]) for p in out for k in range(1, len(p) - 1)]
+    owner = np.repeat(comp, [max(len(p) - 2, 0) for p in out])
+    if tri:
+        T = v[np.asarray(tri, np.int64)]
+        vol = np.bincount(owner, weights=np.einsum("ij,ij->i", T[:, 0], np.cross(T[:, 1], T[:, 2])), minlength=nc)
+    else:
+        vol = np.zeros(nc)
+    for i in np.nonzero(vol[comp] < 0)[0]:
+        out[i] = out[i][::-1]
+        flipped[i] = not flipped[i]
     return out, int(flipped.sum())
 
 
