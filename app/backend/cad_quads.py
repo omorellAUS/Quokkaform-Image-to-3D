@@ -23,7 +23,7 @@ The print mesh (Z-up, mm, Known scale applied) is turned into one:
 4. analyse():     quad ratio, boundary / non-manifold edge counts,
                   degenerate faces -> shown in Export info.
 
-The target quad count is 200-20,000 (clamped, check_quad_target). No GPL
+The target quad count is 200-100,000 (clamped, check_quad_target). No GPL
 code: MeshFix (pymeshfix, GPL) is deliberately not used here.
 """
 
@@ -37,10 +37,12 @@ import numpy as np
 import trimesh
 
 QUAD_MIN = 200
-QUAD_MAX = 20_000
-QUAD_PRESETS = (1000, 5000, 20000)
-DEFAULT_QUADS = 5000
+QUAD_MAX = 100_000
+QUAD_PRESETS = (1000, 5000, 20000, 50000, 100000)
+DEFAULT_QUADS = 20_000
 COUNT_TOLERANCE = 0.08     # re-run Instant Meshes when further off than this
+FEATURE_MAX_QUADS = 30_000  # feature-aligned patch remesh up to this count, uniform above
+FEATURE_FACES = 40_000      # the patch remesh / segmentation works on at most ~this many triangles
 
 
 def check_quad_target(n) -> int:
@@ -109,6 +111,23 @@ def _poly_area(verts: np.ndarray, poly: Sequence[int]) -> float:
     p = verts[list(poly)]
     c = p.mean(axis=0)
     return float(sum(np.linalg.norm(np.cross(p[i] - c, p[(i + 1) % len(p)] - c)) for i in range(len(p))) / 2)
+
+
+def _areas(verts: np.ndarray, polys: List[List[int]]) -> np.ndarray:
+    """_poly_area for many polygons at once (grouped by corner count)."""
+    out = np.zeros(len(polys))
+    by_len = defaultdict(list)
+    for i, p in enumerate(polys):
+        by_len[len(p)].append(i)
+    for n, idx in by_len.items():
+        if n == 0:
+            continue
+        P = verts[np.asarray([polys[i] for i in idx], np.int64)]
+        c = P.mean(axis=1, keepdims=True)
+        a = P - c
+        b = np.roll(P, -1, axis=1) - c
+        out[idx] = np.linalg.norm(np.cross(a, b), axis=2).sum(axis=1) / 2
+    return out
 
 
 def _boundary_loops(polys: List[List[int]]) -> List[List[int]]:
@@ -207,7 +226,7 @@ def clean_polys(verts: np.ndarray, faces: np.ndarray, merge_tol: float = 1e-6) -
     _, first, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
     inverse = inverse.reshape(-1)
     verts = verts[first]
-    polys = []
+    cand = []
     seen = set()
     for f in np.asarray(faces):
         p = _dedupe_corners(inverse[np.asarray(f, dtype=np.int64)])
@@ -216,10 +235,10 @@ def clean_polys(verts: np.ndarray, faces: np.ndarray, merge_tol: float = 1e-6) -
         key = tuple(sorted(p))
         if key in seen:
             continue
-        if _poly_area(verts, p) <= 1e-12 * scale * scale:
-            continue
         seen.add(key)
-        polys.append(p)
+        cand.append(p)
+    area = _areas(verts, cand) if cand else np.zeros(0)
+    polys = [p for p, a in zip(cand, area) if a > 1e-12 * scale * scale]
     # faces on non-manifold edges go, then the holes are closed; repeated in
     # case a pinched hole (a loop that touches itself) made a new bad edge
     extra_verts: list = []
@@ -258,11 +277,16 @@ def analyse(verts: np.ndarray, polys: List[List[int]]) -> dict:
             count[e] += 1
     quads = sum(1 for p in polys if len(p) == 4)
     tris = sum(1 for p in polys if len(p) == 3)
-    degenerate = sum(1 for p in polys if len(set(p)) < 3 or _poly_area(verts, p) <= 0)
+    area = _areas(np.asarray(verts, float), polys) if polys else np.zeros(0)
+    degenerate = int(sum(1 for p, a in zip(polys, area) if len(set(p)) < 3 or a <= 0))
     boundary = sum(1 for c in count.values() if c == 1)
     nonmanifold = sum(1 for c in count.values() if c > 2)
     n = max(len(polys), 1)
-    lengths = np.array([np.linalg.norm(verts[a] - verts[b]) for a, b in count]) if count else np.zeros(1)
+    if count:
+        E = np.asarray(list(count.keys()), np.int64)
+        lengths = np.linalg.norm(np.asarray(verts)[E[:, 0]] - np.asarray(verts)[E[:, 1]], axis=1)
+    else:
+        lengths = np.zeros(1)
     return dict(faces=len(polys), quads=quads, triangles=tris, other=len(polys) - quads - tris,
                 quad_ratio=quads / n, boundary_edges=boundary, nonmanifold_edges=nonmanifold,
                 degenerate=degenerate, watertight=boundary == 0 and nonmanifold == 0,
@@ -271,21 +295,22 @@ def analyse(verts: np.ndarray, polys: List[List[int]]) -> dict:
 
 # ------------------------------------------------------------------ 2. remesh
 
-def _remesh(m: trimesh.Trimesh, request: int):
+def _remesh(m: trimesh.Trimesh, request: int, crease: float = 0.0):
     import pynanoinstantmeshes as pim
 
     with _quiet_stdout():
         v, f = pim.remesh(np.ascontiguousarray(m.vertices, dtype=np.float32),
                           np.ascontiguousarray(m.faces, dtype=np.uint32),
-                          vertex_count=-1, face_count=max(int(request), 4), deterministic=True)
+                          vertex_count=-1, face_count=max(int(request), 4), creaseAngle=float(crease or 0.0),
+                          deterministic=True)
     return np.asarray(v, dtype=np.float64), np.asarray(f, dtype=np.int64)
 
 
-def _uniform(m: trimesh.Trimesh, target: int, tries: int):
+def _uniform(m: trimesh.Trimesh, target: int, tries: int, crease: float = 0.0):
     request = max(int(np.ceil(target / 4.0)), 4)  # Instant Meshes subdivides each face into 4 quads
     best = None
     for _ in range(tries):
-        v, f = _remesh(m, request)
+        v, f = _remesh(m, request, crease)
         v, polys = clean_polys(v, f)
         rep = analyse(v, polys)
         off = rep["faces"] / target - 1
@@ -307,6 +332,95 @@ def _groups_by_nearest(m, v, polys, labels, names) -> List[str]:
     return [names[int(labels[i])] for i in idx]
 
 
+def prepare_closed(mesh: trimesh.Trimesh, target: int):
+    """(closed manifold mesh for the remesher, SurfaceDistance to the original surface, info).
+
+    A raw TRELLIS mesh (holes, non-manifold or flipped faces, inner shells, specks) is
+    rebuilt watertight first (cad_rebuild.rebuild); a mesh that already is one clean
+    closed surface is only welded."""
+    from . import cad_rebuild as cr
+
+    m = prepare(mesh)
+    h = float(np.sqrt(max(m.area, 1e-12) / max(int(target), 1)))
+    if cr.needs_rebuild(m) or len(m.split(only_watertight=False)) > 1:
+        src = _weld_only(mesh)
+        try:
+            rb, info = cr.rebuild(src, h, target_quads=target)
+            if rb.is_watertight and len(rb.faces):
+                sd = rb.metadata.pop("surface")
+                info["rebuilt"] = True
+                return rb, sd, info
+            err = "rebuild was not closed"
+        except Exception as e:  # MemoryError included: the plain clean-up still works
+            err = f"{type(e).__name__}: {e}"
+        sd = cr.SurfaceDistance(cr.smooth_surface(m, target), max_edge=max(h, 1e-9))
+        return m, sd, dict(rebuilt=False, error=err)
+    sd = cr.SurfaceDistance(cr.smooth_surface(m, target), max_edge=max(h, 1e-9))
+    return m, sd, dict(rebuilt=False)
+
+
+def _weld_only(mesh: trimesh.Trimesh, min_part_fraction: float = 0.002) -> trimesh.Trimesh:
+    m = trimesh.Trimesh(np.asarray(mesh.vertices, float).copy(), np.asarray(mesh.faces).copy(), process=False)
+    m.merge_vertices(merge_tex=True, merge_norm=True)
+    m.update_faces(m.nondegenerate_faces())
+    m.update_faces(m.unique_faces())
+    m.remove_unreferenced_vertices()
+    return m
+
+
+def _fit(v, polys, sd, h, relax=True, groups=None):
+    """Quad vertices back onto the original surface (detail), tangential relaxation."""
+    from . import cad_rebuild as cr
+
+    try:
+        v2, fit = cr.fit_to_surface(v, polys, sd, max_move=1.5 * h, relax_rounds=3 if relax else 0)
+        return v2, polys, fit
+    except Exception as e:
+        return v, polys, dict(error=str(e))
+
+
+def _orient(v, polys, groups, h=None):
+    """Drop slivers the remesher pinched off (closed bits of a few faces with no volume,
+    e.g. the tip of a part thinner than the quads), then consistent outward winding."""
+    from . import cad_rebuild as cr
+
+    comp = cr.components(polys)
+    sizes = np.bincount(comp)
+    if len(sizes) > 1:
+        vol = np.zeros(len(sizes))
+        for i, p in enumerate(polys):
+            a = v[p[0]]
+            for k in range(1, len(p) - 1):
+                vol[comp[i]] += np.dot(a, np.cross(v[p[k]], v[p[k + 1]])) / 6.0
+        hh = float(h) if h else float(np.sqrt(_areas(v, polys).mean()))
+        small = (sizes < max(8, 0.005 * len(polys))) | (np.abs(vol) < 2.0 * hh ** 3)
+        small[np.argmax(sizes)] = False
+        if small.any():
+            keep = ~small[comp]
+            polys = [p for p, k in zip(polys, keep) if k]
+            if groups is not None:
+                groups = [g for g, k in zip(groups, keep) if k]
+    out, _ = cr.orient_polys(v, polys)
+    return out, groups
+
+
+def _crease(align, fa):
+    """Instant Meshes crease angle: with 'Align quads to features' the orientation field
+    follows the sharp edges (dihedral above the feature angle) in the uniform remesh too."""
+    if os.environ.get("QF_NO_CREASE"):
+        return 0.0
+    return float(fa) if align else 0.0
+
+
+def _compact(v, polys):
+    used = sorted({i for p in polys for i in p})
+    if len(used) == len(v):
+        return v, polys
+    remap = np.full(len(v), -1, np.int64)
+    remap[used] = np.arange(len(used))
+    return np.asarray(v)[used], [[int(remap[i]) for i in p] for p in polys]
+
+
 def cad_quad_mesh(mesh: trimesh.Trimesh, target_quads: int = DEFAULT_QUADS, tries: int = 3,
                   align: bool = True, feature_angle: float = None, group_flat: bool = True,
                   flat_angle: float = None, adaptive: bool = True, return_source: bool = False):
@@ -320,35 +434,55 @@ def cad_quad_mesh(mesh: trimesh.Trimesh, target_quads: int = DEFAULT_QUADS, trie
     NURBS fit and deviation checks)."""
     from . import cad_features as cf
 
+    from . import cad_rebuild as cr
+
     target = check_quad_target(target_quads)
     fa = cf.check_angle(feature_angle, cf.FEATURE_ANGLE, 5.0, 90.0)
     fl = cf.check_angle(flat_angle, cf.FLAT_ANGLE, 0.5, 30.0)
-    m = prepare(mesh)
+    m, sd, rinfo = prepare_closed(mesh, target)
+    h = float(np.sqrt(m.area / target))
     groups = None
     feat = dict(mode="uniform", align=bool(align), group_flat=bool(group_flat), feature_angle=fa if align else None,
-                flat_angle=fl if group_flat else None, adaptive=False, note="")
+                flat_angle=fl if group_flat else None, adaptive=False, note="", rebuild=rinfo)
+    fitted = False
+    mf = m
+    if align or group_flat:
+        mf = m.metadata.get("coarse") if isinstance(m.metadata.get("coarse"), trimesh.Trimesh) else None
+        if mf is None or len(mf.faces) < 2 * target:
+            mf = cr.decimate_closed(m, max(FEATURE_FACES, 2 * target))
     if align or group_flat:
         try:
+            if target > FEATURE_MAX_QUADS:
+                raise cf.FeatureError(f"feature-aligned quads are made up to {FEATURE_MAX_QUADS:,} quads")
             with _quiet_stdout():
-                v, polys, groups, info = cf.feature_remesh(m, target, align, fa, group_flat, fl, adaptive)
+                v, polys, groups, info = cf.feature_remesh(mf, target, align, fa, group_flat, fl, adaptive)
             rep = analyse(v, polys)
             feat.update(mode="feature", adaptive=bool(info["adaptive"]), crease_edges=int(info["crease_edges"]))
         except Exception as e:  # FeatureError or anything unexpected: never lose the export
-            v, polys, rep = _uniform(m, target, tries)
+            v, polys, rep = _uniform(m, target, tries, crease=_crease(align, fa))
+            v, polys, fit = _fit(v, polys, sd, h, relax=True)
+            fitted = True
             feat["note"] = f"feature-aligned remesh not possible ({e}); uniform quads used"
             try:
-                h0 = float(np.sqrt(m.area / target))
-                labels, kinds, _ = cf.segment(m, h0, align, fa, group_flat, fl)
-                names = cf._group_names(kinds, np.bincount(labels, weights=m.area_faces, minlength=len(kinds)))
-                groups = _groups_by_nearest(m, v, polys, labels, names)
+                labels, kinds, _ = cf.segment(mf, float(np.sqrt(mf.area / target)), align, fa, group_flat, fl)
+                names = cf._group_names(kinds, np.bincount(labels, weights=mf.area_faces, minlength=len(kinds)))
+                groups = _groups_by_nearest(mf, v, polys, labels, names)
             except Exception:
                 groups = None
     else:
-        v, polys, rep = _uniform(m, target, tries)
+        v, polys, rep = _uniform(m, target, tries, crease=_crease(align, fa))
+    if not fitted:
+        # feature mode keeps its crease samples (already on the surface): projection only
+        v, polys, fit = _fit(v, polys, sd, h, relax=feat["mode"] != "feature", groups=groups)
+    polys, groups = _orient(v, polys, groups, h)
+    v, polys = _compact(v, polys)
+    rep = analyse(v, polys)
+    rep["fit"] = fit
     # back on the plate (remeshing moves the surface slightly)
     lo, hi = v.min(axis=0), v.max(axis=0)
     shift = np.array([(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, lo[2]])
     v = v - shift
+    rep["shift"] = [float(x) for x in shift]
     rep["target"] = target
     rep["extents"] = [float(x) for x in (hi - lo)]
     if not group_flat:  # patches from the creases alone are not exported as groups

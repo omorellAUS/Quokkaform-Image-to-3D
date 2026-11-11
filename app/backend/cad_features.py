@@ -86,7 +86,20 @@ def _relabel(labels: np.ndarray) -> np.ndarray:
 def segment(m: trimesh.Trimesh, h: float, align: bool = True, feature_angle: float = FEATURE_ANGLE,
             group_flat: bool = True, flat_angle: float = FLAT_ANGLE, flat_tol: Optional[float] = None
             ) -> Tuple[np.ndarray, Dict[int, str], int]:
-    """Face labels, {label: 'flat' | 'curved'} and the number of crease edges."""
+    """Face labels, {label: 'flat' | 'curved'} and the number of crease edges (cached on
+    the mesh, so the uniform fallback does not segment the same mesh twice)."""
+    key = (len(m.faces), round(float(h), 9), bool(align), float(feature_angle), bool(group_flat),
+           float(flat_angle), flat_tol)
+    cache = m.metadata.get("_segment_cache")
+    if cache and cache[0] == key:
+        labels, kinds, n = cache[1]
+        return labels.copy(), dict(kinds), n
+    out = _segment(m, h, align, feature_angle, group_flat, flat_angle, flat_tol)
+    m.metadata["_segment_cache"] = (key, (out[0].copy(), dict(out[1]), out[2]))
+    return out
+
+
+def _segment(m, h, align, feature_angle, group_flat, flat_angle, flat_tol):
     F = len(m.faces)
     adj = m.face_adjacency
     ang = m.face_adjacency_angles
