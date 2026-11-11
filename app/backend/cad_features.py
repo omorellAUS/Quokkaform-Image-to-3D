@@ -1083,6 +1083,10 @@ def feature_remesh(m: trimesh.Trimesh, target: int, align: bool = True, feature_
     A = float(m.area)
     h0 = np.sqrt(A / target)
     labels, kinds, n_crease = segment(m, h0, align, feature_angle, group_flat, flat_angle)
+    if len(kinds) < 2:
+        # a closed surface without outlines: nothing to align to (and the patch fill
+        # cannot close it: the 1.0.0 run left 156 open edges and fell back anyway)
+        raise FeatureError("no sharp edges or flat faces found (one smooth closed surface)")
     np_area = np.bincount(labels, weights=m.area_faces)
     flat_ids = [lb for lb, k in kinds.items() if k == "flat"]
     a_flat = float(sum(np_area[lb] for lb in flat_ids))
@@ -1217,3 +1221,175 @@ def groups_preview(verts: np.ndarray, polys: List[List[int]], groups: Optional[L
     V = np.asarray(V, float)
     V = np.column_stack([V[:, 0], V[:, 2], -V[:, 1]])  # Z-up -> Y-up
     return trimesh.Trimesh(V, np.asarray(F), vertex_colors=np.asarray(C, np.uint8), process=False)
+
+
+# ------------------------------------------------------------------ organic patches
+
+def split_curved_groups(v: np.ndarray, polys: List[List[int]], groups: List[str],
+                        patch_frac: float = 0.15, min_quads: int = 150, max_patches: int = 400,
+                        smooth_rounds: int = 3) -> Tuple[List[str], int]:
+    """Cut big or closed curved regions of the quad mesh into roughly round patches.
+
+    An organic shape (no sharp edges, no flat faces) is one closed curved region: no
+    outline, so no NURBS surface can be fitted to it (the whole model fell back to one
+    mesh) and Fusion sees one group. Each curved region without exactly one outline (closed, with holes or pinched; a
+    band with two outlines is kept) is cut into cells of about (patch_frac x bounding-box
+    diagonal)^2: geodesic Voronoi cells (farthest-point seeds on the quad adjacency graph, three Lloyd
+    rounds, a few majority-vote passes to smooth the borders; the cut with the least area
+    left without one outline is kept). Small curved islands join the region round them
+    first. Flat regions are kept.
+    Returns (group per polygon, number of curved regions split)."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import dijkstra
+
+    groups = list(groups)
+    n = len(polys)
+    if n == 0:
+        return groups, 0
+    v = np.asarray(v, float)
+    cen = np.array([v[p].mean(axis=0) for p in polys])
+    lens = np.fromiter((len(p) for p in polys), int, n)
+    flat = np.fromiter((x for p in polys for x in p), np.int64, int(lens.sum()))
+    start = np.repeat(np.cumsum(lens) - lens, lens)
+    pos = np.arange(len(flat)) - start
+    nxt = flat[start + (pos + 1) % np.repeat(lens, lens)]
+    owner = np.repeat(np.arange(n), lens)
+    a, b = np.minimum(flat, nxt), np.maximum(flat, nxt)
+    key = a * (int(flat.max()) + 1) + b
+    order = np.argsort(key, kind="stable")
+    ks, ow = key[order], owner[order]
+    same = ks[1:] == ks[:-1]
+    fa, fb = ow[:-1][same], ow[1:][same]                     # polygons sharing an edge
+    from .cad_quads import _areas
+    area = _areas(v, polys)
+    diag = float(np.linalg.norm(v.max(0) - v.min(0)))
+    a_patch = max((patch_frac * diag) ** 2, float(area.sum()) / max_patches)
+    names = sorted(set(groups))
+    gid = {g: i for i, g in enumerate(names)}
+    lab = np.array([gid[g] for g in groups])
+    # curved islands (a small curved region with one curved neighbour all round) are
+    # holes in their neighbour: no surface can be fitted to a patch with holes, so the
+    # island joins it first
+    is_curved = np.array([g.startswith("curved") for g in names])
+    a_lab = np.bincount(lab, weights=area, minlength=len(names))
+    for _ in range(20):
+        la, lb_ = lab[fa], lab[fb]
+        diff = la != lb_
+        pairs = np.unique(np.sort(np.stack([la[diff], lb_[diff]], 1), axis=1), axis=0)
+        nbrs = defaultdict(set)
+        for x, y in pairs:
+            nbrs[x].add(y)
+            nbrs[y].add(x)
+        merged = False
+        for r in sorted(nbrs, key=lambda r: a_lab[r]):
+            if not is_curved[r] or len(nbrs[r]) != 1:
+                continue
+            q = next(iter(nbrs[r]))
+            if is_curved[q] and a_lab[r] < a_lab[q]:
+                lab[lab == r] = q
+                a_lab[q] += a_lab[r]
+                a_lab[r] = 0
+                merged = True
+                break
+        if not merged:
+            break
+    out_lab = lab.copy()
+    next_id = len(names)
+    split = 0
+    # count of edges per key -> outline edges of a group: edge used by polys of 2 groups
+    for g in names:
+        if not g.startswith("curved"):
+            continue
+        sel = np.nonzero(lab == gid[g])[0]
+        if len(sel) < 2 * min_quads:
+            continue
+        inside = (lab[fa] == gid[g]) & (lab[fb] == gid[g])
+        a_g = float(area[sel].sum())
+        lp = _boundary_loops_of([polys[i] for i in sel])
+        disc = lp is not None and len(lp) in (1, 2)
+        if disc:
+            continue  # one outline (or a band): a NURBS surface can take it as it is
+        k = int(min(max(2, round(a_g / a_patch)), len(sel) // min_quads, max_patches))
+        if k < 2:
+            continue
+        loc = -np.ones(n, np.int64)
+        loc[sel] = np.arange(len(sel))
+        i0, i1 = loc[fa[inside]], loc[fb[inside]]
+        w = np.linalg.norm(cen[fa[inside]] - cen[fb[inside]], axis=1) + 1e-12
+        G = coo_matrix((np.r_[w, w], (np.r_[i0, i1], np.r_[i1, i0])), shape=(len(sel), len(sel))).tocsr()
+        nb = defaultdict(list)
+        for x, y in zip(i0, i1):
+            nb[x].append(y)
+            nb[y].append(x)
+        sel_polys = [polys[i] for i in sel]
+
+        def voronoi(kk, first):
+            seeds = [int(first)]
+            dmin = dijkstra(G, indices=seeds[0])
+            for _ in range(kk - 1):
+                dd = np.where(np.isfinite(dmin), dmin, -1)
+                s_ = int(np.argmax(dd))
+                if dd[s_] <= 0:
+                    break
+                seeds.append(s_)
+                dmin = np.minimum(dmin, dijkstra(G, indices=s_))
+            for _ in range(3):  # Lloyd: seed = cell face closest to the cell's centroid
+                _, _, cell_ = dijkstra(G, indices=seeds, min_only=True, return_predecessors=True)
+                new = []
+                for s_ in seeds:
+                    m_ = np.nonzero(cell_ == s_)[0]
+                    if not len(m_):
+                        continue
+                    c = (cen[sel][m_] * area[sel][m_, None]).sum(0) / max(area[sel][m_].sum(), 1e-30)
+                    new.append(int(m_[np.argmin(np.linalg.norm(cen[sel][m_] - c, axis=1))]))
+                seeds = new
+            _, _, cell_ = dijkstra(G, indices=seeds, min_only=True, return_predecessors=True)
+            for _ in range(smooth_rounds):  # a face takes the label most of its neighbours have
+                changed = 0
+                for f_, ns in nb.items():
+                    if len(ns) < 3:
+                        continue
+                    vals, cnt = np.unique(cell_[ns], return_counts=True)
+                    j = int(np.argmax(cnt))
+                    if cnt[j] >= 3 and vals[j] != cell_[f_]:
+                        cell_[f_] = vals[j]
+                        changed += 1
+                if not changed:
+                    break
+            bad = 0.0   # area of cells a NURBS surface cannot take (not one outline)
+            for c in np.unique(cell_):
+                m_ = np.nonzero(cell_ == c)[0]
+                lp_ = _boundary_loops_of([sel_polys[i] for i in m_])
+                if lp_ is None or len(lp_) != 1:
+                    bad += float(area[sel][m_].sum())
+            return cell_, bad
+
+        far = np.argsort(-np.linalg.norm(cen[sel] - cen[sel].mean(0), axis=1))
+        best = None
+        for kk, first in ((k, far[0]), (k + 1, far[0]), (k, far[len(far) // 3]), (max(2, k - 1), far[0]),
+                          (k + 2, far[len(far) // 2])):
+            cell_, bad = voronoi(kk, first)
+            if best is None or bad < best[1]:
+                best = (cell_, bad)
+            if bad == 0:
+                break
+        cell = best[0]
+        if best[1] >= a_g - 1e-12:
+            continue  # splitting would not let any of the area become NURBS
+        ids = {s: i for i, s in enumerate(sorted(set(cell.tolist())))}
+        if len(ids) < 2:
+            continue
+        out_lab[sel] = next_id + np.array([ids[c] for c in cell])
+        next_id += len(ids)
+        split += 1
+    if not split:
+        return groups, 0
+    # names again: flat_ kept, curved_ renumbered by area (biggest first)
+    keep_names = {gid[g]: g for g in names if not g.startswith("curved")}
+    curved = [lb for lb in np.unique(out_lab) if lb not in keep_names]
+    a_of = np.bincount(out_lab, weights=area)
+    curved.sort(key=lambda lb: -a_of[lb])
+    new_names = dict(keep_names)
+    for i, lb in enumerate(curved, 1):
+        new_names[lb] = f"curved_{i:03d}"
+    return [new_names[lb] for lb in out_lab], split

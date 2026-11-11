@@ -503,7 +503,14 @@ def export_3dm(path: str, V: np.ndarray, polys: List[List[int]], groups: List[st
     if not f.Write(path, 7):
         raise NurbsError(f"could not write {path}")
     fitted = [x for x in faces if x["kind"] != "mesh"]
-    return dict(path=path, faces=faces, planes=sum(x["kind"] == "plane" for x in faces),
+    from .cad_quads import _areas
+    pa = _areas(np.asarray(V, float), polys)
+    a_of = defaultdict(float)
+    for g, a in zip(groups, pa):
+        a_of[g] += float(a)
+    a_tot = max(sum(a_of.values()), 1e-30)
+    return dict(fitted_area=sum(a_of[x["group"]] for x in fitted) / a_tot,
+                path=path, faces=faces, planes=sum(x["kind"] == "plane" for x in faces),
                 nurbs=sum(x["kind"] == "nurbs" for x in faces), meshes=sum(x["kind"] == "mesh" for x in faces),
                 max=all_d_max, rms=float(np.sqrt(sq_sum / max(n_pts, 1))),
                 edge_gap=max((x["edge_gap"] for x in fitted), default=0.0), tolerance=tolerance,
@@ -511,12 +518,24 @@ def export_3dm(path: str, V: np.ndarray, polys: List[List[int]], groups: List[st
 
 
 def report_line(rep: dict) -> str:
-    within = "within" if rep["within"] else "NOT all within"
     s = (f"NURBS .3dm: {rep['planes']} planar faces + {rep['nurbs']} NURBS surfaces (degree 3)"
-         + (f" + {rep['meshes']} mesh fallback(s)" if rep["meshes"] else "")
-         + f"; deviation from the mesh max {rep['max']:.3f} mm, RMS {rep['rms']:.3f} mm ({within} "
-           f"{rep['tolerance']:g} mm); faces are separate (edge gap up to {rep['edge_gap']:.3f} mm): "
-           f"stitch them in your CAD tool")
+         + (f" + {rep['meshes']} mesh fallback(s)" if rep["meshes"] else ""))
+    if rep["planes"] + rep["nurbs"] == 0:
+        # nothing was fitted: a deviation of 0.000 mm would read as a perfect fit
+        why = ""
+        if rep.get("notes"):
+            why = rep["notes"][0].split(": ", 1)[-1]
+        s += (f"; no surface could be fitted, every region was kept as a quad mesh"
+              + (f" ({why})" if why else "") + "; deviation n/a")
+        return s
+    within = "within" if rep["within"] else "NOT all within"
+    if "fitted_area" in rep:
+        s += f" ({rep['fitted_area'] * 100:.0f}% of the surface fitted)"
+    s += (f"; deviation of the fitted faces from the mesh max {rep['max']:.3f} mm, RMS {rep['rms']:.3f} mm "
+          f"({within} {rep['tolerance']:g} mm)")
+    if rep["meshes"]:
+        s += f"; mesh fallbacks are the quads themselves (no fit)"
+    s += (f"; faces are separate (edge gap up to {rep['edge_gap']:.3f} mm): stitch them in your CAD tool")
     return s
 
 

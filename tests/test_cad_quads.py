@@ -81,6 +81,7 @@ def test_export_meshes_writes_mm_quad_obj(tmp_path):
     assert "CAD quad OBJ (Fusion 360)" in info and "watertight" in info and "mm" in info
     assert stats["cad_quads"]["watertight"] and abs(stats["cad_quads"]["faces"] / 3000 - 1) <= 0.15
     tri = trimesh.load(paths["quad_obj"], force="mesh", process=True)
+    tri.merge_vertices(merge_tex=True, merge_norm=True)  # trimesh keeps one vertex copy per OBJ group
     assert tri.is_watertight
 
 
@@ -100,3 +101,11 @@ def test_lumpy_shape_both_ends(target):
     _, _, rep = cq.cad_quad_mesh(s, target)
     assert rep["watertight"] and rep["degenerate"] == 0 and rep["quad_ratio"] >= 0.95
     assert abs(rep["faces"] / target - 1) <= 0.15
+
+
+def test_report_says_when_the_target_was_clamped():
+    rep = dict(faces=100, target=100000, requested=150000, quad_ratio=1.0, triangles=0, watertight=True,
+               boundary_edges=0, nonmanifold_edges=0, extents=[1, 2, 3], features={})
+    assert "asked for 150,000" in cq.report_line(rep)
+    rep["requested"] = 100000
+    assert "asked for" not in cq.report_line(rep)

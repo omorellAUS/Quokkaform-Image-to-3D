@@ -490,9 +490,19 @@ def cad_quad_mesh(mesh: trimesh.Trimesh, target_quads: int = DEFAULT_QUADS, trie
     v = v - shift
     rep["shift"] = [float(x) for x in shift]
     rep["target"] = target
+    try:
+        rep["requested"] = int(round(float(target_quads)))
+    except (TypeError, ValueError):
+        rep["requested"] = None
     rep["extents"] = [float(x) for x in (hi - lo)]
     if not group_flat:  # patches from the creases alone are not exported as groups
         groups = None
+    if groups is not None and not os.environ.get("QF_NO_PATCH_SPLIT"):
+        # organic shapes: big / closed curved regions cut into patches (NURBS needs outlines)
+        try:
+            groups, feat["split"] = cf.split_curved_groups(v, polys, groups)
+        except Exception as e:  # never lose the export over the grouping
+            feat["split_error"] = str(e)
     rep["groups"] = groups
     if groups is not None:
         names = sorted(set(groups))
@@ -676,6 +686,9 @@ def report_line(rep: dict, scaled: bool = True) -> str:
     s = (f"CAD quad OBJ (Fusion 360): {rep['faces']:,} faces for {rep['target']:,} wanted, "
          f"{rep['quad_ratio'] * 100:.1f}% quads ({rep['triangles']} triangles), {state}, "
          f"{x:.1f} x {y:.1f} x {z:.1f} {unit}")
+    req = rep.get("requested")
+    if req is not None and req != rep["target"]:
+        s += f" (asked for {req:,}: the quad target is limited to {QUAD_MIN:,}-{QUAD_MAX:,})"
     feat = rep.get("features") or {}
     if feat.get("mode") == "feature":
         bits = []
@@ -686,6 +699,8 @@ def report_line(rep: dict, scaled: bool = True) -> str:
         s += "; " + (", ".join(bits) if bits else "feature-aligned")
     if feat.get("regions"):
         s += (f"; {feat['regions']} regions ({feat['flat']} flat, {feat['curved']} curved) as OBJ groups")
+        if feat.get("split"):
+            s += " (closed or holed curved areas cut into patches)"
     if feat.get("note"):
         s += f"; note: {feat['note']}"
     return s

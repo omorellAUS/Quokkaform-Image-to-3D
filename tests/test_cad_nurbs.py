@@ -135,3 +135,28 @@ def test_exporter_writes_obj_groups_preview_and_3dm(tmp_path):
         cad_options=dict(align=False, group_flat=False, nurbs=True))
     assert "cad_3dm" not in paths2 and "quad_groups_glb" not in paths2
     assert "NURBS .3dm not written" in info2
+
+
+def test_organic_closed_shape_is_cut_into_fitted_patches(tmp_path):
+    """Godzilla regression (1.0.0): a smooth closed shape was one curved region, so the
+    .3dm was a single mesh fallback reported as 'deviation 0.000 mm'."""
+    import trimesh
+    from app.backend import cad_quads as cq, cad_nurbs as cn
+
+    s = trimesh.creation.icosphere(4, radius=30)
+    s.vertices[:, 2] *= 1.6
+    v, polys, rep, src = cq.cad_quad_mesh(s, 4000, align=False, return_source=True)
+    assert rep["features"]["regions"] > 1 and rep["features"].get("split")
+    assert "one smooth closed surface" in rep["features"]["note"]
+    r = cn.export_3dm(str(tmp_path / "o.3dm"), v, polys, rep["groups"], src)
+    assert r["nurbs"] >= 1 and r["fitted_area"] > 0.5
+    assert "of the surface fitted" in cn.report_line(r)
+
+
+def test_report_without_any_fit_says_so():
+    from app.backend import cad_nurbs as cn
+
+    rep = dict(planes=0, nurbs=0, meshes=1, max=0.0, rms=0.0, edge_gap=0.0, tolerance=0.2, within=True,
+               notes=["curved_001: kept as mesh (0 outlines)"], fitted_area=0.0)
+    line = cn.report_line(rep)
+    assert "0.000" not in line and "deviation n/a" in line and "0 outlines" in line
