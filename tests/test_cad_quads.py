@@ -21,11 +21,15 @@ def messy_sphere(seed=0):
 
 
 def test_clamp_range():
-    assert (cq.QUAD_MIN, cq.QUAD_MAX) == (200, 20000) and cq.QUAD_PRESETS == (1000, 5000, 20000)
-    assert cq.check_quad_target(50) == 200 and cq.check_quad_target(10 ** 6) == 20000
+    assert (cq.QUAD_MIN, cq.QUAD_MAX) == (200, 100000)
+    assert cq.QUAD_PRESETS == (1000, 5000, 20000, 50000, 100000) and cq.DEFAULT_QUADS == 20000
+    assert cq.check_quad_target(50) == 200 and cq.check_quad_target(10 ** 6) == 100000
+    assert cq.check_quad_target(99999) == 99999
     assert cq.check_quad_target("1234.4") == 1234 and cq.check_quad_target(None) == cq.DEFAULT_QUADS
     assert ss.validate({"quad_faces": 5})["quad_faces"] == 200
-    assert ss.validate({"quad_faces": 99999})["quad_faces"] == 20000
+    assert ss.validate({"quad_faces": 99999})["quad_faces"] == 99999
+    assert ss.validate({"quad_faces": 250000})["quad_faces"] == 100000
+    assert ss.validate({})["quad_faces"] == 20000
 
 
 @pytest.mark.parametrize("target", [200, 1000, 5000, 20000])

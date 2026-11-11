@@ -883,8 +883,10 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                         )
                         quad_faces = gr.Slider(
                             QUAD_MIN, QUAD_MAX, value=DEFAULT_QUADS, step=1, label="Target quad count",
-                            info=f"{QUAD_MIN:,}-{QUAD_MAX:,} (type an exact value in the box). Fusion converts "
-                                 "1,000-5,000 quads comfortably; 20,000 keeps more detail but is slow to convert.",
+                            info=f"{QUAD_MIN:,}-{QUAD_MAX:,} (type an exact value in the box). More quads keep more "
+                                 "detail. Fusion converts up to ~5,000 quads to T-splines comfortably; 20,000-100,000 "
+                                 "is for detailed meshes (slow to convert). Above 30,000 the quads are even "
+                                 "(not feature-aligned).",
                         )
                         with gr.Row():
                             quad_presets = [gr.Button(f"{n:,}", size="sm", scale=0) for n in QUAD_PRESETS]
@@ -1080,7 +1082,7 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                     "setting. *Scale mode*: measure / turntable. *Size mm* + *Axis* (height, width, depth, longest) "
                     "for Measure object; *Turntable mm* (+ optional *Known height mm*, which then sets the scale and "
                     "the turntable is a cross-check). *Preset*: draft / standard / high. *Cleanup*: yes / no. "
-                    "*Quads*: CAD quad OBJ target 200-20,000 (0 = off). A row that cannot be read fails only "
+                    "*Quads*: CAD quad OBJ target 200-100,000 (0 = off). A row that cannot be read fails only "
                     "that job, with the reason."
                 )
                 batch_load = gr.Button("Load queue", size="sm")

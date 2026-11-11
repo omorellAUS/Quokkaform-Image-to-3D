@@ -110,7 +110,7 @@ SCHEMA: Dict[str, tuple] = {
     "texture_mode": (DEFAULT_TEXTURE_MODE, _choice(*TEXTURE_MODES)),
     "target_faces": (0, _num(0, 500000, True)),
     "export_quads": (False, _bool),
-    "quad_faces": (5000, _clamped(200, 20000)),    # CAD quad OBJ target, clamped
+    "quad_faces": (20000, _clamped(200, 100000)),  # CAD quad OBJ target, clamped
     "quad_align": (True, _bool),                   # quad edges on creases / sharp edges
     "quad_feature_angle": (30.0, _fclamped(5.0, 90.0)),   # degrees: dihedral above this = crease
     "quad_group_flat": (True, _bool),              # flat faces as OBJ groups (region growing)
