@@ -488,7 +488,8 @@ def cad_quad_mesh(mesh: trimesh.Trimesh, target_quads: int = DEFAULT_QUADS, trie
     if align or group_flat:
         try:
             if target > FEATURE_MAX_QUADS:
-                raise cf.FeatureError(f"feature-aligned quads are made up to {FEATURE_MAX_QUADS:,} quads")
+                raise cf.FeatureError(f"feature-aligned quads go up to {FEATURE_MAX_QUADS:,}, asked for {target:,}; "
+                                      f"set {FEATURE_MAX_QUADS:,} or fewer for edge-aligned quads")
             with _quiet_stdout():
                 v, polys, groups, info = cf.feature_remesh(mf, target, align, fa, group_flat, fl, adaptive)
             rep = analyse(v, polys)
