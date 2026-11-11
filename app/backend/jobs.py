@@ -100,6 +100,7 @@ def cad_options(s: dict) -> dict:
         nurbs=bool(s.get("cad_nurbs", False)),
         nurbs_tolerance=tol,
         nurbs_spacing=spacing,
+        sharpen=float(s.get("hard_surface_strength", 0.5)) if s.get("hard_surface") else 0.0,
     )
 
 

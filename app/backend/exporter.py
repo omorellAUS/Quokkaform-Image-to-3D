@@ -307,6 +307,20 @@ def export_meshes(
     # Z-up print mesh, decimated first (if asked) so the target size is
     # exact for the mesh that is actually written.
     zmesh = print_mesh(raw)
+    co_all = dict(cad_options or {})
+    sharp = float(co_all.get("sharpen") or 0.0)
+    sharp_line = None
+    if sharp > 0:
+        # Hard-surface option: flatter panels, crisp creases (sharpen.py), for STL/OBJ/PLY
+        # and the quads (the GLB keeps the textured TRELLIS mesh)
+        from .sharpen import sharpen, report_line as sharp_report
+
+        zmesh, sinfo = sharpen(zmesh, sharp)
+        sharp_line = sharp_report(sinfo)
+        if stats is not None:
+            stats["sharpen"] = {k: sinfo[k] for k in ("strength", "planes", "moved_max")}
+            stats["sharpen"].update(sharp_edges_before=sinfo["before"]["sharp_edges"],
+                                    sharp_edges_after=sinfo["after"]["sharp_edges"])
     zfull = zmesh
     target_faces = check_target_faces(target_faces)
     decimated = bool(target_faces) and 0 < int(target_faces) < len(zmesh.faces)
@@ -363,6 +377,8 @@ def export_meshes(
             # less simplified TRELLIS mesh (model.CAD_SIMPLIFY): more source detail for the
             # quads, moved, scaled and flattened like the print mesh
             qmesh = print_mesh(cad_src)
+            if sharp > 0:
+                qmesh, _ = sharpen(qmesh, sharp)
             if scaled:
                 qmesh.apply_scale(factor)
             place_on_plate(qmesh, up_axis=2)
@@ -442,6 +458,8 @@ def export_meshes(
     ]
     if quad_line:
         lines.append(quad_line)
+    if sharp_line:
+        lines.append(sharp_line)
     if flat_line:
         lines.append(flat_line)
     if scaled:

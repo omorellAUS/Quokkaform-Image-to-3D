@@ -119,6 +119,8 @@ SCHEMA: Dict[str, tuple] = {
     "cad_nurbs": (False, _bool),                   # NURBS / planar faces as .3dm (rhino3dm)
     "nurbs_tolerance": (0.2, _fclamped(0.01, 5.0)),       # mm, wanted max deviation of the fit
     "nurbs_spacing": (5.0, _fclamped(0.5, 50.0)),         # mm between NURBS control points (start)
+    "hard_surface": (False, _bool),                # sharpen.py: flat panels + crisp edges (STL/OBJ/PLY/quads)
+    "hard_surface_strength": (0.5, _fclamped(0.0, 1.0)),
     "render_video": (False, _bool),
     "video_seconds": (12, _num(4, 15, True)),
     "video_resolution": (512, _choice(256, 384, 512, 768, 1024)),

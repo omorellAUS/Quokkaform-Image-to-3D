@@ -163,6 +163,8 @@ def run_pipeline(
     cad_nurbs=False,
     nurbs_tolerance=0.2,
     nurbs_spacing=5,
+    hard_surface=False,
+    hard_surface_strength=0.5,
     progress=gr.Progress(),
 ):
     if batch.active() is not None:
@@ -184,7 +186,7 @@ def run_pipeline(
         video_resolution=int(video_resolution or 512), video_bg=video_bg or "#000000",
         video_mode=video_mode or "both", video_gif=bool(video_gif),
         **_cad_settings(quad_align, quad_feature_angle, quad_group_flat, quad_flat_angle, quad_adaptive,
-                        cad_nurbs, nurbs_tolerance, nurbs_spacing),
+                        cad_nurbs, nurbs_tolerance, nurbs_spacing, hard_surface, hard_surface_strength),
     )
     try:
         validate_settings(settings)
@@ -244,8 +246,11 @@ def run_pipeline(
     yield outputs(video, job.info())
 
 
-def _cad_settings(align, feature_angle, group_flat, flat_angle, adaptive, nurbs, tol, spacing) -> dict:
-    return dict(quad_align=bool(align), quad_feature_angle=float(feature_angle or 30),
+def _cad_settings(align, feature_angle, group_flat, flat_angle, adaptive, nurbs, tol, spacing,
+                  hard_surface=False, hard_surface_strength=0.5) -> dict:
+    return dict(hard_surface=bool(hard_surface), hard_surface_strength=float(
+                    0.5 if hard_surface_strength is None else hard_surface_strength),
+                quad_align=bool(align), quad_feature_angle=float(feature_angle or 30),
                 quad_group_flat=bool(group_flat), quad_flat_angle=float(flat_angle or 5),
                 quad_adaptive=bool(adaptive), cad_nurbs=bool(nurbs), nurbs_tolerance=float(tol or 0.2),
                 nurbs_spacing=float(spacing or 5))
@@ -340,7 +345,7 @@ def run_reexport(
     raw_path, target_size_mm, size_axis, target_faces, export_quads, quad_faces, flatten, cut_mm,
     run_folder=None, scale_mode="measure", turntable_mm=0, known_height_mm=0, scale_state=None,
     quad_align=True, quad_feature_angle=30, quad_group_flat=True, quad_flat_angle=5, quad_adaptive=True,
-    cad_nurbs=False, nurbs_tolerance=0.2, nurbs_spacing=5,
+    cad_nurbs=False, nurbs_tolerance=0.2, nurbs_spacing=5, hard_surface=False, hard_surface_strength=0.5,
     progress=gr.Progress(),
 ):
     """Regenerate every download from the last raw mesh, without TRELLIS.
@@ -365,7 +370,8 @@ def run_reexport(
             target_faces=int(target_faces or 0),
             quad_faces=int(quad_faces or 0) if export_quads else 0,
             cad_options=cad_options(_cad_settings(quad_align, quad_feature_angle, quad_group_flat, quad_flat_angle,
-                                                  quad_adaptive, cad_nurbs, nurbs_tolerance, nurbs_spacing)),
+                                                  quad_adaptive, cad_nurbs, nurbs_tolerance, nurbs_spacing,
+                                                  hard_surface, hard_surface_strength)),
             flatten=bool(flatten),
             cut_mm=float(cut_mm or 0),
             progress=lambda frac, desc: progress(frac, desc=desc),
@@ -1003,6 +1009,17 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                     with gr.Row():
                         flatten = gr.Checkbox(value=False, label="Flatten base")
                         cut_mm = gr.Number(value=1.0, minimum=0.1, label="Cut height (mm)")
+                    with gr.Row():
+                        hard_surface = gr.Checkbox(
+                            value=False, label="Hard-surface / sharp edges",
+                            info="For mechanical models (robots, parts): flattens wavy panels and restores "
+                                 "crisp edges (feature-preserving denoise + snapping to fitted planes) in "
+                                 "STL/OBJ/PLY and the CAD quads. Leave off for organic models.",
+                        )
+                        hard_surface_strength = gr.Slider(
+                            0.0, 1.0, value=0.5, step=0.05, label="Sharpen strength",
+                            info="Higher = flatter panels and sharper edges, moves the surface more.",
+                        )
                     gr.Markdown(
                         "Flatten base slices the bottom cut height off STL/OBJ/PLY and closes it with a flat face "
                         "at Z = 0 (size stays exact; the GLB is unchanged; flattened OBJ/PLY have no texture). Only "
@@ -1156,6 +1173,7 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
         "quad_align": quad_align, "quad_feature_angle": quad_feature_angle, "quad_group_flat": quad_group_flat,
         "quad_flat_angle": quad_flat_angle, "quad_adaptive": quad_adaptive, "cad_nurbs": cad_nurbs,
         "nurbs_tolerance": nurbs_tolerance, "nurbs_spacing": nurbs_spacing,
+        "hard_surface": hard_surface, "hard_surface_strength": hard_surface_strength,
     }
     SETTING_KEYS[:] = [k for k in settings_store.KEYS if k in setting_components]
     settings_inputs = [setting_components[k] for k in SETTING_KEYS]
@@ -1221,6 +1239,8 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
             cad_nurbs,
             nurbs_tolerance,
             nurbs_spacing,
+            hard_surface,
+            hard_surface_strength,
         ],
         outputs=[
             processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box,
@@ -1250,7 +1270,8 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
         fn=run_reexport,
         inputs=[raw_mesh, target_size_mm, size_axis, target_faces, export_quads, quad_faces, flatten, cut_mm,
                 run_folder, scale_mode, turntable_mm, known_height_mm, scale_state, quad_align, quad_feature_angle,
-                quad_group_flat, quad_flat_angle, quad_adaptive, cad_nurbs, nurbs_tolerance, nurbs_spacing],
+                quad_group_flat, quad_flat_angle, quad_adaptive, cad_nurbs, nurbs_tolerance, nurbs_spacing,
+                hard_surface, hard_surface_strength],
         outputs=[model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box, scale_md,
                  regions_md, regions_viewer, nurbs_file],
     )
