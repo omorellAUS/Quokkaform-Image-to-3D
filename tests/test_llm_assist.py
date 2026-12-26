@@ -515,3 +515,151 @@ def test_offline_cluttered_background_keeps_birefnet_lite():
     rec = llm_assist.analyze_offline([_dark_cluttered_image()], goal="balanced")
     assert rec.settings["bg_model"] == "birefnet-general-lite"
     assert any("Preview cutout" in t for t in rec.tips)
+
+# ---- v2.0.2-beta: dark-subject deep-pocket fix, explicit LLM "none", Ollama think=false ----
+
+def _toothless_image(bg=(235, 235, 235), body=(16, 16, 18)) -> Image.Image:
+    """Dark/black organic figurine: Toothless-style black silhouette with open wings on a light background."""
+    size = 512
+    im = Image.new("RGB", (size, size), bg)
+    d = ImageDraw.Draw(im)
+    s = size / 384
+    P = lambda pts: [(x * s, y * s) for x, y in pts]
+    d.polygon(P([(192, 150), (60, 90), (30, 150), (70, 140), (50, 200), (110, 175), (150, 215)]), fill=body)
+    d.polygon(P([(192, 150), (324, 90), (354, 150), (314, 140), (334, 200), (274, 175), (234, 215)]), fill=body)
+    d.ellipse([160 * s, 140 * s, 224 * s, 300 * s], fill=body)
+    d.ellipse([150 * s, 100 * s, 234 * s, 170 * s], fill=body)
+    d.polygon(P([(180, 300), (204, 300), (196, 360), (188, 360)]), fill=body)
+    d.polygon(P([(188, 350), (150, 340), (196, 372)]), fill=body)
+    d.polygon(P([(160, 110), (150, 70), (178, 100)]), fill=body)
+    d.polygon(P([(224, 110), (234, 70), (206, 100)]), fill=body)
+    # Green eyes: small bright details on an otherwise black body
+    d.ellipse([166 * s, 125 * s, 184 * s, 143 * s], fill=(120, 200, 90))
+    d.ellipse([200 * s, 125 * s, 218 * s, 143 * s], fill=(120, 200, 90))
+    return im
+
+
+def _impeller_photo(blades: int = 10) -> Image.Image:
+    """Impeller / turbine wheel: periodic bright blades with deep dark vane channels."""
+    y, x = np.mgrid[0:256, 0:256].astype(np.float32)
+    dx, dy = x - 128.0, y - 128.0
+    r = np.hypot(dx, dy)
+    theta = np.arctan2(dy, dx)
+    arr = np.full((256, 256, 3), 240.0, dtype=np.float32)
+    in_wheel = r <= 96.0
+    on_blade = in_wheel & (np.sin(blades * theta + 0.04 * r) > 0.25)
+    arr[in_wheel] = (18.0, 20.0, 24.0)
+    arr[on_blade | (r <= 26.0) | ((r >= 88.0) & (r <= 96.0))] = (185.0, 192.0, 202.0)
+    return Image.fromarray(arr.astype(np.uint8), mode="RGB")
+
+
+def _slotted_housing() -> Image.Image:
+    im = Image.new("RGB", (256, 256), (235, 235, 235))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle([40, 40, 216, 216], radius=12, fill=(110, 115, 125))
+    for i in range(6):
+        x0 = 58 + i * 26
+        d.rounded_rectangle([x0, 70, x0 + 12, 186], radius=5, fill=(20, 20, 22))
+    return im
+
+
+def test_dark_figurine_is_not_a_deep_pocket():
+    for im in (_toothless_image(), _toothless_image(body=(0, 0, 0)), _toothless_image(bg=(200, 200, 200))):
+        risk, reason = llm_assist.detect_deep_pocket_risk([im])
+        assert risk == "none", reason
+        rec = llm_assist.analyze_offline([im], goal="freeform_cad")
+        assert rec.deep_pocket_risk == "none"
+        md = llm_assist.format_recommendation_md(rec)
+        assert "MeshSolid" not in md and "impeller_param_fit.py" not in md
+        assert "Deep-Pocket" not in md
+
+
+def test_impellers_and_slotted_housings_still_high_with_meshsolid_routing():
+    for im in (_impeller_photo(), _impeller_photo(14), _slotted_housing()):
+        rec = llm_assist.analyze_offline([im], goal="freeform_cad")
+        assert rec.deep_pocket_risk == "high"
+        md = llm_assist.format_recommendation_md(rec)
+        assert "HIGH" in md and "518x518" in md and "GLB" in md
+        assert "MeshSolid" in md and "impeller_param_fit.py" in md and "impeller_blade_sweep.py" in md
+        warn = rec.metadata()["deep_pocket_warning"]
+        assert "518x518" in warn and "MeshSolid" in warn
+
+
+def test_moderate_organic_warning_omits_meshsolid_routing():
+    rec = llm_assist.Recommendation(
+        subject_type="organic",
+        summary="Smooth organic figurine with thin wing tips.",
+        tips=[],
+        settings={},
+        provider_used="offline",
+        deep_pocket_risk="moderate",
+        deep_pocket_reason="Thin wing tips may be lost.",
+    )
+    md = llm_assist.format_recommendation_md(rec)
+    assert "MODERATE" in md and "518x518" in md and "GLB" in md
+    assert "MeshSolid" not in md
+    assert "MeshSolid" not in rec.metadata()["deep_pocket_warning"]
+
+    rec.deep_pocket_reason = "Partial slots in a vented housing."
+    assert "MeshSolid" in llm_assist.format_recommendation_md(rec)
+
+
+def _ollama_reply(payload: dict) -> str:
+    return json.dumps(payload)
+
+
+def test_explicit_llm_none_is_not_overridden_by_offline_heuristic(monkeypatch):
+    impeller = _impeller_photo()
+    # Sanity: the offline heuristic alone flags this impeller as HIGH.
+    assert llm_assist.detect_deep_pocket_risk([impeller])[0] == "high"
+
+    explicit_none = {
+        "subject_type": "organic",
+        "deep_pocket_risk": "none",
+        "deep_pocket_reason": "",
+        "summary": "Solid organic subject with no deep enclosed pockets.",
+        "tips": [],
+        "settings": {"export_quads": True, "quad_faces": 16000},
+    }
+    sent = []
+
+    def fake_urlopen(req, timeout=60):
+        url = req.full_url
+        if url.endswith("/api/chat"):
+            sent.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHTTPResponse({"message": {"content": _ollama_reply(explicit_none)}})
+        if url.endswith("/api/ps"):
+            return _FakeHTTPResponse({"models": []})
+        if url.endswith("/api/generate"):
+            return _FakeHTTPResponse({"done": True})
+        raise AssertionError(url)
+
+    monkeypatch.setattr(llm_assist.runtime, "free_cuda", lambda: None)
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        rec = llm_assist.analyze_with_ollama([_toothless_image()], model="qwen3.5:9b [vision]", goal="freeform_cad")
+        assert rec.source == "ollama:qwen3.5:9b"
+        assert rec.deep_pocket_risk == "none"
+        md = llm_assist.format_recommendation_md(rec)
+        assert "Deep-Pocket" not in md and "MeshSolid" not in md
+
+        # Even on an impeller photo, an explicit valid "none" from the vision model is honoured.
+        rec2 = llm_assist.analyze_with_ollama([impeller], model="qwen3.5:9b", goal="freeform_cad")
+        assert rec2.deep_pocket_risk == "none"
+
+    assert sent and all(b["think"] is False and b["keep_alive"] == 0 for b in sent)
+    system_prompt = sent[0]["messages"][0]["content"]
+    assert "LOWER simplify" in system_prompt and "MORE faces" in system_prompt
+    assert "Quad Mesh to T-Splines" in system_prompt
+
+    # Omitted or invalid deep_pocket_risk: the offline safety net still runs.
+    omitted = dict(explicit_none)
+    omitted.pop("deep_pocket_risk")
+    rec3 = llm_assist.parse_recommendation_json(
+        json.dumps(omitted), provider_used="x", provider="ollama", model="qwen3.5:9b", fallback_images=[impeller]
+    )
+    assert rec3.deep_pocket_risk == "high"
+    invalid = dict(explicit_none, deep_pocket_risk="unknown")
+    rec4 = llm_assist.parse_recommendation_json(
+        json.dumps(invalid), provider_used="x", provider="ollama", model="qwen3.5:9b", fallback_images=[impeller]
+    )
+    assert rec4.deep_pocket_risk == "high"

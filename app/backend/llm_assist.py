@@ -122,13 +122,30 @@ MAX_VISION_DIM = 768
 DEFAULT_TIMEOUT_S = 60
 LOW_VRAM_GUARD_GB = 12.5
 
-DEEP_POCKET_GUIDANCE = (
+DEEP_POCKET_GUIDANCE_BASE = (
     "High risk of bridged vane channels or thin-feature loss in TRELLIS: "
     "(1) inspect the 518x518 cutout preview before generating, "
-    "(2) keep the untouched GLB as reference, and "
-    "(3) route impellers, brackets, and gears to MeshSolid "
+    "(2) keep the untouched GLB as reference"
+)
+DEEP_POCKET_MESHSOLID_ROUTING = (
+    ", and (3) route impellers, brackets, and gears to MeshSolid "
     "(impeller_param_fit.py, impeller_blade_sweep.py) rather than chasing quads from a photo."
 )
+# Full guidance (kept for backwards compatibility; includes the MeshSolid routing line).
+DEEP_POCKET_GUIDANCE = DEEP_POCKET_GUIDANCE_BASE + DEEP_POCKET_MESHSOLID_ROUTING
+
+# Mechanical pocketed parts for which MeshSolid routing is relevant.
+_MECHANICAL_POCKET_WORDS = ("impeller", "turbine", "vane", "gear", "bracket", "slot", "housing")
+
+
+def deep_pocket_guidance(risk: str, reason: str = "", subject_type: str = "", summary: str = "") -> str:
+    """Warning guidance text. The MeshSolid impeller/bracket/gear routing line is only included
+    when the risk is HIGH or the reason/subject names a mechanical pocketed part."""
+    text = f"{reason} {summary}".lower()
+    mechanical = any(wd in text for wd in _MECHANICAL_POCKET_WORDS)
+    if risk == "high" or mechanical:
+        return DEEP_POCKET_GUIDANCE_BASE + DEEP_POCKET_MESHSOLID_ROUTING
+    return DEEP_POCKET_GUIDANCE_BASE + "."
 
 # Known vision-capable Ollama model name patterns (excludes text-only qwen3:8b,
 # qwen3:14b, qwen2.5-coder:14b, etc.).
@@ -191,7 +208,9 @@ class Recommendation:
             "deep_pocket_reason": self.deep_pocket_reason,
         }
         if self.deep_pocket_risk in ("moderate", "high"):
-            out["deep_pocket_warning"] = DEEP_POCKET_GUIDANCE
+            out["deep_pocket_warning"] = deep_pocket_guidance(
+                self.deep_pocket_risk, self.deep_pocket_reason, self.subject_type, self.summary
+            )
         return out
 
     @classmethod
@@ -982,13 +1001,17 @@ def parse_recommendation_json(
     )
     tips = (tips + guard_notes)[:4]
 
-    dp_risk = str(data.get("deep_pocket_risk", "none")).strip().lower()
-    if dp_risk not in DEEP_POCKET_LEVELS:
+    raw_dp = data.get("deep_pocket_risk")
+    dp_risk = str(raw_dp).strip().lower() if raw_dp is not None else ""
+    dp_valid = "deep_pocket_risk" in data and dp_risk in DEEP_POCKET_LEVELS
+    if not dp_valid:
         dp_risk = "none"
     dp_reason = str(data.get("deep_pocket_reason") or "").strip()
 
-    # Safety net: also check offline deep-pocket detector if LLM said "none"
-    if dp_risk == "none" and fallback_images:
+    # Safety net: run the offline deep-pocket detector only when the LLM omitted
+    # deep_pocket_risk or returned an invalid value. An explicit, valid "none" from the
+    # vision model is honoured and never overwritten by the offline heuristic.
+    if not dp_valid and fallback_images:
         try:
             off_risk, off_reason = detect_deep_pocket_risk(_prepare_pil_images(fallback_images))
             if off_risk in ("moderate", "high"):
@@ -1015,11 +1038,56 @@ def parse_recommendation_json(
 
 # ---- Enclosed / Deep-Pocket & Thin-Feature detector ----
 
+def _split_alpha(im: Image.Image) -> Tuple[Image.Image, Optional[np.ndarray]]:
+    """Return an RGB image plus its alpha channel (uint8) when the image has real transparency."""
+    alpha = None
+    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        rgba = im.convert("RGBA")
+        a = np.asarray(rgba)[:, :, 3]
+        if np.any(a < 250):
+            alpha = a
+        rgb = Image.new("RGB", rgba.size, (255, 255, 255))
+        rgb.paste(rgba, mask=rgba.split()[3])
+        return rgb, alpha
+    if im.mode != "RGB":
+        im = im.convert("RGB")
+    return im, None
+
+
+def _enclosed_background_holes(bg_like: np.ndarray) -> np.ndarray:
+    """Background/transparent pixels that are completely surrounded by the foreground silhouette."""
+    from scipy import ndimage
+
+    lab, n = ndimage.label(bg_like)
+    if n == 0:
+        return np.zeros_like(bg_like, dtype=bool)
+    border_labels = set(
+        np.unique(np.concatenate([lab[0, :], lab[-1, :], lab[:, 0], lab[:, -1]])).tolist()
+    )
+    border_labels.discard(0)
+    holes = bg_like & ~np.isin(lab, list(border_labels))
+    if holes.any():
+        hl, hn = ndimage.label(holes)
+        sizes = np.atleast_1d(ndimage.sum(holes, hl, range(1, hn + 1)))
+        keep = [i + 1 for i, s in enumerate(sizes) if s >= 6]  # ignore speckle
+        holes = np.isin(hl, keep)
+    return holes
+
+
 def _detect_deep_pocket_single(im: Image.Image) -> Tuple[float, Dict[str, float]]:
-    """Heuristic score in [0, 1] for impellers, turbine wheels, slotted housings, gears, filigree."""
-    work = im.copy()
+    """Heuristic score in [0, 1] for impellers, turbine wheels, slotted housings, gears, filigree.
+
+    Interior pockets are *enclosed background/alpha holes* inside the foreground silhouette, never
+    dark subject pixels (a black figurine such as Toothless is solid, not pocketed). Periodic radial
+    slot/vane transitions are only counted between subject pixels and only when their contrast is
+    strong relative to the subject's own luminance spread.
+    """
+    from scipy import ndimage
+
+    rgb, alpha = _split_alpha(im)
+    work = rgb.copy()
     work.thumbnail((384, 384), Image.Resampling.BILINEAR)
-    arr = np.asarray(work.convert("RGB"), dtype=np.float32) / 255.0
+    arr = np.asarray(work, dtype=np.float32) / 255.0
     lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
     h, w = lum.shape
 
@@ -1037,8 +1105,17 @@ def _detect_deep_pocket_single(im: Image.Image) -> Tuple[float, Dict[str, float]
     )
     bg_rgb = np.median(border, axis=0)
     dist_bg = np.linalg.norm(arr - bg_rgb[None, None, :], axis=-1)
-    fg = dist_bg > 0.12
-    ys, xs = np.where(fg)
+    bg_like = dist_bg <= 0.12
+    if alpha is not None:
+        alpha_small = np.asarray(
+            Image.fromarray(alpha).resize((w, h), Image.Resampling.BILINEAR)
+        )
+        bg_like |= alpha_small < 128
+    fg = ~bg_like
+    holes = _enclosed_background_holes(bg_like)
+    subj = fg | holes  # the solid silhouette, including any enclosed holes
+
+    ys, xs = np.where(subj)
     if ys.size < 100:
         return 0.0, {"ring_transitions": 0.0, "pocket_frac": 0.0, "interior_edge_density": 0.0}
 
@@ -1047,7 +1124,12 @@ def _detect_deep_pocket_single(im: Image.Image) -> Tuple[float, Dict[str, float]
     cy, cx = 0.5 * (y0 + y1), 0.5 * (x0 + x1)
     rad = max(12.0, 0.45 * min(y1 - y0, x1 - x0))
 
-    # 1. Periodic radial slot / vane transitions along concentric rings
+    # Subject's own luminance spread: contrast must be strong relative to it.
+    subj_lum = lum[fg]
+    spread = float(np.percentile(subj_lum, 90) - np.percentile(subj_lum, 10)) if subj_lum.size else 0.0
+    contrast_thr = max(0.12, 0.30 * spread)
+
+    # 1. Periodic radial slot / vane transitions along concentric rings (subject pixels only)
     thetas = np.linspace(0.0, 2.0 * np.pi, 180, endpoint=False)
     ring_counts: List[int] = []
     for frac in (0.38, 0.52, 0.66, 0.78):
@@ -1055,46 +1137,62 @@ def _detect_deep_pocket_single(im: Image.Image) -> Tuple[float, Dict[str, float]
         ry = np.clip(np.round(cy + rr * np.sin(thetas)).astype(int), 0, h - 1)
         rx = np.clip(np.round(cx + rr * np.cos(thetas)).astype(int), 0, w - 1)
         profile = lum[ry, rx]
-        p_std = float(np.std(profile))
-        if p_std > 0.08:
-            mid = float(np.mean(profile))
-            hi = profile > (mid + 0.35 * p_std)
-            lo = profile < (mid - 0.35 * p_std)
-            # Count alternating high/low state switches around the circle
-            state = 0
-            switches = 0
-            for a, b in zip(hi, lo):
-                ns = 1 if a else (-1 if b else state)
-                if state != 0 and ns != state:
-                    switches += 1
-                state = ns
-            ring_counts.append(switches)
-        else:
+        on_subj = subj[ry, rx]
+        vals = profile[on_subj]
+        if vals.size < 20:
             ring_counts.append(0)
+            continue
+        p_std = float(np.std(vals))
+        if p_std <= 0.06:
+            ring_counts.append(0)
+            continue
+        mid = float(np.mean(vals))
+        hi = vals > (mid + 0.35 * p_std)
+        lo = vals < (mid - 0.35 * p_std)
+        if not hi.any() or not lo.any() or float(np.median(vals[hi]) - np.median(vals[lo])) < contrast_thr:
+            ring_counts.append(0)
+            continue
+        # Count alternating high/low state switches around the circle, ignoring exterior
+        # background gaps (e.g. between a figurine's open wings), which are not slots.
+        state = 0
+        switches = 0
+        hi_full = profile > (mid + 0.35 * p_std)
+        lo_full = profile < (mid - 0.35 * p_std)
+        for p, s_on, a, b in zip(profile, on_subj, hi_full, lo_full):
+            if not s_on:
+                continue
+            ns = 1 if a else (-1 if b else state)
+            if state != 0 and ns != state:
+                switches += 1
+            state = ns
+        ring_counts.append(switches)
     max_ring_switches = float(max(ring_counts)) if ring_counts else 0.0
 
-    # 2. Interior dark pockets / holes inside the bounding ellipse of the subject
     yy, xx = np.mgrid[0:h, 0:w]
     ell = (((yy - cy) / max(1.0, 0.48 * (y1 - y0))) ** 2 + ((xx - cx) / max(1.0, 0.48 * (x1 - x0))) ** 2) <= 1.0
     ell_count = max(1, int(np.sum(ell)))
-    # Pockets = dark crevices or backdrop-coloured enclosed holes inside the subject ellipse
-    dark_or_hole = ell & ((lum < 0.22) | (~fg))
-    pocket_frac = float(np.sum(dark_or_hole)) / ell_count
 
-    # 3. High interior edge density inside the subject ellipse
+    # 2. Interior pockets = enclosed background/alpha holes (not dark solid subject pixels)
+    pocket_frac = float(np.sum(holes & ell)) / ell_count
+
+    # 3. Interior edge density inside the subject, excluding silhouette edges against exterior background
     gx = np.abs(np.diff(lum, axis=1, prepend=lum[:, :1]))
     gy = np.abs(np.diff(lum, axis=0, prepend=lum[:1, :]))
     edge = np.hypot(gx, gy) > 0.08
-    interior_edge_density = float(np.sum(edge & ell)) / ell_count
+    exterior_bg = bg_like & ~holes
+    near_exterior = ndimage.binary_dilation(exterior_bg, iterations=2)
+    interior_edge_density = float(np.sum(edge & ell & subj & ~near_exterior)) / ell_count
 
-    # Score: periodic radial slots (impellers/gears) or dense interior pockets + edges (slotted housings/filigree)
     ring_score = min(1.0, max(0.0, (max_ring_switches - 6.0) / 10.0))
-    pocket_score = min(1.0, max(0.0, (pocket_frac - 0.14) / 0.28))
+    pocket_score = min(1.0, max(0.0, (pocket_frac - 0.015) / 0.08))
     edge_score = min(1.0, max(0.0, (interior_edge_density - 0.08) / 0.18))
 
     score = max(
+        # Dense periodic radial slots/vanes with strong contrast are high risk on their own.
+        ring_score,
         0.55 * ring_score + 0.25 * edge_score + 0.20 * pocket_score,
-        0.55 * pocket_score + 0.45 * edge_score if (pocket_frac > 0.18 and interior_edge_density > 0.10) else 0.0,
+        pocket_score,
+        0.55 * pocket_score + 0.45 * edge_score if (pocket_frac > 0.03 and interior_edge_density > 0.10) else 0.0,
     )
     return float(min(1.0, score)), {
         "ring_transitions": max_ring_switches,
@@ -1325,7 +1423,16 @@ def _build_prompts(goal: str, num_images: int) -> Tuple[str, str]:
         "Inspect the uploaded photo(s) and return ONLY a single valid JSON object (no prose outside JSON).\n"
         "Also check for enclosed/deep-pocket and thin-feature risk: flag impellers, turbine wheels, "
         "slotted housings, gears/brackets, and fine filigree as deep_pocket_risk='high' (or 'moderate' "
-        "for partial recesses) because TRELLIS can bridge narrow vane channels.\n\n"
+        "for partial recesses) because TRELLIS can bridge narrow vane channels. "
+        "A dark or black solid subject (e.g. a black figurine) is not a pocket: only flag "
+        "deep_pocket_risk when there are real enclosed holes, slots, vanes, or thin features.\n"
+        "simplify is the fraction of faces TRELLIS removes (0.50-0.98): a LOWER simplify "
+        "(e.g. 0.75-0.85) keeps MORE faces and detail, while a higher simplify (e.g. 0.95) "
+        "produces a lighter mesh.\n"
+        "Tips must be accurate for the workflow. For Freeform CAD editing in Fusion 360, the user "
+        "imports the Quad OBJ via Create Form > Utilities > Convert > Quad Mesh to T-Splines. "
+        "Do not invent tools such as 'Quad Align' and do not recommend raw 'Mesh to B-Rep' "
+        "conversion of triangle meshes.\n\n"
         "Allowed JSON schema:\n"
         "{\n"
         '  "subject_type": "mechanical" | "organic" | "mixed",\n'
@@ -1546,6 +1653,9 @@ def analyze_with_ollama(
         "model": clean_model,
         "stream": False,
         "keep_alive": 0,
+        # Disable hidden "thinking" tokens on Qwen 3 / 3.5 (and other thinking models) so the
+        # vision scan returns structured JSON in a few seconds instead of stalling.
+        "think": False,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt, "images": b64_images},
@@ -1851,7 +1961,9 @@ def format_recommendation_md(rec: Recommendation, applied: bool = False) -> str:
                 "",
                 f"⚠️ **Enclosed / Deep-Pocket & Thin-Feature Risk ({badge}):** "
                 + (f"{rec.deep_pocket_reason} " if rec.deep_pocket_reason else "")
-                + DEEP_POCKET_GUIDANCE,
+                + deep_pocket_guidance(
+                    rec.deep_pocket_risk, rec.deep_pocket_reason, rec.subject_type, rec.summary
+                ),
             ]
         )
     lines.extend(
