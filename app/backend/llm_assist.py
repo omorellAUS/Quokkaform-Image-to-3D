@@ -1,43 +1,53 @@
 """
 AI Settings Assistant (LLM) for QuokkaForm.
 
-Scans uploaded photo(s) and recommends Image-to-3D settings with a plain-English
-explanation and practical tips. Supports six providers with zero extra pip
-dependencies (Python stdlib + PIL + NumPy):
+Strictly advisory, schema-clamped settings assistant that scans uploaded
+photo(s) and recommends Image-to-3D settings with a plain-English explanation,
+deep-pocket/thin-feature risk warning, and practical tips.
 
-- offline: Fast built-in local image analysis (0 extra VRAM, works out of the box)
-- ollama:  Local Ollama vision model (sends keep_alive=0 to free VRAM before TRELLIS)
+Supports six providers with zero extra pip dependencies (stdlib + PIL + NumPy):
+- offline: Built-in local image analysis (0 extra VRAM, works out of the box)
+- ollama:  Local Ollama vision model (deterministic keep_alive=0 + /api/ps unload)
 - grok:    xAI Grok API (OpenAI-compatible vision)
 - openai:  OpenAI ChatGPT API
 - claude:  Anthropic Claude Messages API
 - gemini:  Google Gemini generateContent API
 
-Assistant configuration (including per-provider API keys) is stored locally in
-QuokkaForm's settings.json (%APPDATA%\\QuokkaForm\\settings.json on Windows,
-~/.quokkaform/settings.json on POSIX, or $IMG3D_CONFIG_DIR/settings.json).
-API keys are never logged, printed, or included in formatted output.
+Security & VRAM hygiene:
+- On Windows, API keys are stored in Windows Credential Manager via stdlib
+  ctypes (advapi32.dll CredWriteW / CredReadW / CredDeleteW) and never written
+  in plaintext to settings.json.
+- On non-Windows (or if Credential Manager is unavailable), plaintext JSON
+  storage requires explicit opt-in (allow_plaintext_key_fallback=True).
+- redact_secrets() strips raw API keys and tokens from logs, errors, settings
+  dumps, and History snapshots.
 """
 
 from __future__ import annotations
 
 import base64
+import ctypes
+import gc
 import io
 import json
 import os
 import re
+import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 from PIL import Image
 
-from . import settings_store
+from . import runtime, settings_store
 from .background import BG_MODELS, DEFAULT_BG_MODEL
-from .cad_quads import QUAD_MAX, QUAD_MIN
+from .cad_quads import FEATURE_MAX_QUADS, QUAD_MAX, QUAD_MIN
+from .texturing import DEFAULT_TEXTURE_MODE, TEXTURE_MODES
 
 # ---- Providers & workflow goals ----
 
@@ -63,7 +73,7 @@ DEFAULT_MODELS: Dict[str, str] = {
 }
 
 GOALS: Dict[str, str] = {
-    "freeform_cad": "Freeform CAD edit (SolidCraft / Fusion 360)",
+    "freeform_cad": "Freeform CAD edit (Fusion 360; SolidCraft best-effort)",
     "print_3d": "3D Print (high detail)",
     "balanced": "Balanced (general)",
 }
@@ -71,8 +81,11 @@ GOAL_CHOICES: List[Tuple[str, str]] = [(label, key) for key, label in GOALS.item
 DEFAULT_GOAL = "freeform_cad"
 
 SUBJECT_TYPES = ("mechanical", "organic", "mixed")
+DEEP_POCKET_LEVELS = ("none", "moderate", "high")
 
-# Exact UI control keys in app/main.py that the assistant can recommend and apply.
+# Strict allowlist of real UI control keys in app/main.py that the assistant may
+# recommend and apply. LLM output can NEVER trigger re-exports, batch overrides,
+# or arbitrary file paths.
 APPLY_KEYS: Tuple[str, ...] = (
     "hard_surface",
     "hard_surface_strength",
@@ -89,16 +102,39 @@ APPLY_KEYS: Tuple[str, ...] = (
     "cleanup",
     "cleanup_shadows",
     "cleanup_color",
+    "texture_mode",
     "multi_image_mode",
 )
+ALLOWED_SETTING_KEYS = frozenset(APPLY_KEYS)
 
-# Max images and image dimension sent to vision LLMs.
+# Accepted aliases from LLM JSON -> canonical app/main.py control key.
+_SETTING_ALIASES: Dict[str, str] = {
+    "quad_target": "quad_faces",
+    "target_quads": "quad_faces",
+    "feature_align": "quad_align",
+    "align_quads": "quad_align",
+    "cad_align": "quad_align",
+    "texture_bake": "texture_mode",
+    "stage1_steps": "ss_steps",
+    "stage2_steps": "slat_steps",
+    "multi_mode": "multi_image_mode",
+}
+
 MAX_VISION_IMAGES = 4
 MAX_VISION_DIM = 768
 DEFAULT_TIMEOUT_S = 60
+LOW_VRAM_GUARD_GB = 12.5
 
-# Known vision-capable Ollama model name patterns (carefully excludes text-only
-# qwen3:8b, qwen3:14b, qwen2.5-coder:14b, etc.).
+DEEP_POCKET_GUIDANCE = (
+    "High risk of bridged vane channels or thin-feature loss in TRELLIS: "
+    "(1) inspect the 518x518 cutout preview before generating, "
+    "(2) keep the untouched GLB as reference, and "
+    "(3) route impellers, brackets, and gears to MeshSolid "
+    "(impeller_param_fit.py, impeller_blade_sweep.py) rather than chasing quads from a photo."
+)
+
+# Known vision-capable Ollama model name patterns (excludes text-only qwen3:8b,
+# qwen3:14b, qwen2.5-coder:14b, etc.).
 _VISION_NAME_PATTERNS: Tuple[re.Pattern, ...] = (
     re.compile(r"(?:^|[/:_-])qwen3\.5(?:$|[/:_.-])", re.IGNORECASE),
     re.compile(r"(?:^|[/:_-])qwen2(?:\.5)?-?vl(?:$|[/:_.-])", re.IGNORECASE),
@@ -118,6 +154,14 @@ _VISION_NAME_PATTERNS: Tuple[re.Pattern, ...] = (
 
 _LABEL_SUFFIX_RE = re.compile(r"\s+\[(?:vision|text-only)\]\s*$", re.IGNORECASE)
 
+# Session-only in-memory API keys (used when Credential Manager is unavailable
+# and allow_plaintext_key_fallback is False).
+_SESSION_API_KEYS: Dict[str, str] = {}
+
+# Tracks the last Ollama scan so prepare_vram_for_trellis() can enforce a
+# deterministic unload before TRELLIS allocates GPU memory.
+_LAST_OLLAMA_SESSION: Dict[str, Any] = {"used": False, "base_url": DEFAULT_OLLAMA_URL, "model": "", "unloaded": None}
+
 
 @dataclass
 class Recommendation:
@@ -127,9 +171,31 @@ class Recommendation:
     settings: Dict[str, Any]
     provider_used: str
     goal: str = DEFAULT_GOAL
+    source: str = "offline_rules"
+    provider: str = "offline"
+    model: str = ""
+    vram_unloaded: Optional[bool] = None
+    deep_pocket_risk: str = "none"
+    deep_pocket_reason: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+    def metadata(self) -> Dict[str, Any]:
+        """Structured provenance dict for run metadata and History snapshots."""
+        out: Dict[str, Any] = {
+            "source": self.source,
+            "provider": self.provider,
+            "model": self.model,
+            "vram_unloaded": self.vram_unloaded,
+            "goal": self.goal,
+            "subject_type": self.subject_type,
+            "deep_pocket_risk": self.deep_pocket_risk,
+            "deep_pocket_reason": self.deep_pocket_reason,
+        }
+        if self.deep_pocket_risk in ("moderate", "high"):
+            out["deep_pocket_warning"] = DEEP_POCKET_GUIDANCE
+        return out
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Recommendation":
@@ -140,10 +206,225 @@ class Recommendation:
             settings=dict(data.get("settings") or {}),
             provider_used=str(data.get("provider_used", PROVIDERS["offline"])),
             goal=str(data.get("goal", DEFAULT_GOAL)),
+            source=str(data.get("source", "offline_rules")),
+            provider=str(data.get("provider", "offline")),
+            model=str(data.get("model", "")),
+            vram_unloaded=data.get("vram_unloaded"),
+            deep_pocket_risk=str(data.get("deep_pocket_risk", "none")),
+            deep_pocket_reason=str(data.get("deep_pocket_reason", "")),
         )
 
 
-# ---- Config persistence (stored alongside settings in settings.json) ----
+# ---- Secret redaction ----
+
+_SECRET_PATTERNS: Tuple[re.Pattern, ...] = (
+    re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"\bxai-[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"\bAIza[A-Za-z0-9_-]{12,}\b"),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._-]{8,}\b", re.IGNORECASE),
+)
+_SECRET_DICT_KEYS = frozenset(
+    {"api_key", "api_keys", "apikey", "token", "access_token", "secret", "password", "authorization", "x-api-key", "x-goog-api-key"}
+)
+
+
+def _known_secret_values(extra: Iterable[str] = ()) -> List[str]:
+    vals = set()
+    for v in _SESSION_API_KEYS.values():
+        if isinstance(v, str) and len(v.strip()) >= 6:
+            vals.add(v.strip())
+    for v in extra or ():
+        if isinstance(v, str) and len(v.strip()) >= 6:
+            vals.add(v.strip())
+    # Also check settings.json plaintext keys if present (without recursing)
+    try:
+        p = settings_store.settings_path()
+        if p.is_file():
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            llm = raw.get("llm_assist") if isinstance(raw, dict) else None
+            keys = llm.get("api_keys") if isinstance(llm, dict) else None
+            if isinstance(keys, dict):
+                for v in keys.values():
+                    if isinstance(v, str) and len(v.strip()) >= 6:
+                        vals.add(v.strip())
+    except Exception:
+        pass
+    return sorted(vals, key=len, reverse=True)
+
+
+def redact_secrets(obj: Any, extra_secrets: Iterable[str] = ()) -> Any:
+    """Recursively redact API keys and tokens from strings, dicts, and lists."""
+    known = _known_secret_values(extra_secrets)
+
+    def _clean_str(s: str) -> str:
+        out = s
+        for secret in known:
+            if secret in out:
+                out = out.replace(secret, "[REDACTED]")
+        for pat in _SECRET_PATTERNS:
+            out = pat.sub("[REDACTED]", out)
+        return out
+
+    def _walk(x: Any) -> Any:
+        if isinstance(x, str):
+            return _clean_str(x)
+        if isinstance(x, dict):
+            res = {}
+            for k, v in x.items():
+                kl = str(k).strip().lower()
+                if kl in _SECRET_DICT_KEYS:
+                    if isinstance(v, dict):
+                        res[k] = {sub_k: ("[REDACTED]" if sub_v else "") for sub_k, sub_v in v.items()}
+                    else:
+                        res[k] = "[REDACTED]" if v else ""
+                else:
+                    res[k] = _walk(v)
+            return res
+        if isinstance(x, list):
+            return [_walk(i) for i in x]
+        if isinstance(x, tuple):
+            return tuple(_walk(i) for i in x)
+        return x
+
+    return _walk(obj)
+
+
+# ---- Windows Credential Manager (stdlib ctypes advapi32.dll) ----
+
+_CRED_TYPE_GENERIC = 1
+_CRED_PERSIST_LOCAL_MACHINE = 2
+_CRED_PREFIX = "QuokkaForm/llm_assist/"
+
+
+def _cred_target(provider: str) -> str:
+    return f"{_CRED_PREFIX}{provider}"
+
+
+def _win_advapi32():
+    """Return ctypes.windll.advapi32 on Windows, else None (mockable in tests)."""
+    if not sys.platform.startswith("win"):
+        return None
+    try:
+        return ctypes.windll.advapi32
+    except Exception:
+        return None
+
+
+class _WinCredBackend:
+    """Windows Credential Manager backend via stdlib ctypes (zero pip deps)."""
+
+    def available(self) -> bool:
+        return _win_advapi32() is not None
+
+    def write(self, target: str, secret: str) -> bool:
+        adv = _win_advapi32()
+        if adv is None:
+            return False
+        try:
+            blob = secret.encode("utf-16-le")
+            buf = ctypes.create_string_buffer(blob, len(blob))
+
+            class _CREDENTIALW(ctypes.Structure):
+                _fields_ = [
+                    ("Flags", ctypes.c_uint32),
+                    ("Type", ctypes.c_uint32),
+                    ("TargetName", ctypes.c_wchar_p),
+                    ("Comment", ctypes.c_wchar_p),
+                    ("LastWritten", ctypes.c_uint64),
+                    ("CredentialBlobSize", ctypes.c_uint32),
+                    ("CredentialBlob", ctypes.c_void_p),
+                    ("Persist", ctypes.c_uint32),
+                    ("AttributeCount", ctypes.c_uint32),
+                    ("Attributes", ctypes.c_void_p),
+                    ("TargetAlias", ctypes.c_wchar_p),
+                    ("UserName", ctypes.c_wchar_p),
+                ]
+
+            cred = _CREDENTIALW(
+                Flags=0,
+                Type=_CRED_TYPE_GENERIC,
+                TargetName=target,
+                Comment="QuokkaForm AI Settings Assistant API key",
+                LastWritten=0,
+                CredentialBlobSize=len(blob),
+                CredentialBlob=ctypes.cast(buf, ctypes.c_void_p),
+                Persist=_CRED_PERSIST_LOCAL_MACHINE,
+                AttributeCount=0,
+                Attributes=None,
+                TargetAlias=None,
+                UserName="QuokkaForm",
+            )
+            return bool(adv.CredWriteW(ctypes.byref(cred), 0))
+        except Exception:
+            return False
+
+    def read(self, target: str) -> Optional[str]:
+        adv = _win_advapi32()
+        if adv is None:
+            return None
+        try:
+            class _CREDENTIALW(ctypes.Structure):
+                _fields_ = [
+                    ("Flags", ctypes.c_uint32),
+                    ("Type", ctypes.c_uint32),
+                    ("TargetName", ctypes.c_wchar_p),
+                    ("Comment", ctypes.c_wchar_p),
+                    ("LastWritten", ctypes.c_uint64),
+                    ("CredentialBlobSize", ctypes.c_uint32),
+                    ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+                    ("Persist", ctypes.c_uint32),
+                    ("AttributeCount", ctypes.c_uint32),
+                    ("Attributes", ctypes.c_void_p),
+                    ("TargetAlias", ctypes.c_wchar_p),
+                    ("UserName", ctypes.c_wchar_p),
+                ]
+
+            pcred = ctypes.POINTER(_CREDENTIALW)()
+            if not adv.CredReadW(ctypes.c_wchar_p(target), _CRED_TYPE_GENERIC, 0, ctypes.byref(pcred)):
+                return None
+            try:
+                size = int(pcred.contents.CredentialBlobSize)
+                if size <= 0 or not pcred.contents.CredentialBlob:
+                    return ""
+                raw = bytes(pcred.contents.CredentialBlob[:size])
+                return raw.decode("utf-16-le", errors="ignore")
+            finally:
+                adv.CredFree(pcred)
+        except Exception:
+            return None
+
+    def delete(self, target: str) -> bool:
+        adv = _win_advapi32()
+        if adv is None:
+            return False
+        try:
+            return bool(adv.CredDeleteW(ctypes.c_wchar_p(target), _CRED_TYPE_GENERIC, 0))
+        except Exception:
+            return False
+
+
+_CRED_BACKEND = _WinCredBackend()
+
+
+def cred_available() -> bool:
+    return _CRED_BACKEND.available()
+
+
+def cred_write(provider: str, secret: str) -> bool:
+    if not secret:
+        return cred_delete(provider)
+    return _CRED_BACKEND.write(_cred_target(provider), secret)
+
+
+def cred_read(provider: str) -> Optional[str]:
+    return _CRED_BACKEND.read(_cred_target(provider))
+
+
+def cred_delete(provider: str) -> bool:
+    return _CRED_BACKEND.delete(_cred_target(provider))
+
+
+# ---- Config persistence ----
 
 def default_config() -> Dict[str, Any]:
     return {
@@ -151,6 +432,8 @@ def default_config() -> Dict[str, Any]:
         "ollama_url": DEFAULT_OLLAMA_URL,
         "models": dict(DEFAULT_MODELS),
         "api_keys": {p: "" for p in CLOUD_PROVIDERS},
+        "allow_plaintext_key_fallback": False,
+        "key_storage": "windows_credential_manager" if cred_available() else "session_only",
     }
 
 
@@ -170,6 +453,8 @@ def _sanitize_config(raw: Any) -> Dict[str, Any]:
             val = models.get(p)
             if isinstance(val, str) and val.strip():
                 cfg["models"][p] = strip_model_label(val)
+    if isinstance(raw.get("allow_plaintext_key_fallback"), bool):
+        cfg["allow_plaintext_key_fallback"] = raw["allow_plaintext_key_fallback"]
     api_keys = raw.get("api_keys")
     if isinstance(api_keys, dict):
         for p in CLOUD_PROVIDERS:
@@ -180,26 +465,100 @@ def _sanitize_config(raw: Any) -> Dict[str, Any]:
 
 
 def load_config() -> Dict[str, Any]:
-    """Load saved AI assistant config from QuokkaForm's settings.json."""
+    """Load saved AI assistant config (merging Windows Credential Manager + session keys)."""
     p = settings_store.settings_path()
-    if not p.is_file():
-        return default_config()
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return default_config()
-    except (OSError, ValueError):
-        return default_config()
-    return _sanitize_config(data.get("llm_assist"))
+    cfg = default_config()
+    if p.is_file():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                cfg = _sanitize_config(data.get("llm_assist"))
+        except (OSError, ValueError):
+            cfg = default_config()
+
+    # Load keys from Windows Credential Manager when available, else session cache / opt-in JSON
+    if cred_available():
+        cfg["key_storage"] = "windows_credential_manager"
+        for prov in CLOUD_PROVIDERS:
+            val = cred_read(prov)
+            if val is not None:
+                cfg["api_keys"][prov] = val.strip()
+    else:
+        cfg["key_storage"] = "plaintext_json" if cfg["allow_plaintext_key_fallback"] else "session_only"
+        for prov in CLOUD_PROVIDERS:
+            if _SESSION_API_KEYS.get(prov):
+                cfg["api_keys"][prov] = _SESSION_API_KEYS[prov]
+    return cfg
 
 
-def save_config(config: Dict[str, Any]) -> Optional[str]:
-    """Save AI assistant config into QuokkaForm's settings.json atomically.
+def save_config(config: Dict[str, Any]) -> Tuple[Optional[str], str]:
+    """Save AI assistant config atomically.
 
-    Preserves existing generation/export settings in settings.json and never
-    logs API keys. Returns the path string on success, or None on I/O error.
+    - On Windows (Credential Manager available): API keys go to Credential Manager
+      and are NEVER written in plaintext to settings.json.
+    - Otherwise: API keys are written to settings.json ONLY when
+      allow_plaintext_key_fallback=True; if False, keys stay in memory for the
+      current session only.
+
+    Returns (path_or_None, storage_note).
     """
     clean = _sanitize_config(config)
+    keys_to_store = dict(clean["api_keys"])
+
+    # Update session cache so current session always works
+    for prov in CLOUD_PROVIDERS:
+        if keys_to_store.get(prov):
+            _SESSION_API_KEYS[prov] = keys_to_store[prov]
+        else:
+            _SESSION_API_KEYS.pop(prov, None)
+
+    json_block = {
+        "provider": clean["provider"],
+        "ollama_url": clean["ollama_url"],
+        "models": dict(clean["models"]),
+        "allow_plaintext_key_fallback": bool(clean["allow_plaintext_key_fallback"]),
+    }
+
+    has_any_key = any(bool(v) for v in keys_to_store.values())
+    storage_note = ""
+    if cred_available():
+        ok_all = True
+        for prov in CLOUD_PROVIDERS:
+            if keys_to_store.get(prov):
+                ok_all = cred_write(prov, keys_to_store[prov]) and ok_all
+            else:
+                cred_delete(prov)
+        if ok_all:
+            json_block["key_storage"] = "windows_credential_manager"
+            storage_note = "API keys stored in Windows Credential Manager."
+        elif clean["allow_plaintext_key_fallback"]:
+            json_block["api_keys"] = keys_to_store
+            json_block["key_storage"] = "plaintext_json"
+            storage_note = "Credential Manager unavailable; saved keys to settings.json (opt-in plaintext fallback)."
+        else:
+            json_block["key_storage"] = "session_only"
+            storage_note = (
+                "Credential Manager unavailable; API key kept for this session only "
+                "(tick plaintext fallback opt-in to save to settings.json)."
+            )
+    else:
+        if clean["allow_plaintext_key_fallback"]:
+            json_block["api_keys"] = keys_to_store
+            json_block["key_storage"] = "plaintext_json"
+            storage_note = (
+                "API keys saved to settings.json (opt-in plaintext fallback)."
+                if has_any_key
+                else "Assistant settings saved."
+            )
+        else:
+            json_block["key_storage"] = "session_only"
+            storage_note = (
+                "API key kept in memory for this session only (not written to settings.json; "
+                "tick plaintext fallback opt-in if you want it saved on disk)."
+                if has_any_key
+                else "Assistant settings saved."
+            )
+
     p = settings_store.settings_path()
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -214,7 +573,7 @@ def save_config(config: Dict[str, Any]) -> Optional[str]:
         payload: Dict[str, Any] = {
             "version": existing.get("version", settings_store.VERSION),
             "settings": existing.get("settings", dict(settings_store.DEFAULTS)),
-            "llm_assist": clean,
+            "llm_assist": json_block,
         }
         fd, tmp = tempfile.mkstemp(prefix="settings_", suffix=".tmp", dir=p.parent)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -225,8 +584,8 @@ def save_config(config: Dict[str, Any]) -> Optional[str]:
             pass
         os.replace(tmp, p)
     except OSError:
-        return None
-    return str(p)
+        return None, "Could not write settings.json."
+    return str(p), storage_note
 
 
 def strip_model_label(model_text: str) -> str:
@@ -234,6 +593,20 @@ def strip_model_label(model_text: str) -> str:
     if not isinstance(model_text, str):
         return ""
     return _LABEL_SUFFIX_RE.sub("", model_text).strip()
+
+
+# ---- GPU VRAM detection ----
+
+def detect_gpu_vram_gb() -> float:
+    """Detected GPU total VRAM in GiB, or conservative 12.0 GiB default when unknown."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return float(torch.cuda.get_device_properties(0).total_memory) / (1024 ** 3)
+    except Exception:
+        pass
+    return 12.0
 
 
 # ---- Image preparation ----
@@ -260,7 +633,6 @@ def _prepare_pil_images(images: Sequence[Any], max_images: int = MAX_VISION_IMAG
 
 
 def encode_image_jpeg_b64(im: Image.Image, max_dim: int = MAX_VISION_DIM, quality: int = 85) -> str:
-    """Resize PIL image to fit within max_dim and return base64 JPEG string."""
     work = im.copy()
     work.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
     if work.mode != "RGB":
@@ -270,7 +642,7 @@ def encode_image_jpeg_b64(im: Image.Image, max_dim: int = MAX_VISION_DIM, qualit
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-# ---- Clamping & JSON parsing ----
+# ---- Clamping & strict schema gate ----
 
 def _goal_defaults(goal: str, subject_type: str = "mixed", num_images: int = 1) -> Dict[str, Any]:
     goal = goal if goal in GOALS else DEFAULT_GOAL
@@ -290,6 +662,7 @@ def _goal_defaults(goal: str, subject_type: str = "mixed", num_images: int = 1) 
                 "simplify": 0.92,
                 "ss_steps": 35,
                 "slat_steps": 35,
+                "texture_mode": "none",
             }
         elif subject_type == "organic":
             s = {
@@ -304,6 +677,7 @@ def _goal_defaults(goal: str, subject_type: str = "mixed", num_images: int = 1) 
                 "simplify": 0.92,
                 "ss_steps": 35,
                 "slat_steps": 35,
+                "texture_mode": "fast",
             }
         else:
             s = {
@@ -318,6 +692,7 @@ def _goal_defaults(goal: str, subject_type: str = "mixed", num_images: int = 1) 
                 "simplify": 0.92,
                 "ss_steps": 35,
                 "slat_steps": 35,
+                "texture_mode": "fast",
             }
     elif goal == "print_3d":
         s = {
@@ -332,6 +707,7 @@ def _goal_defaults(goal: str, subject_type: str = "mixed", num_images: int = 1) 
             "simplify": 0.85,
             "ss_steps": 40,
             "slat_steps": 40,
+            "texture_mode": "none",
         }
     else:  # balanced
         s = {
@@ -346,6 +722,7 @@ def _goal_defaults(goal: str, subject_type: str = "mixed", num_images: int = 1) 
             "simplify": 0.93,
             "ss_steps": 30,
             "slat_steps": 30,
+            "texture_mode": DEFAULT_TEXTURE_MODE,
         }
 
     s["bg_model"] = DEFAULT_BG_MODEL
@@ -408,10 +785,27 @@ def clamp_settings(
     goal: str = DEFAULT_GOAL,
     subject_type: str = "mixed",
     num_images: int = 1,
+    vram_gb: Optional[float] = None,
+    notes: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Validate and safely clamp a settings dict to real app/main.py ranges."""
+    """Strictly allowlist and clamp settings to real app/main.py bounds.
+
+    - Rejects/drops all unknown keys (e.g. batch overrides, file paths, re-export triggers).
+    - Clamps simplify to 0.50..0.98 and quad_faces to 200..100,000.
+    - Forcibly disables quad_align whenever quad_faces > 30,000.
+    - Guards texture_mode near 12 GB VRAM (avoids 'quality' when VRAM <= 12.5 GB).
+    """
     defaults = _goal_defaults(goal, subject_type, num_images)
-    src = raw if isinstance(raw, dict) else {}
+
+    # Normalize aliases and strictly drop any key outside ALLOWED_SETTING_KEYS
+    src: Dict[str, Any] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if not isinstance(k, str):
+                continue
+            canon = _SETTING_ALIASES.get(k, k)
+            if canon in ALLOWED_SETTING_KEYS:
+                src[canon] = v
 
     out: Dict[str, Any] = {}
     out["hard_surface"] = _to_bool(src.get("hard_surface"), defaults["hard_surface"])
@@ -424,7 +818,7 @@ def clamp_settings(
     out["export_quads"] = _to_bool(src.get("export_quads"), defaults["export_quads"])
     out["quad_faces"] = _to_int(src.get("quad_faces"), QUAD_MIN, QUAD_MAX, defaults["quad_faces"])
     out["quad_align"] = _to_bool(src.get("quad_align"), defaults["quad_align"])
-    if out["quad_faces"] > 30000:
+    if out["quad_faces"] > FEATURE_MAX_QUADS:
         out["quad_align"] = False
     out["quad_feature_angle"] = _to_float(
         src.get("quad_feature_angle"), 5.0, 90.0, 1.0, defaults["quad_feature_angle"]
@@ -432,7 +826,7 @@ def clamp_settings(
     out["quad_group_flat"] = _to_bool(src.get("quad_group_flat"), defaults["quad_group_flat"])
     out["quad_adaptive"] = _to_bool(src.get("quad_adaptive"), defaults["quad_adaptive"])
 
-    out["simplify"] = _to_float(src.get("simplify"), 0.5, 0.98, 0.01, defaults["simplify"])
+    out["simplify"] = _to_float(src.get("simplify"), 0.50, 0.98, 0.01, defaults["simplify"])
     out["ss_steps"] = _to_int(src.get("ss_steps"), 1, 50, defaults["ss_steps"])
     out["slat_steps"] = _to_int(src.get("slat_steps"), 1, 50, defaults["slat_steps"])
 
@@ -443,13 +837,26 @@ def clamp_settings(
     out["cleanup_shadows"] = _to_bool(src.get("cleanup_shadows"), defaults["cleanup_shadows"])
     out["cleanup_color"] = _to_bool(src.get("cleanup_color"), defaults["cleanup_color"])
 
+    # Guard texture_mode near 12 GB VRAM
+    tm = src.get("texture_mode")
+    tm_val = tm.strip().lower() if isinstance(tm, str) and tm.strip().lower() in TEXTURE_MODES else defaults["texture_mode"]
+    avail_vram = detect_gpu_vram_gb() if vram_gb is None else float(vram_gb)
+    if tm_val == "quality" and avail_vram <= LOW_VRAM_GUARD_GB:
+        tm_val = "none" if goal in ("freeform_cad", "print_3d") else "fast"
+        if notes is not None:
+            notes.append(
+                f"Texture bake guarded to '{tm_val}' ('quality' needs ~4 GB extra VRAM; detected/guarded at {avail_vram:.1f} GB)."
+            )
+    out["texture_mode"] = tm_val
+
     if num_images > 1:
         mm = src.get("multi_image_mode")
         out["multi_image_mode"] = (
             mm if isinstance(mm, str) and mm in ("stochastic", "multidiffusion") else defaults["multi_image_mode"]
         )
 
-    return out
+    # Final assertion: output keys are strictly a subset of ALLOWED_SETTING_KEYS
+    return {k: v for k, v in out.items() if k in ALLOWED_SETTING_KEYS}
 
 
 def extract_json_object(text: str) -> Dict[str, Any]:
@@ -458,7 +865,6 @@ def extract_json_object(text: str) -> Dict[str, Any]:
         raise ValueError("Empty response from model.")
     cleaned = text.strip()
 
-    # Try fenced code blocks first
     fence_re = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", flags=re.DOTALL | re.IGNORECASE)
     for m in fence_re.finditer(cleaned):
         try:
@@ -468,7 +874,6 @@ def extract_json_object(text: str) -> Dict[str, Any]:
         except ValueError:
             pass
 
-    # Try whole string directly
     try:
         obj = json.loads(cleaned)
         if isinstance(obj, dict):
@@ -476,7 +881,6 @@ def extract_json_object(text: str) -> Dict[str, Any]:
     except ValueError:
         pass
 
-    # Fallback: scan balanced braces from first '{'
     start = cleaned.find("{")
     while start != -1:
         depth = 0
@@ -516,9 +920,41 @@ def parse_recommendation_json(
     provider_used: str,
     goal: str = DEFAULT_GOAL,
     num_images: int = 1,
+    provider: str = "offline",
+    model: str = "",
+    vram_unloaded: Optional[bool] = None,
+    vram_gb: Optional[float] = None,
+    fallback_images: Optional[Sequence[Any]] = None,
 ) -> Recommendation:
-    """Parse LLM JSON text into a safely clamped Recommendation."""
-    data = extract_json_object(text)
+    """Parse LLM JSON text into a safely clamped Recommendation.
+
+    If the payload is malformed or unparseable and fallback_images is provided
+    (or even without images), falls back cleanly to offline_rules without raising
+    uncaught exceptions.
+    """
+    try:
+        data = extract_json_object(text)
+    except ValueError:
+        if fallback_images:
+            fb = analyze_offline(fallback_images, goal=goal, vram_gb=vram_gb)
+            fb.summary = "Model returned malformed output; fell back to built-in offline rules. " + fb.summary
+            fb.vram_unloaded = vram_unloaded
+            return fb
+        # Fallback with safe goal defaults even when no images were passed
+        safe = clamp_settings({}, goal=goal, subject_type="mixed", num_images=num_images, vram_gb=vram_gb)
+        return Recommendation(
+            subject_type="mixed",
+            summary="Model returned malformed output; fell back to safe built-in offline rules.",
+            tips=["Check your model selection or switch to Offline (built-in) in Setup."],
+            settings=safe,
+            provider_used=f"{PROVIDERS['offline']} (fallback)",
+            goal=goal if goal in GOALS else DEFAULT_GOAL,
+            source="offline_rules",
+            provider="offline",
+            model="",
+            vram_unloaded=vram_unloaded,
+        )
+
     subj = str(data.get("subject_type", "mixed")).strip().lower()
     if subj not in SUBJECT_TYPES:
         subj = "mixed"
@@ -536,11 +972,34 @@ def parse_recommendation_json(
                 tips.append(s)
     elif isinstance(raw_tips, str) and raw_tips.strip():
         tips.append(raw_tips.strip())
-    tips = tips[:3]
 
+    guard_notes: List[str] = []
     raw_settings = data.get("settings") if isinstance(data.get("settings"), dict) else data
-    clamped = clamp_settings(raw_settings, goal=goal, subject_type=subj, num_images=num_images)
+    clamped = clamp_settings(
+        raw_settings,
+        goal=goal,
+        subject_type=subj,
+        num_images=num_images,
+        vram_gb=vram_gb,
+        notes=guard_notes,
+    )
+    tips = (tips + guard_notes)[:4]
 
+    dp_risk = str(data.get("deep_pocket_risk", "none")).strip().lower()
+    if dp_risk not in DEEP_POCKET_LEVELS:
+        dp_risk = "none"
+    dp_reason = str(data.get("deep_pocket_reason") or "").strip()
+
+    # Safety net: also check offline deep-pocket detector if LLM said "none"
+    if dp_risk == "none" and fallback_images:
+        try:
+            off_risk, off_reason = detect_deep_pocket_risk(_prepare_pil_images(fallback_images))
+            if off_risk in ("moderate", "high"):
+                dp_risk, dp_reason = off_risk, off_reason
+        except Exception:
+            pass
+
+    source = "offline_rules" if provider == "offline" else f"{provider}:{model or DEFAULT_MODELS.get(provider, '')}"
     return Recommendation(
         subject_type=subj,
         summary=summary,
@@ -548,7 +1007,129 @@ def parse_recommendation_json(
         settings=clamped,
         provider_used=provider_used,
         goal=goal if goal in GOALS else DEFAULT_GOAL,
+        source=source,
+        provider=provider,
+        model=model,
+        vram_unloaded=vram_unloaded,
+        deep_pocket_risk=dp_risk,
+        deep_pocket_reason=dp_reason,
     )
+
+
+# ---- Enclosed / Deep-Pocket & Thin-Feature detector ----
+
+def _detect_deep_pocket_single(im: Image.Image) -> Tuple[float, Dict[str, float]]:
+    """Heuristic score in [0, 1] for impellers, turbine wheels, slotted housings, gears, filigree."""
+    work = im.copy()
+    work.thumbnail((384, 384), Image.Resampling.BILINEAR)
+    arr = np.asarray(work.convert("RGB"), dtype=np.float32) / 255.0
+    lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    h, w = lum.shape
+
+    # Estimate backdrop colour from border pixels
+    bh = max(2, int(h * 0.08))
+    bw = max(2, int(w * 0.08))
+    border = np.concatenate(
+        [
+            arr[:bh, :, :].reshape(-1, 3),
+            arr[-bh:, :, :].reshape(-1, 3),
+            arr[bh:-bh, :bw, :].reshape(-1, 3),
+            arr[bh:-bh, -bw:, :].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    bg_rgb = np.median(border, axis=0)
+    dist_bg = np.linalg.norm(arr - bg_rgb[None, None, :], axis=-1)
+    fg = dist_bg > 0.12
+    ys, xs = np.where(fg)
+    if ys.size < 100:
+        return 0.0, {"ring_transitions": 0.0, "pocket_frac": 0.0, "interior_edge_density": 0.0}
+
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    cy, cx = 0.5 * (y0 + y1), 0.5 * (x0 + x1)
+    rad = max(12.0, 0.45 * min(y1 - y0, x1 - x0))
+
+    # 1. Periodic radial slot / vane transitions along concentric rings
+    thetas = np.linspace(0.0, 2.0 * np.pi, 180, endpoint=False)
+    ring_counts: List[int] = []
+    for frac in (0.38, 0.52, 0.66, 0.78):
+        rr = rad * frac
+        ry = np.clip(np.round(cy + rr * np.sin(thetas)).astype(int), 0, h - 1)
+        rx = np.clip(np.round(cx + rr * np.cos(thetas)).astype(int), 0, w - 1)
+        profile = lum[ry, rx]
+        p_std = float(np.std(profile))
+        if p_std > 0.08:
+            mid = float(np.mean(profile))
+            hi = profile > (mid + 0.35 * p_std)
+            lo = profile < (mid - 0.35 * p_std)
+            # Count alternating high/low state switches around the circle
+            state = 0
+            switches = 0
+            for a, b in zip(hi, lo):
+                ns = 1 if a else (-1 if b else state)
+                if state != 0 and ns != state:
+                    switches += 1
+                state = ns
+            ring_counts.append(switches)
+        else:
+            ring_counts.append(0)
+    max_ring_switches = float(max(ring_counts)) if ring_counts else 0.0
+
+    # 2. Interior dark pockets / holes inside the bounding ellipse of the subject
+    yy, xx = np.mgrid[0:h, 0:w]
+    ell = (((yy - cy) / max(1.0, 0.48 * (y1 - y0))) ** 2 + ((xx - cx) / max(1.0, 0.48 * (x1 - x0))) ** 2) <= 1.0
+    ell_count = max(1, int(np.sum(ell)))
+    # Pockets = dark crevices or backdrop-coloured enclosed holes inside the subject ellipse
+    dark_or_hole = ell & ((lum < 0.22) | (~fg))
+    pocket_frac = float(np.sum(dark_or_hole)) / ell_count
+
+    # 3. High interior edge density inside the subject ellipse
+    gx = np.abs(np.diff(lum, axis=1, prepend=lum[:, :1]))
+    gy = np.abs(np.diff(lum, axis=0, prepend=lum[:1, :]))
+    edge = np.hypot(gx, gy) > 0.08
+    interior_edge_density = float(np.sum(edge & ell)) / ell_count
+
+    # Score: periodic radial slots (impellers/gears) or dense interior pockets + edges (slotted housings/filigree)
+    ring_score = min(1.0, max(0.0, (max_ring_switches - 6.0) / 10.0))
+    pocket_score = min(1.0, max(0.0, (pocket_frac - 0.14) / 0.28))
+    edge_score = min(1.0, max(0.0, (interior_edge_density - 0.08) / 0.18))
+
+    score = max(
+        0.55 * ring_score + 0.25 * edge_score + 0.20 * pocket_score,
+        0.55 * pocket_score + 0.45 * edge_score if (pocket_frac > 0.18 and interior_edge_density > 0.10) else 0.0,
+    )
+    return float(min(1.0, score)), {
+        "ring_transitions": max_ring_switches,
+        "pocket_frac": pocket_frac,
+        "interior_edge_density": interior_edge_density,
+    }
+
+
+def detect_deep_pocket_risk(pil_images: Sequence[Image.Image]) -> Tuple[str, str]:
+    """Return (risk_level, reason) for enclosed/deep-pocket and thin-feature geometry."""
+    best_score = 0.0
+    best_m: Dict[str, float] = {}
+    for im in pil_images:
+        sc, m = _detect_deep_pocket_single(im)
+        if sc > best_score:
+            best_score, best_m = sc, m
+
+    if best_score >= 0.58:
+        reason = (
+            f"Detected dense periodic slots/pockets (radial transitions={best_m.get('ring_transitions', 0):.0f}, "
+            f"interior pockets={best_m.get('pocket_frac', 0) * 100:.0f}%): typical of impellers, turbine wheels, "
+            "gears, slotted housings, or fine filigree."
+        )
+        return "high", reason
+    if best_score >= 0.36:
+        reason = (
+            f"Detected enclosed recesses or thin interior features "
+            f"(interior pockets={best_m.get('pocket_frac', 0) * 100:.0f}%, "
+            f"edge density={best_m.get('interior_edge_density', 0) * 100:.0f}%)."
+        )
+        return "moderate", reason
+    return "none", ""
 
 
 # ---- Offline built-in analyzer ----
@@ -559,7 +1140,6 @@ def _analyze_single_image_metrics(im: Image.Image) -> Dict[str, float]:
     arr = np.asarray(work.convert("RGB"), dtype=np.float32) / 255.0
     lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
 
-    # Simple Sobel-like gradients
     gx = np.zeros_like(lum)
     gy = np.zeros_like(lum)
     gx[1:-1, 1:-1] = (
@@ -586,20 +1166,17 @@ def _analyze_single_image_metrics(im: Image.Image) -> Dict[str, float]:
     else:
         axis_aligned = 0.0
 
-    # Flat-panel ratio inside central 60% crop (mechanical parts have crisp edges + flat regions)
     h, w = lum.shape
     cy0, cy1 = int(h * 0.2), int(h * 0.8)
     cx0, cx1 = int(w * 0.2), int(w * 0.8)
     center_mag = mag[cy0:cy1, cx0:cx1]
     flat_ratio = float(np.mean(center_mag < 0.012)) if center_mag.size else 0.0
 
-    # Brightness / contrast / shadows
     mean_lum = float(np.mean(lum))
     std_lum = float(np.std(lum))
     dark_frac = float(np.mean(lum < 0.12))
     bright_frac = float(np.mean(lum > 0.92))
 
-    # Border clutter (10% frame around image)
     bh = max(2, int(h * 0.1))
     bw = max(2, int(w * 0.1))
     border_pixels = np.concatenate(
@@ -625,7 +1202,11 @@ def _analyze_single_image_metrics(im: Image.Image) -> Dict[str, float]:
     }
 
 
-def analyze_offline(images: Sequence[Any], goal: str = DEFAULT_GOAL) -> Recommendation:
+def analyze_offline(
+    images: Sequence[Any],
+    goal: str = DEFAULT_GOAL,
+    vram_gb: Optional[float] = None,
+) -> Recommendation:
     """Fast local PIL + NumPy image analyzer (no GPU / VRAM required)."""
     goal = goal if goal in GOALS else DEFAULT_GOAL
     pil_images = _prepare_pil_images(images)
@@ -634,7 +1215,6 @@ def analyze_offline(images: Sequence[Any], goal: str = DEFAULT_GOAL) -> Recommen
     metrics_list = [_analyze_single_image_metrics(im) for im in pil_images]
     avg = {k: float(np.mean([m[k] for m in metrics_list])) for k in metrics_list[0]}
 
-    # Combine axis-aligned edges, edge sharpness concentration, and flat-panel ratio.
     sharp_norm = min(1.0, max(0.0, (avg["sharpness"] - 4.0) / 14.0))
     mech_score = 0.50 * avg["axis_aligned"] + 0.30 * sharp_norm + 0.20 * avg["flat_ratio"]
 
@@ -645,9 +1225,9 @@ def analyze_offline(images: Sequence[Any], goal: str = DEFAULT_GOAL) -> Recommen
     else:
         subject_type = "mixed"
 
+    dp_risk, dp_reason = detect_deep_pocket_risk(pil_images)
     settings = _goal_defaults(goal, subject_type, num_images)
 
-    # Lighting / shadow check -> AI Cleanup (trigger if any view has heavy shadows or poor exposure)
     max_dark = max(m["dark_frac"] for m in metrics_list)
     min_lum = min(m["mean_lum"] for m in metrics_list)
     max_lum = max(m["mean_lum"] for m in metrics_list)
@@ -659,16 +1239,14 @@ def analyze_offline(images: Sequence[Any], goal: str = DEFAULT_GOAL) -> Recommen
         settings["cleanup_shadows"] = needs_shadows
         settings["cleanup_color"] = needs_color
 
-    # Background clutter check -> BiRefNet full vs lite
     cluttered_bg = max(m["border_std"] for m in metrics_list) > 0.16
-    if cluttered_bg:
-        settings["bg_model"] = "birefnet-general"
-    else:
-        settings["bg_model"] = "birefnet-general-lite"
+    settings["bg_model"] = "birefnet-general" if cluttered_bg else "birefnet-general-lite"
 
-    settings = clamp_settings(settings, goal=goal, subject_type=subject_type, num_images=num_images)
+    guard_notes: List[str] = []
+    settings = clamp_settings(
+        settings, goal=goal, subject_type=subject_type, num_images=num_images, vram_gb=vram_gb, notes=guard_notes
+    )
 
-    # Build plain-English summary & practical tips
     subj_desc = {
         "mechanical": "crisp edges and flat panels (mechanical / hard-surface)",
         "organic": "smooth, curved contours (organic form)",
@@ -683,38 +1261,38 @@ def analyze_offline(images: Sequence[Any], goal: str = DEFAULT_GOAL) -> Recommen
     tips: List[str] = []
     if goal == "freeform_cad":
         tips.append(
-            f"CAD quad OBJ is enabled at {settings['quad_faces']:,} feature-aligned quads so the cage imports cleanly "
-            "for freeform editing in SolidCraft or Fusion 360 Form / T-Splines."
+            f"CAD quad OBJ is enabled at {settings['quad_faces']:,} feature-aligned quads for Fusion 360 "
+            "(primary CAD gate; SolidCraft import is best-effort / unverified)."
         )
     elif goal == "print_3d":
         tips.append(
             "Check Known scale (real-world mm) and enable Flatten base if the bottom needs to sit flush on the build plate."
         )
-
     if cluttered_bg:
         tips.append(
             "The background looks textured or busy — switched to BiRefNet full and recommend clicking 'Preview cutout' first."
         )
     if settings["cleanup"]:
-        tips.append(
-            "Enabled AI Cleanup to lift dark shadows and balance lighting before TRELLIS runs."
-        )
+        tips.append("Enabled AI Cleanup to lift dark shadows and balance lighting before TRELLIS runs.")
     if num_images == 1:
-        tips.append(
-            "For even better back-side accuracy, uploading 4–8 evenly spaced photos of the same object helps TRELLIS."
-        )
+        tips.append("For better back-side accuracy, uploading 4–8 evenly spaced photos of the same object helps TRELLIS.")
     else:
-        tips.append(
-            f"Using {settings.get('multi_image_mode', 'stochastic')} multi-image mode for {num_images} photos."
-        )
+        tips.append(f"Using {settings.get('multi_image_mode', 'stochastic')} multi-image mode for {num_images} photos.")
+    tips.extend(guard_notes)
 
     return Recommendation(
         subject_type=subject_type,
         summary=summary,
-        tips=tips[:3],
+        tips=tips[:4],
         settings=settings,
         provider_used=PROVIDERS["offline"],
         goal=goal,
+        source="offline_rules",
+        provider="offline",
+        model="",
+        vram_unloaded=None,
+        deep_pocket_risk=dp_risk,
+        deep_pocket_reason=dp_reason,
     )
 
 
@@ -725,12 +1303,11 @@ def _build_prompts(goal: str, num_images: int) -> Tuple[str, str]:
     goal_label = GOALS[goal]
     goal_guidance = {
         "freeform_cad": (
-            "The user wants a clean, editable freeform quad mesh that can be opened and edited in "
-            "SolidCraft or Fusion 360 (Form / T-Splines). Set export_quads=true, quad_align=true, "
+            "The user wants a clean, editable freeform quad mesh primarily for Fusion 360 (Form / T-Splines), "
+            "with SolidCraft treated as best-effort/unverified. Set export_quads=true, quad_align=true, "
             "quad_group_flat=true, quad_adaptive=true, and pick a clean editable quad cage count "
             "(typically 5,000-12,000 for simple/mechanical parts or 10,000-25,000 for detailed/organic forms; "
-            "stay <= 30,000 so feature alignment stays active). Include at least one tip about freeform editing "
-            "in SolidCraft / Fusion 360."
+            "stay <= 30,000 so feature alignment stays active)."
         ),
         "print_3d": (
             "The user wants high-detail 3D printing output (STL/OBJ). Prioritise surface fidelity "
@@ -744,31 +1321,36 @@ def _build_prompts(goal: str, num_images: int) -> Tuple[str, str]:
     }[goal]
 
     system_prompt = (
-        "You are QuokkaForm's Image-to-3D Settings Assistant. "
-        "Inspect the uploaded photo(s) and return ONLY a single valid JSON object (no markdown prose outside JSON) "
-        "recommending the best TRELLIS Image-to-3D and CAD export settings.\n\n"
+        "You are QuokkaForm's strictly advisory Image-to-3D Settings Assistant. "
+        "Inspect the uploaded photo(s) and return ONLY a single valid JSON object (no prose outside JSON).\n"
+        "Also check for enclosed/deep-pocket and thin-feature risk: flag impellers, turbine wheels, "
+        "slotted housings, gears/brackets, and fine filigree as deep_pocket_risk='high' (or 'moderate' "
+        "for partial recesses) because TRELLIS can bridge narrow vane channels.\n\n"
         "Allowed JSON schema:\n"
         "{\n"
         '  "subject_type": "mechanical" | "organic" | "mixed",\n'
+        '  "deep_pocket_risk": "none" | "moderate" | "high",\n'
+        '  "deep_pocket_reason": "short reason if moderate/high, else empty string",\n'
         '  "summary": "1-2 plain-English sentences describing what you see and why these settings fit",\n'
         '  "tips": ["1 to 3 concise actionable tips"],\n'
         '  "settings": {\n'
-        '    "hard_surface": bool (true for mechanical/hard-edge parts, false for organic),\n'
-        '    "hard_surface_strength": float 0.0..1.0 (0.6-0.9 mechanical, 0.35-0.55 mixed, 0.0 organic),\n'
+        '    "hard_surface": bool,\n'
+        '    "hard_surface_strength": float 0.0..1.0,\n'
         '    "export_quads": bool,\n'
         '    "quad_faces": int 200..100000 (<=30000 keeps feature alignment active),\n'
         '    "quad_align": bool,\n'
-        '    "quad_feature_angle": float 5..90 (degrees, typically 25-40),\n'
+        '    "quad_feature_angle": float 5..90,\n'
         '    "quad_group_flat": bool,\n'
         '    "quad_adaptive": bool,\n'
-        '    "simplify": float 0.50..0.98 (lower keeps more mesh detail),\n'
-        '    "ss_steps": int 1..50 (Stage 1 sampling steps, typically 25-45),\n'
-        '    "slat_steps": int 1..50 (Stage 2 sampling steps, typically 25-45),\n'
+        '    "simplify": float 0.50..0.98,\n'
+        '    "ss_steps": int 1..50,\n'
+        '    "slat_steps": int 1..50,\n'
         '    "bg_model": "birefnet-general-lite" | "birefnet-general" | "isnet-general-use" | "u2net",\n'
-        '    "cleanup": bool (true if dark shadows, low contrast, or poor white balance),\n'
+        '    "cleanup": bool,\n'
         '    "cleanup_shadows": bool,\n'
         '    "cleanup_color": bool,\n'
-        '    "multi_image_mode": "stochastic" | "multidiffusion" (only needed when >1 image)\n'
+        '    "texture_mode": "none" | "fast" | "quality" (prefer none/fast on <=12 GB GPUs),\n'
+        '    "multi_image_mode": "stochastic" | "multidiffusion"\n'
         "  }\n"
         "}"
     )
@@ -777,7 +1359,8 @@ def _build_prompts(goal: str, num_images: int) -> Tuple[str, str]:
         f"Target workflow: {goal_label}.\n"
         f"{goal_guidance}\n"
         f"Number of input photos: {num_images}.\n"
-        "Inspect the subject geometry, lighting/shadows, and background clutter, then return the JSON object."
+        "Inspect the subject geometry, enclosed pockets/thin vanes, lighting/shadows, and background clutter, "
+        "then return ONLY the JSON object."
     )
     return system_prompt, user_prompt
 
@@ -818,16 +1401,15 @@ def _http_json(
                     detail = str(parsed["message"])
         except Exception:
             detail = ""
-        msg = f"HTTP {e.code}" + (f": {detail}" if detail else "")
+        msg = redact_secrets(f"HTTP {e.code}" + (f": {detail}" if detail else ""))
         raise RuntimeError(msg) from None
     except urllib.error.URLError as e:
-        raise RuntimeError(f"Connection failed: {e.reason}") from None
+        raise RuntimeError(redact_secrets(f"Connection failed: {e.reason}")) from None
 
 
-# ---- Ollama helpers ----
+# ---- Ollama helpers & deterministic VRAM unload ----
 
 def is_ollama_vision_model(name: str, show_info: Optional[Dict[str, Any]] = None) -> bool:
-    """Detect whether an Ollama model supports vision inputs."""
     clean_name = strip_model_label(name)
     if isinstance(show_info, dict):
         caps = show_info.get("capabilities")
@@ -851,7 +1433,6 @@ def is_ollama_vision_model(name: str, show_info: Optional[Dict[str, Any]] = None
 
 
 def list_ollama_models(base_url: str = DEFAULT_OLLAMA_URL, timeout: int = 8) -> List[Dict[str, Any]]:
-    """Query local Ollama /api/tags + /api/show and classify vision vs text-only models."""
     base = (base_url or DEFAULT_OLLAMA_URL).strip().rstrip("/")
     tags = _http_json(f"{base}/api/tags", method="GET", timeout=timeout)
     raw_models = tags.get("models") if isinstance(tags, dict) else []
@@ -876,9 +1457,74 @@ def list_ollama_models(base_url: str = DEFAULT_OLLAMA_URL, timeout: int = 8) -> 
         label = f"{name} [vision]" if vision else f"{name} [text-only]"
         results.append({"name": name, "vision": vision, "label": label})
 
-    # Vision models first, then alphabetical
     results.sort(key=lambda m: (not m["vision"], m["name"].lower()))
     return results
+
+
+def ensure_ollama_unloaded(
+    base_url: str = DEFAULT_OLLAMA_URL,
+    model: Optional[str] = None,
+    timeout: int = 5,
+    max_polls: int = 3,
+    poll_interval_s: float = 0.25,
+) -> bool:
+    """Deterministically verify Ollama has unloaded model(s) from VRAM and flush CUDA cache."""
+    base = (base_url or DEFAULT_OLLAMA_URL).strip().rstrip("/")
+    clean_model = strip_model_label(model or "")
+    unloaded = True
+    try:
+        for attempt in range(max(1, max_polls)):
+            ps = _http_json(f"{base}/api/ps", method="GET", timeout=timeout)
+            running = ps.get("models") if isinstance(ps, dict) else []
+            running_names = [
+                str(m.get("name") or m.get("model") or "").strip()
+                for m in (running or [])
+                if isinstance(m, dict)
+            ]
+            still_loaded = (
+                [n for n in running_names if n == clean_model or n.startswith(clean_model + ":")]
+                if clean_model
+                else [n for n in running_names if n]
+            )
+            if not still_loaded:
+                unloaded = True
+                break
+            # Explicitly nudge Ollama to unload any remaining model
+            for name in still_loaded:
+                try:
+                    _http_json(
+                        f"{base}/api/generate",
+                        method="POST",
+                        payload={"model": name, "keep_alive": 0, "prompt": ""},
+                        timeout=timeout,
+                    )
+                except RuntimeError:
+                    pass
+            unloaded = False
+            if attempt + 1 < max_polls and poll_interval_s > 0:
+                time.sleep(poll_interval_s)
+    except RuntimeError:
+        # If /api/ps is unreachable after keep_alive=0, we still flush CUDA locally
+        unloaded = False
+
+    gc.collect()
+    runtime.free_cuda()
+    _LAST_OLLAMA_SESSION["unloaded"] = unloaded
+    return unloaded
+
+
+def prepare_vram_for_trellis() -> Optional[bool]:
+    """Ensure Ollama is unloaded and CUDA cache is flushed before TRELLIS allocates GPU memory."""
+    if _LAST_OLLAMA_SESSION.get("used"):
+        unloaded = ensure_ollama_unloaded(
+            base_url=_LAST_OLLAMA_SESSION.get("base_url") or DEFAULT_OLLAMA_URL,
+            model=_LAST_OLLAMA_SESSION.get("model") or None,
+        )
+        _LAST_OLLAMA_SESSION["used"] = False
+        return unloaded
+    gc.collect()
+    runtime.free_cuda()
+    return None
 
 
 def analyze_with_ollama(
@@ -887,8 +1533,9 @@ def analyze_with_ollama(
     base_url: str = DEFAULT_OLLAMA_URL,
     goal: str = DEFAULT_GOAL,
     timeout: int = DEFAULT_TIMEOUT_S,
+    vram_gb: Optional[float] = None,
 ) -> Recommendation:
-    """Analyze image(s) with Local Ollama, always sending keep_alive=0 to free VRAM."""
+    """Analyze image(s) with Local Ollama, always sending keep_alive=0 + /api/ps unload check."""
     pil_images = _prepare_pil_images(images)
     clean_model = strip_model_label(model) or DEFAULT_MODELS["ollama"]
     base = (base_url or DEFAULT_OLLAMA_URL).strip().rstrip("/")
@@ -904,7 +1551,12 @@ def analyze_with_ollama(
             {"role": "user", "content": user_prompt, "images": b64_images},
         ],
     }
-    resp = _http_json(f"{base}/api/chat", method="POST", payload=payload, timeout=timeout)
+    _LAST_OLLAMA_SESSION.update({"used": True, "base_url": base, "model": clean_model, "unloaded": None})
+    try:
+        resp = _http_json(f"{base}/api/chat", method="POST", payload=payload, timeout=timeout)
+    finally:
+        vram_unloaded = ensure_ollama_unloaded(base_url=base, model=clean_model)
+
     content = ""
     if isinstance(resp, dict):
         msg = resp.get("message")
@@ -915,6 +1567,11 @@ def analyze_with_ollama(
         provider_used=f"{PROVIDERS['ollama']} ({clean_model})",
         goal=goal,
         num_images=len(pil_images),
+        provider="ollama",
+        model=clean_model,
+        vram_unloaded=vram_unloaded,
+        vram_gb=vram_gb,
+        fallback_images=pil_images,
     )
 
 
@@ -928,6 +1585,7 @@ def _analyze_openai_compatible(
     images: Sequence[Any],
     goal: str = DEFAULT_GOAL,
     timeout: int = DEFAULT_TIMEOUT_S,
+    vram_gb: Optional[float] = None,
 ) -> Recommendation:
     key = (api_key or "").strip()
     if not key:
@@ -969,6 +1627,10 @@ def _analyze_openai_compatible(
         provider_used=f"{PROVIDERS[provider_key]} ({clean_model})",
         goal=goal,
         num_images=len(pil_images),
+        provider=provider_key,
+        model=clean_model,
+        vram_gb=vram_gb,
+        fallback_images=pil_images,
     )
 
 
@@ -978,15 +1640,11 @@ def analyze_with_grok(
     model: str = DEFAULT_MODELS["grok"],
     goal: str = DEFAULT_GOAL,
     timeout: int = DEFAULT_TIMEOUT_S,
+    vram_gb: Optional[float] = None,
 ) -> Recommendation:
     return _analyze_openai_compatible(
-        "https://api.x.ai/v1/chat/completions",
-        "grok",
-        api_key,
-        model,
-        images,
-        goal=goal,
-        timeout=timeout,
+        "https://api.x.ai/v1/chat/completions", "grok", api_key, model, images,
+        goal=goal, timeout=timeout, vram_gb=vram_gb,
     )
 
 
@@ -996,15 +1654,11 @@ def analyze_with_openai(
     model: str = DEFAULT_MODELS["openai"],
     goal: str = DEFAULT_GOAL,
     timeout: int = DEFAULT_TIMEOUT_S,
+    vram_gb: Optional[float] = None,
 ) -> Recommendation:
     return _analyze_openai_compatible(
-        "https://api.openai.com/v1/chat/completions",
-        "openai",
-        api_key,
-        model,
-        images,
-        goal=goal,
-        timeout=timeout,
+        "https://api.openai.com/v1/chat/completions", "openai", api_key, model, images,
+        goal=goal, timeout=timeout, vram_gb=vram_gb,
     )
 
 
@@ -1014,6 +1668,7 @@ def analyze_with_claude(
     model: str = DEFAULT_MODELS["claude"],
     goal: str = DEFAULT_GOAL,
     timeout: int = DEFAULT_TIMEOUT_S,
+    vram_gb: Optional[float] = None,
 ) -> Recommendation:
     key = (api_key or "").strip()
     if not key:
@@ -1027,11 +1682,7 @@ def analyze_with_claude(
         blocks.append(
             {
                 "type": "image",
-                "source": {
-                    "type": "base64",
-                    "media_type": "image/jpeg",
-                    "data": encode_image_jpeg_b64(im),
-                },
+                "source": {"type": "base64", "media_type": "image/jpeg", "data": encode_image_jpeg_b64(im)},
             }
         )
     blocks.append({"type": "text", "text": user_prompt})
@@ -1046,10 +1697,7 @@ def analyze_with_claude(
         "https://api.anthropic.com/v1/messages",
         method="POST",
         payload=payload,
-        headers={
-            "x-api-key": key,
-            "anthropic-version": "2023-06-01",
-        },
+        headers={"x-api-key": key, "anthropic-version": "2023-06-01"},
         timeout=timeout,
     )
     text_parts: List[str] = []
@@ -1061,6 +1709,10 @@ def analyze_with_claude(
         provider_used=f"{PROVIDERS['claude']} ({clean_model})",
         goal=goal,
         num_images=len(pil_images),
+        provider="claude",
+        model=clean_model,
+        vram_gb=vram_gb,
+        fallback_images=pil_images,
     )
 
 
@@ -1070,6 +1722,7 @@ def analyze_with_gemini(
     model: str = DEFAULT_MODELS["gemini"],
     goal: str = DEFAULT_GOAL,
     timeout: int = DEFAULT_TIMEOUT_S,
+    vram_gb: Optional[float] = None,
 ) -> Recommendation:
     key = (api_key or "").strip()
     if not key:
@@ -1080,14 +1733,7 @@ def analyze_with_gemini(
 
     parts: List[Dict[str, Any]] = [{"text": user_prompt}]
     for im in pil_images:
-        parts.append(
-            {
-                "inline_data": {
-                    "mime_type": "image/jpeg",
-                    "data": encode_image_jpeg_b64(im),
-                }
-            }
-        )
+        parts.append({"inline_data": {"mime_type": "image/jpeg", "data": encode_image_jpeg_b64(im)}})
 
     payload = {
         "system_instruction": {"parts": [{"text": system_prompt}]},
@@ -1096,13 +1742,7 @@ def analyze_with_gemini(
     }
     safe_model = urllib.parse.quote(clean_model, safe="")
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{safe_model}:generateContent"
-    resp = _http_json(
-        url,
-        method="POST",
-        payload=payload,
-        headers={"x-goog-api-key": key},
-        timeout=timeout,
-    )
+    resp = _http_json(url, method="POST", payload=payload, headers={"x-goog-api-key": key}, timeout=timeout)
     text_parts: List[str] = []
     candidates = resp.get("candidates") if isinstance(resp, dict) else []
     if isinstance(candidates, list) and candidates:
@@ -1115,6 +1755,10 @@ def analyze_with_gemini(
         provider_used=f"{PROVIDERS['gemini']} ({clean_model})",
         goal=goal,
         num_images=len(pil_images),
+        provider="gemini",
+        model=clean_model,
+        vram_gb=vram_gb,
+        fallback_images=pil_images,
     )
 
 
@@ -1125,32 +1769,29 @@ def analyze_images(
     config: Optional[Dict[str, Any]] = None,
     goal: str = DEFAULT_GOAL,
     timeout: int = DEFAULT_TIMEOUT_S,
+    vram_gb: Optional[float] = None,
 ) -> Recommendation:
-    """Dispatch image analysis to the configured provider."""
+    """Dispatch image analysis to the configured provider with safe fallback."""
     cfg = _sanitize_config(config if config is not None else load_config())
     provider = cfg["provider"]
     model = cfg["models"].get(provider, DEFAULT_MODELS.get(provider, ""))
 
     if provider == "offline":
-        return analyze_offline(images, goal=goal)
+        return analyze_offline(images, goal=goal, vram_gb=vram_gb)
     if provider == "ollama":
         return analyze_with_ollama(
-            images,
-            model=model,
-            base_url=cfg["ollama_url"],
-            goal=goal,
-            timeout=timeout,
+            images, model=model, base_url=cfg["ollama_url"], goal=goal, timeout=timeout, vram_gb=vram_gb
         )
     api_key = cfg["api_keys"].get(provider, "")
     if provider == "grok":
-        return analyze_with_grok(images, api_key=api_key, model=model, goal=goal, timeout=timeout)
+        return analyze_with_grok(images, api_key=api_key, model=model, goal=goal, timeout=timeout, vram_gb=vram_gb)
     if provider == "openai":
-        return analyze_with_openai(images, api_key=api_key, model=model, goal=goal, timeout=timeout)
+        return analyze_with_openai(images, api_key=api_key, model=model, goal=goal, timeout=timeout, vram_gb=vram_gb)
     if provider == "claude":
-        return analyze_with_claude(images, api_key=api_key, model=model, goal=goal, timeout=timeout)
+        return analyze_with_claude(images, api_key=api_key, model=model, goal=goal, timeout=timeout, vram_gb=vram_gb)
     if provider == "gemini":
-        return analyze_with_gemini(images, api_key=api_key, model=model, goal=goal, timeout=timeout)
-    return analyze_offline(images, goal=goal)
+        return analyze_with_gemini(images, api_key=api_key, model=model, goal=goal, timeout=timeout, vram_gb=vram_gb)
+    return analyze_offline(images, goal=goal, vram_gb=vram_gb)
 
 
 def test_connection(config: Optional[Dict[str, Any]] = None, timeout: int = 10) -> Tuple[bool, str]:
@@ -1167,7 +1808,7 @@ def test_connection(config: Optional[Dict[str, Any]] = None, timeout: int = 10) 
         try:
             models = list_ollama_models(base, timeout=timeout)
         except RuntimeError as e:
-            return False, f"Could not reach Ollama at `{base}` ({e}). Make sure Ollama is running."
+            return False, redact_secrets(f"Could not reach Ollama at `{base}` ({e}). Make sure Ollama is running.")
         if not models:
             return False, f"Connected to Ollama at `{base}`, but no models are installed yet."
         vision_models = [m["name"] for m in models if m["vision"]]
@@ -1180,15 +1821,9 @@ def test_connection(config: Optional[Dict[str, Any]] = None, timeout: int = 10) 
                     f"({len(vision_models)} vision model(s) of {len(models)} installed).",
                 )
             hint = f" Try: {', '.join(vision_models[:3])}." if vision_models else " Pull a vision model such as `qwen3.5:4b`."
-            return (
-                False,
-                f"Connected to Ollama, but `{chosen}` is text-only and cannot scan photos.{hint}",
-            )
+            return False, f"Connected to Ollama, but `{chosen}` is text-only and cannot scan photos.{hint}"
         if vision_models:
-            return (
-                True,
-                f"Connected to Ollama at `{base}` ({len(models)} installed; vision models: {', '.join(vision_models[:4])}).",
-            )
+            return True, f"Connected to Ollama at `{base}` ({len(models)} installed; vision models: {', '.join(vision_models[:4])})."
         return (
             False,
             f"Connected to Ollama at `{base}` ({len(models)} model(s)), but none are vision-capable. "
@@ -1201,35 +1836,15 @@ def test_connection(config: Optional[Dict[str, Any]] = None, timeout: int = 10) 
 
     try:
         if provider == "grok":
-            _http_json(
-                "https://api.x.ai/v1/models",
-                method="GET",
-                headers={"Authorization": f"Bearer {api_key}"},
-                timeout=timeout,
-            )
+            _http_json("https://api.x.ai/v1/models", method="GET", headers={"Authorization": f"Bearer {api_key}"}, timeout=timeout)
         elif provider == "openai":
-            _http_json(
-                "https://api.openai.com/v1/models",
-                method="GET",
-                headers={"Authorization": f"Bearer {api_key}"},
-                timeout=timeout,
-            )
+            _http_json("https://api.openai.com/v1/models", method="GET", headers={"Authorization": f"Bearer {api_key}"}, timeout=timeout)
         elif provider == "claude":
-            _http_json(
-                "https://api.anthropic.com/v1/models",
-                method="GET",
-                headers={"x-api-key": api_key, "anthropic-version": "2023-06-01"},
-                timeout=timeout,
-            )
+            _http_json("https://api.anthropic.com/v1/models", method="GET", headers={"x-api-key": api_key, "anthropic-version": "2023-06-01"}, timeout=timeout)
         elif provider == "gemini":
-            _http_json(
-                "https://generativelanguage.googleapis.com/v1beta/models",
-                method="GET",
-                headers={"x-goog-api-key": api_key},
-                timeout=timeout,
-            )
+            _http_json("https://generativelanguage.googleapis.com/v1beta/models", method="GET", headers={"x-goog-api-key": api_key}, timeout=timeout)
     except RuntimeError as e:
-        return False, f"{PROVIDERS[provider]} connection failed ({e}). Check your API key and internet connection."
+        return False, redact_secrets(f"{PROVIDERS[provider]} connection failed ({e}). Check your API key and internet connection.")
 
     chosen_model = cfg["models"].get(provider, DEFAULT_MODELS[provider])
     return True, f"Connected to {PROVIDERS[provider]} (model: `{chosen_model}`)."
@@ -1243,26 +1858,40 @@ def format_recommendation_md(rec: Recommendation, applied: bool = False) -> str:
     goal_label = GOALS.get(rec.goal, GOALS[DEFAULT_GOAL])
     lines = [
         f"**Detected:** {rec.subject_type.capitalize()} &nbsp;|&nbsp; **Workflow:** {goal_label} "
-        f"&nbsp;|&nbsp; **Via:** {rec.provider_used}",
+        f"&nbsp;|&nbsp; **Source:** `{rec.source}`",
         "",
         rec.summary,
-        "",
-        "**Recommended settings:**",
-        f"- **Hard-surface:** {'On' if s.get('hard_surface') else 'Off'}"
-        + (f" (strength {s.get('hard_surface_strength', 0):.2f})" if s.get("hard_surface") else ""),
-        f"- **CAD Quad OBJ:** {'On' if s.get('export_quads') else 'Off'}"
-        + (
-            f" — {int(s.get('quad_faces', 20000)):,} quads, "
-            f"{'feature-aligned' if s.get('quad_align') else 'even'} "
-            f"(angle {s.get('quad_feature_angle', 30):.0f}°)"
-            if s.get("export_quads")
-            else ""
-        ),
-        f"- **Sampling / detail:** Stage 1 {s.get('ss_steps', 25)} steps, Stage 2 {s.get('slat_steps', 25)} steps, "
-        f"simplify {s.get('simplify', 0.95):.2f}",
-        f"- **Background & cleanup:** `{s.get('bg_model', DEFAULT_BG_MODEL)}`, "
-        f"AI Cleanup {'On' if s.get('cleanup') else 'Off'}",
     ]
+    if rec.deep_pocket_risk in ("moderate", "high"):
+        badge = "HIGH" if rec.deep_pocket_risk == "high" else "MODERATE"
+        lines.extend(
+            [
+                "",
+                f"⚠️ **Enclosed / Deep-Pocket & Thin-Feature Risk ({badge}):** "
+                + (f"{rec.deep_pocket_reason} " if rec.deep_pocket_reason else "")
+                + DEEP_POCKET_GUIDANCE,
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            "**Recommended settings:**",
+            f"- **Hard-surface:** {'On' if s.get('hard_surface') else 'Off'}"
+            + (f" (strength {s.get('hard_surface_strength', 0):.2f})" if s.get("hard_surface") else ""),
+            f"- **CAD Quad OBJ:** {'On' if s.get('export_quads') else 'Off'}"
+            + (
+                f" — {int(s.get('quad_faces', 20000)):,} quads, "
+                f"{'feature-aligned' if s.get('quad_align') else 'even'} "
+                f"(angle {s.get('quad_feature_angle', 30):.0f}°)"
+                if s.get("export_quads")
+                else ""
+            ),
+            f"- **Sampling / detail:** Stage 1 {s.get('ss_steps', 25)} steps, Stage 2 {s.get('slat_steps', 25)} steps, "
+            f"simplify {s.get('simplify', 0.95):.2f}, texture bake `{s.get('texture_mode', DEFAULT_TEXTURE_MODE)}`",
+            f"- **Background & cleanup:** `{s.get('bg_model', DEFAULT_BG_MODEL)}`, "
+            f"AI Cleanup {'On' if s.get('cleanup') else 'Off'}",
+        ]
+    )
     if "multi_image_mode" in s:
         lines.append(f"- **Multi-image mode:** `{s['multi_image_mode']}`")
     if rec.tips:
@@ -1273,4 +1902,4 @@ def format_recommendation_md(rec: Recommendation, applied: bool = False) -> str:
     if applied:
         lines.append("")
         lines.append("✅ **Applied recommended settings to the controls below.**")
-    return "\n".join(lines)
+    return redact_secrets("\n".join(lines))

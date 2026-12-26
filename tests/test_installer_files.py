@@ -96,6 +96,8 @@ def test_build_zip_portable_folder(tmp_path):
                        capture_output=True, text=True, timeout=600)
     assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
     z = out / f"QuokkaForm-{VERSION}-portable.zip"
+    sc = out / f"QuokkaForm-{VERSION}-portable.zip.sha256"
+    assert sc.is_file() and z.name in sc.read_text(encoding="utf-8")
     names = set(zipfile.ZipFile(z).namelist())
     for must in ("QuokkaForm/app/desktop.py", "QuokkaForm/app/stubs/kaolin/utils/testing.py",
                  "QuokkaForm/TRELLIS/trellis/pipelines/__init__.py",
@@ -116,7 +118,7 @@ def test_expert_edition_consistent():
     from app.backend import history, instance
     from app.version import APP_TITLE, EDITION, NUMERIC_VERSION
 
-    assert VERSION == "2.0.0-beta" and NUMERIC_VERSION == "2.0.0" and EDITION == "Expert" and APP_TITLE == "QuokkaForm Images To Mesh Expert"
+    assert VERSION == "2.0.1-beta" and NUMERIC_VERSION == "2.0.1" and EDITION == "Expert" and APP_TITLE == "QuokkaForm Images To Mesh Expert"
     assert re.fullmatch(r"\d+\.\d+\.\d+", NUMERIC_VERSION)          # VersionInfoVersion must be numeric
     assert f'#define AppNumericVersion "{NUMERIC_VERSION}"' in ISS
     assert "VersionInfoVersion={#AppNumericVersion}" in ISS
@@ -124,9 +126,9 @@ def test_expert_edition_consistent():
     assert "AppId={{63F6A6D6-7F24-49B2-BDBF-247F132F2EF4}" in ISS   # same AppId: in-place upgrade over 0.9.x
     assert r'#define RuntimeDir "{localappdata}\QuokkaForm\runtime"' in ISS
     assert instance.APP_TITLE == ui_theme.TITLE == desktop.TITLE == APP_TITLE
-    assert history.APP_VERSION == "2.0.0-beta Expert"
+    assert history.APP_VERSION == "2.0.1-beta Expert"
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     install = (ROOT / "INSTALL_WINDOWS.txt").read_text(encoding="utf-8")
-    assert "QuokkaForm-Setup-2.0.0-beta.exe" in readme and "## Updating" in readme and "Expert" in readme
-    assert "QuokkaForm-Setup-2.0.0-beta.exe" in install and "QuokkaForm-2.0.0-beta-portable.zip" in install
+    assert "QuokkaForm-Setup-2.0.1-beta.exe" in readme and "## Updating" in readme and "Expert" in readme
+    assert "QuokkaForm-Setup-2.0.1-beta.exe" in install and "QuokkaForm-2.0.1-beta-portable.zip" in install
     assert "0.9.2.exe" not in readme + install

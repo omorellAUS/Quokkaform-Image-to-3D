@@ -224,9 +224,19 @@ def build(out: Path, trellis_src=None, uv_zip=None, python=None, make_zip=True) 
             start = dest / "README_START_HERE.txt"
             if start.is_file():
                 z.write(start, start.name)
-        log(f"Wrote {zpath} ({zpath.stat().st_size / 1024 ** 2:.1f} MB)")
+        sc = write_sha256_sidecar(zpath)
+        log(f"Wrote {zpath} ({zpath.stat().st_size / 1024 ** 2:.1f} MB) + {sc.name}")
         return zpath
     return dest
+
+
+def write_sha256_sidecar(artifact: Path) -> Path:
+    """Write <artifact>.sha256 in standard '<hex>  <filename>' format (for portable ZIP and .exe builds)."""
+    artifact = Path(artifact)
+    digest = sha256(artifact)
+    sidecar = artifact.with_name(artifact.name + ".sha256")
+    sidecar.write_text(f"{digest}  {artifact.name}\n", encoding="utf-8")
+    return sidecar
 
 
 def main(argv=None) -> int:
@@ -238,7 +248,12 @@ def main(argv=None) -> int:
     ap.add_argument("--no-zip", action="store_true", help="only build the folder")
     ap.add_argument("--relock", action="store_true", help="regenerate installer/requirements-lock-win.txt and exit")
     ap.add_argument("--uv", default="uv", help="uv executable for --relock")
+    ap.add_argument("--sha256", help="write a .sha256 sidecar for an existing file (e.g. .exe installer) and exit")
     a = ap.parse_args(argv)
+    if a.sha256:
+        sc = write_sha256_sidecar(Path(a.sha256))
+        log(f"Wrote {sc}")
+        return 0
     if a.relock:
         relock(a.uv)
         return 0

@@ -165,6 +165,7 @@ def run_pipeline(
     nurbs_spacing=5,
     hard_surface=False,
     hard_surface_strength=0.5,
+    llm_rec_state=None,
     progress=gr.Progress(),
 ):
     if batch.active() is not None:
@@ -197,6 +198,18 @@ def run_pipeline(
         progress(frac, desc=desc)
 
     meta = {}
+    if isinstance(llm_rec_state, dict) and llm_rec_state.get("source"):
+        meta["llm_assist"] = llm_assist.Recommendation.from_dict(llm_rec_state).metadata()
+    else:
+        meta["llm_assist"] = {
+            "source": "offline_rules",
+            "provider": "offline",
+            "model": "",
+            "vram_unloaded": None,
+            "goal": llm_assist.DEFAULT_GOAL,
+            "deep_pocket_risk": "none",
+            "deep_pocket_reason": "",
+        }
     kind = "multi" if len(images) > 1 else "single"
     if input_mode == "video":
         kind = "video"
@@ -692,10 +705,13 @@ def ui_reset_settings():
 
 # ---- AI Settings Assistant (LLM) ----
 
-def _llm_config_from_ui(provider, ollama_url, ollama_model, cloud_model, api_key) -> dict:
+def _llm_config_from_ui(
+    provider, ollama_url, ollama_model, cloud_model, api_key, allow_plaintext=False
+) -> dict:
     cfg = llm_assist.load_config()
     p = provider if provider in llm_assist.PROVIDERS else "offline"
     cfg["provider"] = p
+    cfg["allow_plaintext_key_fallback"] = bool(allow_plaintext)
     if isinstance(ollama_url, str) and ollama_url.strip():
         cfg["ollama_url"] = ollama_url.strip().rstrip("/")
     if p == "ollama":
@@ -722,7 +738,8 @@ def llm_load_ui():
         gr.update(value=cfg["models"].get("ollama", llm_assist.DEFAULT_MODELS["ollama"]), visible=is_ollama),
         gr.update(value=cloud_model, visible=is_cloud),
         gr.update(value=api_key, visible=is_cloud),
-        f"Using **{llm_assist.PROVIDERS[p]}**.",
+        gr.update(value=bool(cfg.get("allow_plaintext_key_fallback", False)), visible=is_cloud),
+        f"Using **{llm_assist.PROVIDERS[p]}** (key storage: {cfg.get('key_storage', 'session_only')}).",
     )
 
 
@@ -738,7 +755,7 @@ def llm_on_provider_change(provider):
         "Offline analyzer needs no API key or extra VRAM."
         if p == "offline"
         else ("Click **Refresh Ollama models** to detect vision-capable models." if is_ollama
-              else f"Enter your **{llm_assist.PROVIDERS[p]}** API key and click **Save assistant settings**.")
+              else f"Enter your **{llm_assist.PROVIDERS[p]}** API key (stored in Windows Credential Manager when available).")
     )
     return (
         gr.update(value=cfg["ollama_url"], visible=is_ollama),
@@ -746,6 +763,7 @@ def llm_on_provider_change(provider):
         gr.update(value=ollama_model, visible=is_ollama),
         gr.update(value=cloud_model, visible=is_cloud),
         gr.update(value=api_key, visible=is_cloud),
+        gr.update(value=bool(cfg.get("allow_plaintext_key_fallback", False)), visible=is_cloud),
         hint,
     )
 
@@ -772,33 +790,34 @@ def llm_refresh_ollama(ollama_url, current_model):
     return gr.update(choices=labels, value=chosen), msg
 
 
-def llm_save_settings(provider, ollama_url, ollama_model, cloud_model, api_key):
-    cfg = _llm_config_from_ui(provider, ollama_url, ollama_model, cloud_model, api_key)
-    saved_path = llm_assist.save_config(cfg)
+def llm_save_settings(provider, ollama_url, ollama_model, cloud_model, api_key, allow_plaintext=False):
+    cfg = _llm_config_from_ui(provider, ollama_url, ollama_model, cloud_model, api_key, allow_plaintext)
+    saved_path, storage_note = llm_assist.save_config(cfg)
     if not saved_path:
         return "❌ Could not save assistant settings."
     p = cfg["provider"]
     model = cfg["models"].get(p, "")
     extra = f" ({model})" if model and p != "offline" else ""
-    return f"✅ Saved assistant settings: **{llm_assist.PROVIDERS[p]}**{extra}."
+    note = f" {storage_note}" if storage_note else ""
+    return f"✅ Saved assistant settings: **{llm_assist.PROVIDERS[p]}**{extra}.{note}"
 
 
-def llm_test_connection(provider, ollama_url, ollama_model, cloud_model, api_key):
-    cfg = _llm_config_from_ui(provider, ollama_url, ollama_model, cloud_model, api_key)
+def llm_test_connection(provider, ollama_url, ollama_model, cloud_model, api_key, allow_plaintext=False):
+    cfg = _llm_config_from_ui(provider, ollama_url, ollama_model, cloud_model, api_key, allow_plaintext)
     ok, msg = llm_assist.test_connection(cfg)
     return ("✅ " if ok else "❌ ") + msg
 
 
 def llm_scan_photo(
     input_mode, input_image, multi_images, video_state, video_pick,
-    goal, provider, ollama_url, ollama_model, cloud_model, api_key,
+    goal, provider, ollama_url, ollama_model, cloud_model, api_key, allow_plaintext=False,
 ):
     images = _collect_images(input_mode, input_image, multi_images, video_state, video_pick)
-    cfg = _llm_config_from_ui(provider, ollama_url, ollama_model, cloud_model, api_key)
+    cfg = _llm_config_from_ui(provider, ollama_url, ollama_model, cloud_model, api_key, allow_plaintext)
     try:
         rec = llm_assist.analyze_images(images, config=cfg, goal=goal or llm_assist.DEFAULT_GOAL)
     except (ValueError, RuntimeError) as e:
-        raise gr.Error(str(e)) from None
+        raise gr.Error(llm_assist.redact_secrets(str(e))) from None
     except Exception as e:
         raise gr.Error(f"Settings scan failed: {type(e).__name__}") from None
     return rec.to_dict(), llm_assist.format_recommendation_md(rec, applied=False), gr.update(interactive=True)
@@ -1330,10 +1349,16 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                 )
                 llm_api_key = gr.Textbox(
                     value="",
-                    label="API key (stored locally, masked)",
+                    label="API key (Windows Credential Manager when available; masked)",
                     type="password",
                     visible=False,
                     max_lines=1,
+                )
+                llm_plaintext_fallback = gr.Checkbox(
+                    value=False,
+                    label="Allow plaintext key fallback in settings.json (only if Windows Credential Manager is unavailable)",
+                    info="Leave unchecked on Windows (uses Windows Credential Manager) or to keep keys session-only in memory.",
+                    visible=False,
                 )
                 with gr.Row():
                     llm_save_btn = gr.Button("Save assistant settings", variant="primary")
@@ -1367,19 +1392,20 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
         _btn.click(ui_save_settings, inputs=settings_inputs, api_name=False, queue=False, show_progress="hidden")
     reset_settings_btn.click(ui_reset_settings, outputs=settings_inputs + [settings_status], api_name=False)
 
-    llm_cfg_inputs = [llm_provider, llm_ollama_url, llm_ollama_model, llm_cloud_model, llm_api_key]
+    llm_cfg_inputs = [llm_provider, llm_ollama_url, llm_ollama_model, llm_cloud_model, llm_api_key, llm_plaintext_fallback]
     llm_apply_outputs = [setting_components[k] for k in llm_assist.APPLY_KEYS] + [llm_rec_md]
     demo.load(
         llm_load_ui,
         outputs=[llm_provider, llm_ollama_url, llm_ollama_refresh, llm_ollama_model,
-                 llm_cloud_model, llm_api_key, llm_setup_status],
+                 llm_cloud_model, llm_api_key, llm_plaintext_fallback, llm_setup_status],
         api_name=False,
         queue=False,
     )
     llm_provider.change(
         llm_on_provider_change,
         inputs=[llm_provider],
-        outputs=[llm_ollama_url, llm_ollama_refresh, llm_ollama_model, llm_cloud_model, llm_api_key, llm_setup_status],
+        outputs=[llm_ollama_url, llm_ollama_refresh, llm_ollama_model, llm_cloud_model,
+                 llm_api_key, llm_plaintext_fallback, llm_setup_status],
         api_name=False,
         queue=False,
     )
@@ -1475,6 +1501,7 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
             nurbs_spacing,
             hard_surface,
             hard_surface_strength,
+            llm_rec_state,
         ],
         outputs=[
             processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box,

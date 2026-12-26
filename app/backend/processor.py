@@ -488,6 +488,8 @@ def run_generation(
     if render_video:
         job = TurntableJob(os.path.join(tempfile.mkdtemp(prefix="video_"), "turntable.mp4"), video_seconds,
                            video_options or check_video_options())
+    from . import llm_assist as _llm_assist, model as _model_mod
+    _vram_unloaded = _llm_assist.prepare_vram_for_trellis()
     try:
         mesh = generate_mesh(
             processed if len(processed) > 1 else processed[0],
@@ -540,6 +542,16 @@ def run_generation(
         extra["cleanup"] = dict(cleanup)
     if stats.get("cad_quads"):
         extra["cad_quads"] = {k: v for k, v in stats["cad_quads"].items() if k != "extents"}
+    if stats.get("stages"):
+        extra["stages"] = stats["stages"]
+    extra["attn_backend"] = _model_mod.ATTN_BACKEND
+    try:
+        import torch as _torch
+        extra["peak_vram_mb"] = round(_torch.cuda.max_memory_allocated() / (1024 ** 2), 1) if _torch.cuda.is_available() else None
+    except Exception:
+        extra["peak_vram_mb"] = None
+    if _vram_unloaded is not None:
+        extra["vram_unloaded"] = _vram_unloaded
     return RunResult(
         processed=processed, paths=paths, info=info, raw_path=raw_path, timer=timer,
         single=isinstance(input_image, Image.Image), video_job=job, video_seconds=video_seconds,

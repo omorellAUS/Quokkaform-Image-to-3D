@@ -17,8 +17,8 @@
 #define AppName "QuokkaForm"
 #define AppFullName "QuokkaForm Images To Mesh Expert"
 ; Keep in sync with app/version.py (tests/test_installer_files.py checks it)
-#define AppVersion "2.0.0-beta"
-#define AppNumericVersion "2.0.0"
+#define AppVersion "2.0.1-beta"
+#define AppNumericVersion "2.0.1"
 #define AppEdition "Expert"
 #define AppPublisher "Perth Resoles"
 #define SourceDir "..\dist\QuokkaForm"
@@ -198,84 +198,3 @@ begin
     Info.Height := ScaleY(44);
     Info.Caption := 'QuokkaForm and its Python runtime will be removed. Your downloaded models, settings and '
       + 'outputs are kept unless you tick them here:';
-
-    Y := ScaleY(66);
-    CbModels := TNewCheckBox.Create(Form);
-    CbModels.Parent := Form;
-    CbModels.Left := ScaleX(16);
-    CbModels.Top := Y;
-    CbModels.Width := Form.ClientWidth - ScaleX(32);
-    CbModels.Height := ScaleY(20);
-    CbModels.Caption := 'Delete the downloaded AI models (%LOCALAPPDATA%\QuokkaForm\models, about 4.3 GB)';
-
-    CbSettings := TNewCheckBox.Create(Form);
-    CbSettings.Parent := Form;
-    CbSettings.Left := ScaleX(16);
-    CbSettings.Top := Y + ScaleY(28);
-    CbSettings.Width := Form.ClientWidth - ScaleX(32);
-    CbSettings.Height := ScaleY(20);
-    CbSettings.Caption := 'Delete my remembered settings (%APPDATA%\QuokkaForm)';
-
-    CbOutputs := TNewCheckBox.Create(Form);
-    CbOutputs.Parent := Form;
-    CbOutputs.Left := ScaleX(16);
-    CbOutputs.Top := Y + ScaleY(56);
-    CbOutputs.Width := Form.ClientWidth - ScaleX(32);
-    CbOutputs.Height := ScaleY(20);
-    CbOutputs.Caption := 'Delete ALL my 3D models in Documents\QuokkaForm\outputs';
-
-    OkButton := TNewButton.Create(Form);
-    OkButton.Parent := Form;
-    OkButton.Caption := 'Uninstall';
-    OkButton.Width := ScaleX(90);
-    OkButton.Height := ScaleY(26);
-    OkButton.Left := Form.ClientWidth - ScaleX(16 + 90 + 8 + 90);
-    OkButton.Top := Form.ClientHeight - ScaleY(42);
-    OkButton.ModalResult := mrOk;
-    OkButton.Default := True;
-
-    CancelButton := TNewButton.Create(Form);
-    CancelButton.Parent := Form;
-    CancelButton.Caption := 'Cancel';
-    CancelButton.Width := ScaleX(90);
-    CancelButton.Height := ScaleY(26);
-    CancelButton.Left := Form.ClientWidth - ScaleX(16 + 90);
-    CancelButton.Top := Form.ClientHeight - ScaleY(42);
-    CancelButton.ModalResult := mrCancel;
-    CancelButton.Cancel := True;
-
-    Result := Form.ShowModal = mrOk;
-    if Result then
-    begin
-      DeleteModels := CbModels.Checked;
-      DeleteSettings := CbSettings.Checked;
-      DeleteOutputs := CbOutputs.Checked;
-    end;
-  finally
-    Form.Free;
-  end;
-end;
-
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-var
-  Data: String;
-begin
-  if CurUninstallStep <> usPostUninstall then
-    Exit;
-  Data := ExpandConstant('{localappdata}\QuokkaForm');
-  { always: the Python runtime, download cache, logs and the window profile }
-  DelTree(Data + '\runtime', True, True, True);
-  DelTree(Data + '\cache', True, True, True);
-  DelTree(Data + '\logs', True, True, True);
-  DelTree(Data + '\webview', True, True, True);
-  if DeleteModels then
-    DelTree(Data + '\models', True, True, True);
-  RemoveDir(Data);  { only succeeds when nothing is left }
-  if DeleteSettings then
-    DelTree(ExpandConstant('{userappdata}\QuokkaForm'), True, True, True);
-  if DeleteOutputs then
-  begin
-    DelTree(ExpandConstant('{userdocs}\QuokkaForm\outputs'), True, True, True);
-    RemoveDir(ExpandConstant('{userdocs}\QuokkaForm'));
-  end;
-end;

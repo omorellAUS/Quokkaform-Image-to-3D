@@ -57,6 +57,7 @@ import contextlib
 import os
 import sys
 import tempfile
+import time
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -304,9 +305,20 @@ def export_meshes(
         output_dir = tempfile.mkdtemp(prefix="mesh_")
     os.makedirs(output_dir, exist_ok=True)
 
+    stages: dict = {}
+
     # Z-up print mesh, decimated first (if asked) so the target size is
     # exact for the mesh that is actually written.
     zmesh = print_mesh(raw)
+    raw_preview_factor = scale_factor(zmesh.extents, target_size_mm, size_axis)
+    raw_ext = [round(float(v) * (raw_preview_factor if raw_preview_factor != 1.0 else 1.0), 3) for v in zmesh.extents]
+    stages["raw_trellis"] = {
+        "status": "ok",
+        "vertices": int(len(zmesh.vertices)),
+        "faces": int(len(zmesh.faces)),
+        "watertight": bool(zmesh.is_watertight),
+        "bbox_mm": raw_ext,
+    }
     co_all = dict(cad_options or {})
     sharp = float(co_all.get("sharpen") or 0.0)
     sharp_line = None
@@ -315,12 +327,30 @@ def export_meshes(
         # and the quads (the GLB keeps the textured TRELLIS mesh)
         from .sharpen import sharpen, report_line as sharp_report
 
+        _t_sharp = time.perf_counter()
         zmesh, sinfo = sharpen(zmesh, sharp)
+        _dt_sharp = round(time.perf_counter() - _t_sharp, 3)
         sharp_line = sharp_report(sinfo)
+        _sh_ext = [round(float(v) * (raw_preview_factor if raw_preview_factor != 1.0 else 1.0), 3) for v in zmesh.extents]
+        stages["sharpen"] = {
+            "status": "ok",
+            "strength": sinfo["strength"],
+            "planes": sinfo["planes"],
+            "moved_max": sinfo["moved_max"],
+            "sharp_edges_before": sinfo["before"]["sharp_edges"],
+            "sharp_edges_after": sinfo["after"]["sharp_edges"],
+            "vertices": int(len(zmesh.vertices)),
+            "faces": int(len(zmesh.faces)),
+            "watertight": bool(zmesh.is_watertight),
+            "bbox_mm": _sh_ext,
+            "elapsed_s": _dt_sharp,
+        }
         if stats is not None:
             stats["sharpen"] = {k: sinfo[k] for k in ("strength", "planes", "moved_max")}
             stats["sharpen"].update(sharp_edges_before=sinfo["before"]["sharp_edges"],
                                     sharp_edges_after=sinfo["after"]["sharp_edges"])
+    else:
+        stages["sharpen"] = {"status": "skipped"}
     zfull = zmesh
     target_faces = check_target_faces(target_faces)
     decimated = bool(target_faces) and 0 < int(target_faces) < len(zmesh.faces)
@@ -405,11 +435,13 @@ def export_meshes(
 
         from . import cad_features as _cf
 
+        _t_quads = time.perf_counter()
         with _cf.flat_test(**_cf.HARD_SURFACE_FLAT_TEST) if sharp > 0 else contextlib.nullcontext():
             qv, qp, rep, qsrc = cad_quad_mesh(
                 qmesh, int(quad_faces), align=co.get("align", True), feature_angle=co.get("feature_angle"),
                 group_flat=co.get("group_flat", True), flat_angle=co.get("flat_angle"),
                 adaptive=co.get("adaptive", True), return_source=True)
+        _dt_quads = round(time.perf_counter() - _t_quads, 3)
         path = os.path.join(output_dir, "model_quads.obj")
         write_obj(path, qv, qp, header=f"{rep['quads']} quads, {rep['triangles']} triangles, "
                                        f"{'watertight' if rep['watertight'] else 'open'}; units: "
@@ -426,6 +458,8 @@ def export_meshes(
             except Exception as e:  # the preview is optional
                 quad_line += f"\nRegions preview not written ({e})."
         nurbs = None
+        nurbs_err = None
+        _t_nurbs = time.perf_counter()
         if co.get("nurbs"):
             from . import cad_nurbs
 
@@ -439,20 +473,81 @@ def export_meshes(
                 paths["cad_3dm"] = npath
                 quad_line += "\n" + cad_nurbs.report_line(nurbs)
             except Exception as e:
+                nurbs_err = str(e)
                 quad_line += f"\nNURBS .3dm not written: {e}"
+        _dt_nurbs = round(time.perf_counter() - _t_nurbs, 3)
+
+        feat = rep.get("features") or {}
+        rinfo = feat.get("rebuild")
+        if isinstance(rinfo, dict):
+            if rinfo.get("rebuilt"):
+                rb_status = "rebuilt"
+            elif rinfo.get("error"):
+                rb_status = "failed"
+            else:
+                rb_status = "skipped"
+            stages["cad_rebuild"] = {
+                "status": rb_status,
+                "watertight": bool(qsrc.is_watertight) if isinstance(qsrc, trimesh.Trimesh) else None,
+                "vertices": int(len(qsrc.vertices)) if isinstance(qsrc, trimesh.Trimesh) else None,
+                "faces": int(len(qsrc.faces)) if isinstance(qsrc, trimesh.Trimesh) else None,
+                **{k: v for k, v in rinfo.items() if isinstance(v, (bool, int, float, str, type(None)))},
+            }
+        else:
+            stages["cad_rebuild"] = {"status": "skipped"}
+
+        q_ext = [round(float(v), 3) for v in (qv.max(axis=0) - qv.min(axis=0))] if len(qv) else [0.0, 0.0, 0.0]
+        stages["cad_quads"] = {
+            "status": "ok",
+            "vertices": int(len(qv)),
+            "faces": int(rep["faces"]),
+            "quads": int(rep["quads"]),
+            "triangles": int(rep["triangles"]),
+            "quad_ratio": float(rep["quad_ratio"]),
+            "watertight": bool(rep["watertight"]),
+            "bbox_mm": q_ext,
+            "mode": feat.get("mode", "uniform"),
+            "elapsed_s": _dt_quads,
+        }
+
+        if nurbs is not None:
+            stages["cad_3dm"] = {
+                "status": nurbs.get("status", "partial"),
+                "note": nurbs.get("note", ""),
+                "planes": int(nurbs["planes"]),
+                "nurbs": int(nurbs["nurbs"]),
+                "meshes": int(nurbs["meshes"]),
+                "max_mm": round(float(nurbs["max"]), 4),
+                "rms_mm": round(float(nurbs["rms"]), 4),
+                "edge_gap_mm": round(float(nurbs["edge_gap"]), 4),
+                "tolerance_mm": float(nurbs["tolerance"]),
+                "within": bool(nurbs["within"]),
+                "elapsed_s": _dt_nurbs,
+            }
+        elif co.get("nurbs"):
+            stages["cad_3dm"] = {"status": "na", "note": nurbs_err or "NURBS .3dm not written", "elapsed_s": _dt_nurbs}
+        else:
+            stages["cad_3dm"] = {"status": "na", "note": "NURBS .3dm export disabled"}
+
         if stats is not None:
             st = {k: rep[k] for k in ("faces", "quads", "triangles", "quad_ratio", "watertight",
                                       "boundary_edges", "nonmanifold_edges", "degenerate", "target")}
-            feat = rep.get("features") or {}
             st.update({k: feat[k] for k in ("mode", "regions", "flat", "curved", "adaptive", "note") if k in feat})
             if nurbs is not None:
-                st["nurbs"] = {k: nurbs[k] for k in ("planes", "nurbs", "meshes", "max", "rms", "edge_gap",
-                                                     "tolerance", "within")}
+                st["nurbs"] = {k: nurbs[k] for k in ("status", "note", "planes", "nurbs", "meshes", "max", "rms",
+                                                     "edge_gap", "tolerance", "within")}
             stats["cad_quads"] = st
+
+    if "cad_rebuild" not in stages:
+        stages["cad_rebuild"] = {"status": "skipped"}
+    if "cad_quads" not in stages:
+        stages["cad_quads"] = {"status": "skipped"}
+    if "cad_3dm" not in stages:
+        stages["cad_3dm"] = {"status": "na", "note": "NURBS .3dm export disabled"}
 
     x, y, z = zmesh.extents
     if stats is not None:
-        stats.update(extents_mm=[round(float(v), 3) for v in (x, y, z)], scaled=scaled)
+        stats.update(extents_mm=[round(float(v), 3) for v in (x, y, z)], scaled=scaled, stages=stages)
     unit = "mm" if scaled else "raw units (not scaled)"
     lines = [
         f"Size (STL/OBJ/PLY): {x:.1f} x {y:.1f} x {z:.1f} {unit}  (X x Y x Z, Z-up)",

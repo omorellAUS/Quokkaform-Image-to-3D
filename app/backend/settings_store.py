@@ -188,7 +188,8 @@ def validate(values: Dict[str, Any], log: Optional[Callable] = None) -> Dict[str
             out[k] = SCHEMA[k][1](v)
         except (ValueError, TypeError) as e:
             if log:
-                log(f"[settings] ignoring {k}={v!r} ({e}); using the default {DEFAULTS[k]!r}")
+                from . import llm_assist as _llm_assist
+                log(_llm_assist.redact_secrets(f"[settings] ignoring {k}={v!r} ({e}); using the default {DEFAULTS[k]!r}"))
     return out
 
 

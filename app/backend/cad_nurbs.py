@@ -509,12 +509,31 @@ def export_3dm(path: str, V: np.ndarray, polys: List[List[int]], groups: List[st
     for g, a in zip(groups, pa):
         a_of[g] += float(a)
     a_tot = max(sum(a_of.values()), 1e-30)
-    return dict(fitted_area=sum(a_of[x["group"]] for x in fitted) / a_tot,
-                path=path, faces=faces, planes=sum(x["kind"] == "plane" for x in faces),
-                nurbs=sum(x["kind"] == "nurbs" for x in faces), meshes=sum(x["kind"] == "mesh" for x in faces),
-                max=all_d_max, rms=float(np.sqrt(sq_sum / max(n_pts, 1))),
+    planes_n = sum(x["kind"] == "plane" for x in faces)
+    nurbs_n = sum(x["kind"] == "nurbs" for x in faces)
+    meshes_n = sum(x["kind"] == "mesh" for x in faces)
+    rms_val = float(np.sqrt(sq_sum / max(n_pts, 1)))
+    within_val = all(x["max"] <= tolerance + 1e-9 for x in fitted)
+    if planes_n + nurbs_n == 0:
+        fit_status = "na"
+        why = notes[0].split(": ", 1)[-1] if notes else "no region could be fitted"
+        fit_note = f"no surface could be fitted ({why})"
+    elif meshes_n == 0 and within_val:
+        fit_status = "fitted"
+        fit_note = f"{planes_n} planar + {nurbs_n} NURBS fitted within {tolerance:g} mm (max {all_d_max:.3f} mm)"
+    else:
+        fit_status = "partial"
+        fit_note = (
+            f"{planes_n} planar + {nurbs_n} NURBS fitted, {meshes_n} mesh fallback(s); "
+            f"max {all_d_max:.3f} mm vs {tolerance:g} mm tolerance"
+        )
+    return dict(status=fit_status, note=fit_note,
+                fitted_area=sum(a_of[x["group"]] for x in fitted) / a_tot,
+                path=path, faces=faces, planes=planes_n,
+                nurbs=nurbs_n, meshes=meshes_n,
+                max=all_d_max, rms=rms_val,
                 edge_gap=max((x["edge_gap"] for x in fitted), default=0.0), tolerance=tolerance,
-                within=all(x["max"] <= tolerance + 1e-9 for x in fitted), notes=notes, joined=False)
+                within=within_val, notes=notes, joined=False)
 
 
 def report_line(rep: dict) -> str:

@@ -45,7 +45,7 @@ REPORT_DIR = "batch_reports"
 JOB_COLUMNS = ["#", "Job", "Inputs", "Scale mode", "Size mm", "Axis", "Turntable mm", "Known height mm",
                "Preset", "Cleanup", "Quads"]
 REPORT_COLUMNS = ["#", "Job", "Kind", "Inputs", "Status", "Seconds", "Folder", "Width mm", "Depth mm",
-                  "Height mm", "Scale", "Quad ratio", "Message"]
+                  "Height mm", "Scale", "Quad ratio", "attn_backend", "peak_vram_mb", "Message"]
 _AXES = {"height": "z", "h": "z", "z": "z", "width": "x", "w": "x", "x": "x", "depth": "y", "d": "y", "y": "y",
          "longest": "longest", "longest side": "longest"}
 _YES = {"yes", "y", "on", "true", "1", "x"}
@@ -248,7 +248,7 @@ class Batch:
             self.items.append({"name": j["name"], "path": j["paths"][0], "paths": list(j["paths"]),
                                "kind": j["kind"], "status": "queued", "seconds": None, "folder": None,
                                "message": "", "overrides": overrides.get(j["name"], {}), "size_mm": None,
-                               "scale": "", "quad_ratio": None})
+                               "scale": "", "quad_ratio": None, "attn_backend": "", "peak_vram_mb": None})
         self.report_path: Optional[str] = None
         self.report_note = ""
         self.current: Optional[int] = None
@@ -372,6 +372,8 @@ class Batch:
         extra = job.result.extra or {}
         item["size_mm"] = extra.get("extents_mm")
         item["scale"] = _scale_note(extra.get("scale") or {}, settings)
+        item["attn_backend"] = extra.get("attn_backend") or ""
+        item["peak_vram_mb"] = extra.get("peak_vram_mb")
         if (extra.get("scale") or {}).get("warning"):
             item["message"] = str(extra["scale"]["warning"]).splitlines()[0]
         if extra.get("cad_quads"):
@@ -405,6 +407,8 @@ class Batch:
                         it["status"], "" if it["seconds"] is None else it["seconds"], it["folder"] or "",
                         *[("" if v == "" else round(float(v), 1)) for v in ext[:3]], it["scale"],
                         "" if it["quad_ratio"] is None else f"{100 * it['quad_ratio']:.1f}%",
+                        it.get("attn_backend") or "",
+                        "" if it.get("peak_vram_mb") is None else f"{float(it['peak_vram_mb']):.1f}",
                         " ".join(str(it["message"] or "").split())])
         return out
 

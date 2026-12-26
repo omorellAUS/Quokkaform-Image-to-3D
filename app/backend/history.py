@@ -250,14 +250,16 @@ class Run:
             self.meta["settings"] = settings
         if extra:
             self.meta.update(extra)
-        (self.folder / "settings.json").write_text(json.dumps(self.meta, indent=2, default=str), encoding="utf-8")
-        log = [f"QuokkaForm {APP_VERSION} - {self.meta['created']} - status: {status}"]
+        from . import llm_assist as _llm_assist
+        safe_meta = _llm_assist.redact_secrets(self.meta)
+        (self.folder / "settings.json").write_text(json.dumps(safe_meta, indent=2, default=str), encoding="utf-8")
+        log = [f"QuokkaForm {APP_VERSION} - {safe_meta['created']} - status: {status}"]
         if error:
-            log += ["", "ERROR: " + error]
+            log += ["", "ERROR: " + _llm_assist.redact_secrets(error)]
         if info:
-            log += ["", "=== Export info ===", info]
+            log += ["", "=== Export info ===", _llm_assist.redact_secrets(info)]
         if console:
-            log += ["", "=== Console ===", console]
+            log += ["", "=== Console ===", _llm_assist.redact_secrets(console)]
         (self.folder / "log.txt").write_text("\n".join(log) + "\n", encoding="utf-8")
 
 

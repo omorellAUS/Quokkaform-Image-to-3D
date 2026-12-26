@@ -78,6 +78,8 @@ _offloaded = False  # models moved to system RAM to make room (offload_pipeline)
 
 def get_pipeline(device: str = "cuda"):
     global _pipeline, _offloaded
+    from . import llm_assist
+    llm_assist.prepare_vram_for_trellis()
     if _pipeline is not None:
         if _offloaded:
             print("Moving TRELLIS models back to the GPU ...", flush=True)
