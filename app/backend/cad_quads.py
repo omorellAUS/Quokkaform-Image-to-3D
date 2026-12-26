@@ -447,6 +447,35 @@ def _crease(align, fa):
     return float(fa) if align else 0.0
 
 
+BBOX_PARITY_MIN_RATIO = 0.85  # X, Y, and Z extents must each retain >= 85% of input (catches height/body clipping)
+
+
+def check_bbox_parity(src_extents, out_extents, min_ratio: float = BBOX_PARITY_MIN_RATIO,
+                      min_axis_mm: float = 1e-3) -> dict:
+    """Explicit 3-axis bounding-box parity check (X, Y, Z independently, not just longest side)."""
+    src = np.asarray(src_extents, dtype=np.float64)
+    out = np.asarray(out_extents, dtype=np.float64)
+    ratios = {}
+    failed = []
+    for ax, s, o in zip(("x", "y", "z"), src, out):
+        if s > min_axis_mm:
+            r = float(o / s)
+            ratios[ax] = r
+            if r < min_ratio:
+                failed.append(f"{ax}={o:.2f}/{s:.2f} mm ({r:.1%})")
+        else:
+            ratios[ax] = 1.0
+    min_r = min(ratios.values()) if ratios else 1.0
+    return {
+        "ok": len(failed) == 0,
+        "ratios": ratios,
+        "min_ratio": float(min_r),
+        "src_extents": [float(x) for x in src],
+        "out_extents": [float(x) for x in out],
+        "failed_axes": failed,
+    }
+
+
 def _compact(v, polys):
     used = sorted({i for p in polys for i in p})
     if len(used) == len(v):
@@ -475,6 +504,7 @@ def cad_quad_mesh(mesh: trimesh.Trimesh, target_quads: int = DEFAULT_QUADS, trie
     fa = cf.check_angle(feature_angle, cf.FEATURE_ANGLE, 5.0, 90.0)
     fl = cf.check_angle(flat_angle, cf.FLAT_ANGLE, 0.5, 30.0)
     m, sd, rinfo = prepare_closed(mesh, target)
+    src_ext = np.asarray(m.extents, dtype=np.float64)
     h = float(np.sqrt(m.area / target))
     groups = None
     feat = dict(mode="uniform", align=bool(align), group_flat=bool(group_flat), feature_angle=fa if align else None,
@@ -492,6 +522,10 @@ def cad_quad_mesh(mesh: trimesh.Trimesh, target_quads: int = DEFAULT_QUADS, trie
                                       f"set {FEATURE_MAX_QUADS:,} or fewer for edge-aligned quads")
             with _quiet_stdout():
                 v, polys, groups, info = cf.feature_remesh(mf, target, align, fa, group_flat, fl, adaptive)
+            feat_ext = v.max(axis=0) - v.min(axis=0) if len(v) else np.zeros(3)
+            bp_feat = check_bbox_parity(src_ext, feat_ext)
+            if not bp_feat["ok"]:
+                raise cf.FeatureError(f"3-axis bounding-box parity failed ({', '.join(bp_feat['failed_axes'])})")
             rep = analyse(v, polys)
             feat.update(mode="feature", adaptive=bool(info["adaptive"]), crease_edges=int(info["crease_edges"]))
         except Exception as e:  # FeatureError or anything unexpected: never lose the export
@@ -531,6 +565,7 @@ def cad_quad_mesh(mesh: trimesh.Trimesh, target_quads: int = DEFAULT_QUADS, trie
     except (TypeError, ValueError):
         rep["requested"] = None
     rep["extents"] = [float(x) for x in (hi - lo)]
+    rep["bbox_parity"] = check_bbox_parity(src_ext, hi - lo)
     if not group_flat:  # patches from the creases alone are not exported as groups
         groups = None
     if groups is not None and not os.environ.get("QF_NO_PATCH_SPLIT"):

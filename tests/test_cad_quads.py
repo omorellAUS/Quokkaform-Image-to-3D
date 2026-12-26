@@ -122,3 +122,102 @@ def test_unfold_removes_a_folded_quad():
     v2, left = _unfold(v, polys)
     assert before > 0 and left == 0
     assert np.abs(v2[2 * n + 2] - [2, 2, 0]).max() < 0.6
+
+
+def test_check_bbox_parity_catches_single_axis_clip():
+    # Toothless failure case: upper 70 mm chopped off
+    bad = cq.check_bbox_parity([50.1, 52.5, 100.0], [33.1, 36.0, 30.0])
+    assert not bad["ok"]
+    assert bad["ratios"]["z"] < 0.35
+    assert len(bad["failed_axes"]) == 3
+    # Single-axis clip even when longest side matches (X=100 preserved, Z clipped)
+    z_clip = cq.check_bbox_parity([100.0, 50.0, 50.0], [100.0, 50.0, 20.0])
+    assert not z_clip["ok"]
+    assert z_clip["ratios"]["x"] == pytest.approx(1.0)
+    assert z_clip["ratios"]["z"] == pytest.approx(0.4)
+    assert len(z_clip["failed_axes"]) == 1 and z_clip["failed_axes"][0].startswith("z=")
+    # Good 3-axis parity
+    good = cq.check_bbox_parity([50.1, 52.5, 100.0], [50.0, 52.4, 100.0])
+    assert good["ok"] and good["min_ratio"] >= 0.99
+
+
+def _synthetic_tall_figurine_on_base():
+    """100 mm tall sculpted organic figurine on a flat circular chess base (z=0)."""
+    # Build a single watertight lofted/sculpted surface of revolution with asymmetric lobes/wings
+    # and a flat circular bottom cap at z=0 (matching TRELLIS + flatten=True Toothless geometry).
+    n_z, n_t = 64, 48
+    zs = np.linspace(0.0, 100.0, n_z)
+    ts = np.linspace(0.0, 2 * np.pi, n_t, endpoint=False)
+    verts = [[0.0, 0.0, 0.0]]  # bottom center (id 0)
+    for z in zs:
+        if z < 15.0:
+            r_base = 17.0 - 0.25 * z
+        elif z < 35.0:
+            r_base = 13.25 - 0.2 * (z - 15.0)
+        elif z < 85.0:
+            r_base = 11.0 + 10.0 * np.sin((z - 35.0) / 50.0 * np.pi)
+        else:
+            r_base = max(1.5, 11.0 * (1.0 - (z - 85.0) / 16.0))
+        for th in ts:
+            # Asymmetric organic wings/head ridges above z=35
+            wing = 1.0 + (0.35 * np.cos(2 * th) + 0.15 * np.sin(3 * th)) * max(0.0, (z - 30.0) / 70.0)
+            r = r_base * wing
+            verts.append([r * np.cos(th), r * np.sin(th), z])
+    top_id = len(verts)
+    verts.append([0.0, 0.0, 100.0])
+    faces = []
+    # Bottom flat cap (outward normal -Z)
+    for j in range(n_t):
+        j1 = (j + 1) % n_t
+        faces.append([0, 1 + j1, 1 + j])
+    # Side rings
+    for iz in range(n_z - 1):
+        r0 = 1 + iz * n_t
+        r1 = 1 + (iz + 1) * n_t
+        for j in range(n_t):
+            j1 = (j + 1) % n_t
+            faces.append([r0 + j, r0 + j1, r1 + j1])
+            faces.append([r0 + j, r1 + j1, r1 + j])
+    # Top cap
+    r_last = 1 + (n_z - 1) * n_t
+    for j in range(n_t):
+        j1 = (j + 1) % n_t
+        faces.append([r_last + j, r_last + j1, top_id])
+    mesh = trimesh.Trimesh(np.asarray(verts, float), np.asarray(faces, np.int64), process=True)
+    trimesh.repair.fix_normals(mesh)
+    assert mesh.is_watertight
+    return mesh
+
+
+def test_tall_figurine_on_flat_base_preserves_3axis_extents():
+    """Toothless regression: tall sculpted figurine on a flat base must never clip to the base."""
+    fig = _synthetic_tall_figurine_on_base()
+    src_ext = fig.extents.copy()
+    v, polys, rep = cq.cad_quad_mesh(
+        fig, target_quads=4000, align=True, feature_angle=45.0, group_flat=True, adaptive=True
+    )
+    assert rep["watertight"] and rep["boundary_edges"] == 0 and rep["nonmanifold_edges"] == 0
+    assert rep["quad_ratio"] >= 0.95 and rep["degenerate"] == 0
+    bp = rep["bbox_parity"]
+    assert bp["ok"], bp
+    for ax, s, o in zip(("x", "y", "z"), src_ext, rep["extents"]):
+        assert o / s >= 0.90, f"axis {ax} clipped: {o:.2f} vs {s:.2f} mm"
+
+
+def test_cad_quad_mesh_falls_back_if_feature_remesh_clips_bbox(monkeypatch):
+    """Even if feature_remesh returns a watertight stub, 3-axis bbox parity rejects it and falls back."""
+    from app.backend import cad_features as cf
+
+    fig = _synthetic_tall_figurine_on_base()
+
+    def clipped_stub(mf, target, *args, **kwargs):
+        box = trimesh.creation.box((30.0, 30.0, 25.0))
+        v = np.asarray(box.vertices, float)
+        polys = [list(map(int, f)) for f in box.faces]
+        return v, polys, ["flat_001"] * len(polys), {"adaptive": False, "crease_edges": 12}
+
+    monkeypatch.setattr(cf, "feature_remesh", clipped_stub)
+    v, polys, rep = cq.cad_quad_mesh(fig, target_quads=2000, align=True, feature_angle=45.0, group_flat=True)
+    assert rep["features"]["mode"] == "uniform"
+    assert "bounding-box parity failed" in rep["features"]["note"]
+    assert rep["bbox_parity"]["ok"] and rep["bbox_parity"]["ratios"]["z"] >= 0.90

@@ -46,6 +46,11 @@ DEFAULT_SPACING_MM = 5.0
 MAX_CTRL = 40
 DEGREE = 3
 SMOOTHING = (1e-3, 1e-4, 1e-2)  # bending penalties tried per control-point grid
+MAX_ASSIGN_SAMPLES = 40_000     # total source-surface samples across all curved groups
+MAX_PATCH_SAMPLES = 8_000       # extra source-surface samples per curved group
+MAX_FIT_POINTS = 12_000         # cap on (uv, xyz) points passed to fit_surface per patch
+MAX_PROXIMITY_BYTES = 32 * 1024 * 1024   # 32 MiB worst-case ceiling per closest_point chunk
+MAX_FIT_ARRAY_BYTES = 64 * 1024 * 1024   # 64 MiB pre-allocation guard before fitting
 
 
 class NurbsError(RuntimeError):
@@ -82,24 +87,74 @@ def evaluate(ctrl: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
     return np.einsum("pi,pj,ijd->pd", Bu, Bv, ctrl)
 
 
+def _check_alloc_budget(n_points: int, nu: int, nv: int, max_bytes: int = MAX_FIT_ARRAY_BYTES) -> None:
+    """Guard point-array & normal-equation allocations before fitting so no single patch can OOM."""
+    n_ctrl = int(nu) * int(nv)
+    # Sparse A has at most (DEGREE+1)^2 = 16 nonzeros per row (float64 + int32 = 12 B),
+    # plus normal matrix M upper bound (n_ctrl^2 * 8 B) and xyz/uv buffers (n_points * 48 B).
+    est_bytes = int(n_points) * (16 * 12 + 48) + min(n_ctrl * n_ctrl, n_ctrl * 256) * 8
+    if est_bytes > max_bytes:
+        raise NurbsError(f"patch exceeds memory budget ({est_bytes / (1024 * 1024):.1f} MiB > "
+                         f"{max_bytes / (1024 * 1024):.1f} MiB for {n_points:,} pts, {nu}x{nv} grid)")
+
+
+def _sparse_row_kron(Bu, Bv):
+    """Row-wise Kronecker product of two CSR B-spline design matrices without dense intermediate."""
+    from scipy.sparse import csr_matrix
+
+    n_rows, nu = Bu.shape
+    nv = Bv.shape[1]
+    u_ptr, u_idx, u_dat = Bu.indptr, Bu.indices, Bu.data
+    v_ptr, v_idx, v_dat = Bv.indptr, Bv.indices, Bv.data
+    u_cnt = np.diff(u_ptr)
+    v_cnt = np.diff(v_ptr)
+    out_cnt = u_cnt * v_cnt
+    total_nnz = int(out_cnt.sum())
+    indptr = np.empty(n_rows + 1, dtype=np.int64)
+    indptr[0] = 0
+    np.cumsum(out_cnt, out=indptr[1:])
+    if total_nnz == 0:
+        return csr_matrix((n_rows, nu * nv), dtype=np.float64)
+    # Fast vectorized path when every row has the same nonzero count (standard degree-k BSpline: k+1)
+    if (u_cnt == u_cnt[0]).all() and (v_cnt == v_cnt[0]).all():
+        ku, kv = int(u_cnt[0]), int(v_cnt[0])
+        ui = u_idx.reshape(n_rows, ku)[:, :, None]
+        vi = v_idx.reshape(n_rows, kv)[:, None, :]
+        ud = u_dat.reshape(n_rows, ku)[:, :, None]
+        vd = v_dat.reshape(n_rows, kv)[:, None, :]
+        indices = (ui * nv + vi).reshape(-1)
+        data = (ud * vd).reshape(-1)
+        return csr_matrix((data, indices, indptr), shape=(n_rows, nu * nv))
+    indices = np.empty(total_nnz, dtype=np.int64)
+    data = np.empty(total_nnz, dtype=np.float64)
+    pos = 0
+    for r in range(n_rows):
+        ui = u_idx[u_ptr[r]:u_ptr[r + 1]]
+        ud = u_dat[u_ptr[r]:u_ptr[r + 1]]
+        vi = v_idx[v_ptr[r]:v_ptr[r + 1]]
+        vd = v_dat[v_ptr[r]:v_ptr[r + 1]]
+        k = len(ui) * len(vi)
+        if k:
+            indices[pos:pos + k] = (ui[:, None] * nv + vi[None, :]).ravel()
+            data[pos:pos + k] = (ud[:, None] * vd[None, :]).ravel()
+            pos += k
+    return csr_matrix((data, indices, indptr), shape=(n_rows, nu * nv))
+
+
 def fit_surface(uv: np.ndarray, xyz: np.ndarray, nu: int, nv: int, weights: Optional[np.ndarray] = None,
                 smooth: float = 1e-4, closed_u: bool = False) -> np.ndarray:
     """Least-squares tensor B-spline (degree 3) control grid (nu, nv, 3).
 
     closed_u: the first and last control-point columns are the same unknowns, so the
     u = 0 and u = 1 edges coincide (a closed band, e.g. a cylinder side; C0 seam)."""
-    from scipy.sparse import diags, identity, kron, vstack
+    from scipy.sparse import csr_matrix, diags, identity, kron, vstack
     from scipy.sparse.linalg import spsolve
 
+    _check_alloc_budget(len(uv), nu, nv)
     Bu = design(uv[:, 0], nu)
     Bv = design(uv[:, 1], nv)
-    # row-wise Kronecker product
-    Bu_d, Bv_d = Bu.toarray(), Bv.toarray()
-    A = (Bu_d[:, :, None] * Bv_d[:, None, :]).reshape(len(uv), nu * nv)
+    A = _sparse_row_kron(Bu, Bv)
     w = np.ones(len(uv)) if weights is None else weights
-    from scipy.sparse import csr_matrix
-
-    A = csr_matrix(A)
     W = diags(w)
 
     def d2(n):
@@ -247,8 +302,40 @@ def _surface_samples(ctrl, uv_data, periodic_u):
     return evaluate(ctrl, uv[:, 0], uv[:, 1])
 
 
+def _safe_closest_point(mesh: trimesh.Trimesh, points: np.ndarray,
+                        max_bytes: int = MAX_PROXIMITY_BYTES) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Chunked trimesh.proximity.closest_point with a hard worst-case memory cap.
+
+    Prevents rtree candidate explosions (e.g. (263M, 3) float64 = 5.9 GiB) when querying
+    many points or points far from a dense triangle mesh."""
+    pts = np.asarray(points, dtype=np.float64)
+    n = len(pts)
+    if n == 0:
+        return np.empty((0, 3), dtype=np.float64), np.empty(0, dtype=np.float64), np.empty(0, dtype=np.int64)
+    n_faces = max(len(mesh.faces), 1)
+    # Worst-case every point intersects every triangle: 24 B per (point, tri) candidate
+    safe_chunk = max(16, min(1024, (max_bytes // 24) // n_faces))
+    # Fast-path: if points are close to the mesh surface, larger batches are safe and faster
+    from scipy.spatial import cKDTree
+    vd, _ = cKDTree(mesh.vertices).query(pts)
+    bbox_diag = float(np.linalg.norm(mesh.extents)) if len(mesh.vertices) else 1.0
+    near_thresh = max(0.05 * bbox_diag, 1e-3)
+    cp_out = np.empty((n, 3), dtype=np.float64)
+    d_out = np.empty(n, dtype=np.float64)
+    tid_out = np.empty(n, dtype=np.int64)
+    i = 0
+    while i < n:
+        step = min(512, n - i) if float(vd[i:i + min(512, n - i)].max()) <= near_thresh else min(safe_chunk, n - i)
+        cp, d, tid = trimesh.proximity.closest_point(mesh, pts[i:i + step])
+        cp_out[i:i + step] = cp
+        d_out[i:i + step] = d
+        tid_out[i:i + step] = tid
+        i += step
+    return cp_out, d_out, tid_out
+
+
 def _deviation(points: np.ndarray, source: trimesh.Trimesh) -> np.ndarray:
-    _, d, _ = trimesh.proximity.closest_point(source, points)
+    _, d, _ = _safe_closest_point(source, points)
     return d
 
 
@@ -271,10 +358,25 @@ def fit_curved(V, polys, source, tolerance, spacing, samples=None):
         on_border[lp] = True
     w[on_border] = 10.0
     if samples is not None and len(samples) >= 16:
+        if len(samples) > MAX_PATCH_SAMPLES:
+            idx = np.random.default_rng(0).choice(len(samples), MAX_PATCH_SAMPLES, replace=False)
+            samples = samples[idx]
         suv = _sample_uv(V, polys, uv_all, samples, periodic)
         uv = np.vstack([uv, suv])
         pts = np.vstack([pts, samples])
         w = np.concatenate([w, np.ones(len(samples))])
+    if len(uv) > MAX_FIT_POINTS:
+        # Preserve all border vertices; deterministically downsample interior & extra samples
+        n_v = len(V)
+        border_mask = np.zeros(len(uv), dtype=bool)
+        border_mask[:n_v] = on_border
+        border_idx = np.nonzero(border_mask)[0]
+        other_idx = np.nonzero(~border_mask)[0]
+        budget = max(0, MAX_FIT_POINTS - len(border_idx))
+        if budget < len(other_idx):
+            keep_other = np.random.default_rng(0).choice(other_idx, budget, replace=False)
+            keep_idx = np.sort(np.concatenate([border_idx, keep_other]))
+            uv, pts, w = uv[keep_idx], pts[keep_idx], w[keep_idx]
     if periodic:  # wrap the seam: copy samples near u=0 / u=1 across
         lo, hi = uv[:, 0] < 0.15, uv[:, 0] > 0.85
         uv = np.vstack([uv, uv[lo] + [1, 0], uv[hi] - [1, 0]])
@@ -323,7 +425,7 @@ def _sample_uv(V, polys, uv_all, samples, periodic):
             tris.append([p[0], p[k], p[k + 1]])
     tris = np.array(tris)
     tm = trimesh.Trimesh(V, tris, process=False)
-    cp, _, tid = trimesh.proximity.closest_point(tm, samples)
+    cp, _, tid = _safe_closest_point(tm, samples)
     T = V[tris[tid]]
     bc = trimesh.triangles.points_to_barycentric(T, cp)
     bc = np.clip(np.nan_to_num(bc, nan=1 / 3), 0, 1)
@@ -372,32 +474,40 @@ def fit_flat(V, polys, source):
                 rms=float(np.sqrt(np.mean(d ** 2))), edge_gap=float(np.abs((Vs - c) @ nrm).max()))
 
 
-def _assign_samples(V, polys, groups, source, spacing, cap=60000):
-    """Dense points on the source mesh, each given to the curved group whose quads are closest."""
+def _assign_samples(V, polys, groups, source, spacing, cap=MAX_ASSIGN_SAMPLES):
+    """Dense points on the source mesh, each given to the curved group whose quads are closest.
+
+    Uses bounded-memory _safe_closest_point with explicit point caps (never unchunked rtree
+    closest_point), preventing multi-GiB candidate-array OOMs while keeping exact triangle ownership."""
+    from .cad_quads import _areas
+
     curved = [k for k, g in enumerate(groups) if not g.startswith("flat")]
     if not curved:
         return {}
+    V_arr = np.asarray(V, dtype=np.float64)
     tris, owner = [], []
     for k, p in enumerate(polys):
         for j in range(1, len(p) - 1):
             tris.append([p[0], p[j], p[j + 1]])
             owner.append(groups[k])
-    tm = trimesh.Trimesh(V, np.array(tris), process=False)
-    area_c = sum(trimesh.Trimesh(V, np.array([[polys[k][0], polys[k][j], polys[k][j + 1]]
-                                               for j in range(1, len(polys[k]) - 1)]), process=False).area
-                 for k in curved[:2000]) * max(1.0, len(curved) / 2000)
-    n = int(np.clip(area_c / max(spacing / 10.0, 0.05) ** 2, 4000, cap))
-    total = source.area
-    pts, _ = trimesh.sample.sample_surface(source, int(min(cap * 4, n * total / max(area_c, 1e-9))), seed=0)
-    _, d, tid = trimesh.proximity.closest_point(tm, pts)
+    tm = trimesh.Trimesh(V_arr, np.asarray(tris, dtype=np.int64), process=False)
+    poly_areas = _areas(V_arr, polys)
+    area_c = float(poly_areas[curved].sum())
+    cap_total = int(min(cap, MAX_ASSIGN_SAMPLES))
+    n = int(np.clip(area_c / max(spacing / 10.0, 0.05) ** 2, 4000, cap_total))
+    total = float(source.area)
+    n_sample = int(min(cap_total, max(4000, round(n * total / max(area_c, 1e-9)))))
+    pts, _ = trimesh.sample.sample_surface(source, n_sample, seed=0)
+    _, _, tid = _safe_closest_point(tm, pts)
     own = np.array(owner)[tid]
+    per_group_cap = int(min(MAX_PATCH_SAMPLES, cap_total // 2))
     out = {}
     for g in set(groups[k] for k in curved):
         sel = own == g
         if sel.sum():
             q = pts[sel]
-            if len(q) > cap // 2:
-                q = q[np.random.default_rng(0).choice(len(q), cap // 2, replace=False)]
+            if len(q) > per_group_cap:
+                q = q[np.random.default_rng(0).choice(len(q), per_group_cap, replace=False)]
             out[g] = q
     return out
 

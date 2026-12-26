@@ -777,15 +777,41 @@ def _im(sub: trimesh.Trimesh, face_count: int):
     return np.asarray(v, dtype=np.float64), np.asarray(f, dtype=np.int64)
 
 
+PATCH_BBOX_MIN_RATIO = 0.85  # every non-degenerate 3D axis of a filled patch must keep >= 85% of sub.extents
+
+
+def _fill_preserves_bounds(sub: trimesh.Trimesh, polys: List[List[int]], pos_list: List[np.ndarray],
+                           h: float, min_ratio: float = PATCH_BBOX_MIN_RATIO) -> bool:
+    """Verify a patch fill retains X, Y, and Z extents of sub independently (blocks 2D planar collapse)."""
+    if not polys or len(sub.vertices) == 0:
+        return False
+    used = sorted({i for p in polys for i in p})
+    if not used:
+        return False
+    pts = np.asarray(pos_list, dtype=np.float64)[used]
+    out_ext = pts.max(axis=0) - pts.min(axis=0)
+    sub_ext = np.asarray(sub.extents, dtype=np.float64)
+    thresh = max(2.0 * float(h), 1e-3)
+    for d in range(3):
+        if sub_ext[d] > thresh and out_ext[d] < min_ratio * sub_ext[d]:
+            return False
+    return True
+
+
 def _fill_patch(sub: trimesh.Trimesh, loops: List[List[int]], pos_list: List[np.ndarray], h: float,
                 normal: np.ndarray) -> List[List[int]]:
     """Polygons (coarse ids, appending new vertices to pos_list) covering one patch."""
-    pos = np.asarray(pos_list)
     expected = sub.area / (2 * h) ** 2
     if len(loops) == 2 and expected < 14:  # a small band: rows of quads between its two outlines
-        return _loft(sub, loops[0], loops[1], pos_list, h)
+        out = _loft(sub, loops[0], loops[1], pos_list, h)
+        if _fill_preserves_bounds(sub, out, pos_list, h):
+            return out
     if loops and expected < 14:
-        return _safe_small_fill(loops, pos_list, normal, h)
+        trial = list(pos_list)
+        out = _safe_small_fill(loops, trial, normal, h)
+        if out and _fill_preserves_bounds(sub, out, trial, h):
+            pos_list.extend(trial[len(pos_list):])
+            return out
     # Instant Meshes sometimes gives a grid with an extra hole, one that will not zip, or
     # (rarely, on noisy patches) one far too dense: nearby sizes usually work. Each try
     # works on a copy of the vertex list; the first with a sensible count is kept, else
@@ -795,7 +821,7 @@ def _fill_patch(sub: trimesh.Trimesh, loops: List[List[int]], pos_list: List[np.
     def attempt(factor):
         trial = list(pos_list)
         out = _im_fill(sub, loops, trial, h / factor, expected * factor * factor, h)
-        if out is None:
+        if out is None or not _fill_preserves_bounds(sub, out, trial, h):
             return False
         cands.append((abs(np.log(max(len(out), 1) / max(expected, 1.0))), out, trial[len(pos_list):]))
         return 0.6 <= len(out) / max(expected, 1.0) <= 1.6
@@ -809,11 +835,15 @@ def _fill_patch(sub: trimesh.Trimesh, loops: List[List[int]], pos_list: List[np.
         if attempt(factor):
             return take()
     if len(loops) == 2 and not cands:  # a band (e.g. a cylinder side) Instant Meshes could not grid
-        return _loft(sub, loops[0], loops[1], pos_list, h)
-    trial = list(pos_list)  # Delaunay fill with an interior grid (the small-patch filler)
+        trial = list(pos_list)
+        out = _loft(sub, loops[0], loops[1], trial, h)
+        if out and _fill_preserves_bounds(sub, out, trial, h):
+            pos_list.extend(trial[len(pos_list):])
+            return out
+    trial = list(pos_list)  # Delaunay fill with an interior grid (valid only when 3D bounds are preserved)
     try:
         out = _safe_small_fill(loops, trial, normal, h) if loops else []
-        if out and _fill_ok(out, loops):
+        if out and _fill_ok(out, loops) and _fill_preserves_bounds(sub, out, trial, h):
             cands.append((abs(np.log(max(len(out), 1) / max(expected, 1.0))), out, trial[len(pos_list):]))
             if 0.6 <= len(out) / max(expected, 1.0) <= 1.6:
                 return take()
@@ -824,7 +854,12 @@ def _fill_patch(sub: trimesh.Trimesh, loops: List[List[int]], pos_list: List[np.
             return take()
     if cands:
         return take()
-    return _safe_small_fill(loops, pos_list, normal, h)
+    trial = list(pos_list)
+    out = _safe_small_fill(loops, trial, normal, h) if loops else []
+    if out and _fill_ok(out, loops) and _fill_preserves_bounds(sub, out, trial, h):
+        pos_list.extend(trial[len(pos_list):])
+        return out
+    raise FeatureError("patch fill could not preserve 3D bounds")
 
 
 def _resample_loop(P: np.ndarray, n: int, start: int = 0) -> np.ndarray:
@@ -1170,7 +1205,11 @@ def _build(m, labels, kinds, subs, h_of):
         p = _fill_patch(subs[lb], loops, pos_list, h_of[lb], normal)
         if loops and not _fill_ok(p, loops):
             if len(loops) == 1:
-                p = _fan_fill(loops[0], pos_list)
+                trial = list(pos_list)
+                cand = _fan_fill(loops[0], trial)
+                if _fill_ok(cand, loops) and _fill_preserves_bounds(subs[lb], cand, trial, h_of[lb]):
+                    pos_list.extend(trial[len(pos_list):])
+                    p = cand
             if not _fill_ok(p, loops):
                 raise FeatureError("a patch could not be filled cleanly")
         polys.extend(p)

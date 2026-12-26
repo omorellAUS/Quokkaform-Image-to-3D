@@ -160,3 +160,29 @@ def test_report_without_any_fit_says_so():
                notes=["curved_001: kept as mesh (0 outlines)"], fitted_area=0.0)
     line = cn.report_line(rep)
     assert "0.000" not in line and "deviation n/a" in line and "0 outlines" in line
+
+
+def test_nurbs_alloc_budget_and_bounded_memory_on_large_curved_region(tmp_path):
+    """Toothless .3dm OOM regression: pre-fit allocation guard & bounded proximity on large/mismatched meshes."""
+    import trimesh
+
+    # 1. Pre-allocation budget guard rejects oversized (n_points, nu, nv) before allocating
+    with pytest.raises(cn.NurbsError, match="memory budget"):
+        cn._check_alloc_budget(n_points=500_000, nu=40, nv=40, max_bytes=16 * 1024 * 1024)
+
+    # 2. High-aspect sculpted curved mesh + deliberately mismatched clipped quad mesh
+    #    (the exact geometry that previously blew up trimesh.proximity.closest_point to 5.9 GiB)
+    tall = trimesh.creation.icosphere(4, radius=25.0)
+    tall.vertices[:, 2] = (tall.vertices[:, 2] + 25.0) * 2.0  # 50 x 50 x 100 mm
+    stub = trimesh.creation.cylinder(radius=16.0, height=28.0, sections=32)
+    stub.apply_translation((0.0, 0.0, 14.0))
+    v_s, polys_s, rep_s = cq.cad_quad_mesh(stub, target_quads=1000, align=True, group_flat=True)
+
+    out_path = str(tmp_path / "bounded.3dm")
+    res = cn.export_3dm(out_path, v_s, polys_s, rep_s["groups"], tall)
+    assert res["status"] in {"fitted", "partial", "na"}
+    assert isinstance(res["note"], str) and len(res["note"]) > 0
+    # Verify _assign_samples respects explicit point caps
+    assigned = cn._assign_samples(v_s, polys_s, rep_s["groups"], tall, spacing=0.5)
+    for g, pts in assigned.items():
+        assert len(pts) <= cn.MAX_PATCH_SAMPLES
