@@ -17,7 +17,7 @@ paths.apply_env()
 import gradio as gr
 from PIL import Image
 from app import download_models, selection_ui, ui_theme
-from app.backend import batch, cleanup as ai_cleanup, envcheck, history, scale as scaling, settings_store, video_frames
+from app.backend import batch, cleanup as ai_cleanup, envcheck, history, llm_assist, scale as scaling, settings_store, video_frames
 from app.backend.background import BG_MODELS, DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from app.backend.errors import check_image, friendly_message
 from app.backend.cad_quads import DEFAULT_QUADS, QUAD_MAX, QUAD_MIN, QUAD_PRESETS
@@ -690,6 +690,131 @@ def ui_reset_settings():
         f"Settings reset to the defaults (saved in `{settings_store.settings_path()}`)."]
 
 
+# ---- AI Settings Assistant (LLM) ----
+
+def _llm_config_from_ui(provider, ollama_url, ollama_model, cloud_model, api_key) -> dict:
+    cfg = llm_assist.load_config()
+    p = provider if provider in llm_assist.PROVIDERS else "offline"
+    cfg["provider"] = p
+    if isinstance(ollama_url, str) and ollama_url.strip():
+        cfg["ollama_url"] = ollama_url.strip().rstrip("/")
+    if p == "ollama":
+        m = llm_assist.strip_model_label(ollama_model or "")
+        cfg["models"]["ollama"] = m or llm_assist.DEFAULT_MODELS["ollama"]
+    elif p in llm_assist.CLOUD_PROVIDERS:
+        m = llm_assist.strip_model_label(cloud_model or "")
+        cfg["models"][p] = m or llm_assist.DEFAULT_MODELS[p]
+        cfg["api_keys"][p] = (api_key or "").strip()
+    return cfg
+
+
+def llm_load_ui():
+    cfg = llm_assist.load_config()
+    p = cfg["provider"]
+    is_ollama = p == "ollama"
+    is_cloud = p in llm_assist.CLOUD_PROVIDERS
+    cloud_model = cfg["models"].get(p, llm_assist.DEFAULT_MODELS.get(p, "")) if is_cloud else ""
+    api_key = cfg["api_keys"].get(p, "") if is_cloud else ""
+    return (
+        p,
+        gr.update(value=cfg["ollama_url"], visible=is_ollama),
+        gr.update(visible=is_ollama),
+        gr.update(value=cfg["models"].get("ollama", llm_assist.DEFAULT_MODELS["ollama"]), visible=is_ollama),
+        gr.update(value=cloud_model, visible=is_cloud),
+        gr.update(value=api_key, visible=is_cloud),
+        f"Using **{llm_assist.PROVIDERS[p]}**.",
+    )
+
+
+def llm_on_provider_change(provider):
+    cfg = llm_assist.load_config()
+    p = provider if provider in llm_assist.PROVIDERS else "offline"
+    is_ollama = p == "ollama"
+    is_cloud = p in llm_assist.CLOUD_PROVIDERS
+    ollama_model = cfg["models"].get("ollama", llm_assist.DEFAULT_MODELS["ollama"])
+    cloud_model = cfg["models"].get(p, llm_assist.DEFAULT_MODELS.get(p, "")) if is_cloud else ""
+    api_key = cfg["api_keys"].get(p, "") if is_cloud else ""
+    hint = (
+        "Offline analyzer needs no API key or extra VRAM."
+        if p == "offline"
+        else ("Click **Refresh Ollama models** to detect vision-capable models." if is_ollama
+              else f"Enter your **{llm_assist.PROVIDERS[p]}** API key and click **Save assistant settings**.")
+    )
+    return (
+        gr.update(value=cfg["ollama_url"], visible=is_ollama),
+        gr.update(visible=is_ollama),
+        gr.update(value=ollama_model, visible=is_ollama),
+        gr.update(value=cloud_model, visible=is_cloud),
+        gr.update(value=api_key, visible=is_cloud),
+        hint,
+    )
+
+
+def llm_refresh_ollama(ollama_url, current_model):
+    try:
+        models = llm_assist.list_ollama_models(ollama_url or llm_assist.DEFAULT_OLLAMA_URL)
+    except RuntimeError as e:
+        return gr.update(), f"❌ Could not reach Ollama ({e})."
+    if not models:
+        return gr.update(choices=[]), "Connected to Ollama, but no models are installed yet."
+    labels = [m["label"] for m in models]
+    vision = [m for m in models if m["vision"]]
+    cur_clean = llm_assist.strip_model_label(current_model or "")
+    chosen = next((m["label"] for m in models if m["name"] == cur_clean), None)
+    if chosen is None:
+        chosen = vision[0]["label"] if vision else labels[0]
+    msg = (
+        f"✅ Found {len(models)} Ollama model(s): {len(vision)} vision-capable, "
+        f"{len(models) - len(vision)} text-only."
+    )
+    if not vision:
+        msg += " Pull a vision model such as qwen3.5:4b."
+    return gr.update(choices=labels, value=chosen), msg
+
+
+def llm_save_settings(provider, ollama_url, ollama_model, cloud_model, api_key):
+    cfg = _llm_config_from_ui(provider, ollama_url, ollama_model, cloud_model, api_key)
+    saved_path = llm_assist.save_config(cfg)
+    if not saved_path:
+        return "❌ Could not save assistant settings."
+    p = cfg["provider"]
+    model = cfg["models"].get(p, "")
+    extra = f" ({model})" if model and p != "offline" else ""
+    return f"✅ Saved assistant settings: **{llm_assist.PROVIDERS[p]}**{extra}."
+
+
+def llm_test_connection(provider, ollama_url, ollama_model, cloud_model, api_key):
+    cfg = _llm_config_from_ui(provider, ollama_url, ollama_model, cloud_model, api_key)
+    ok, msg = llm_assist.test_connection(cfg)
+    return ("✅ " if ok else "❌ ") + msg
+
+
+def llm_scan_photo(
+    input_mode, input_image, multi_images, video_state, video_pick,
+    goal, provider, ollama_url, ollama_model, cloud_model, api_key,
+):
+    images = _collect_images(input_mode, input_image, multi_images, video_state, video_pick)
+    cfg = _llm_config_from_ui(provider, ollama_url, ollama_model, cloud_model, api_key)
+    try:
+        rec = llm_assist.analyze_images(images, config=cfg, goal=goal or llm_assist.DEFAULT_GOAL)
+    except (ValueError, RuntimeError) as e:
+        raise gr.Error(str(e)) from None
+    except Exception as e:
+        raise gr.Error(f"Settings scan failed: {type(e).__name__}") from None
+    return rec.to_dict(), llm_assist.format_recommendation_md(rec, applied=False), gr.update(interactive=True)
+
+
+def llm_apply_recommendation(rec_dict):
+    if not isinstance(rec_dict, dict) or not rec_dict.get("settings"):
+        raise gr.Error("Click 'Scan photo & suggest settings' first.")
+    rec = llm_assist.Recommendation.from_dict(rec_dict)
+    updates = [
+        rec.settings[k] if k in rec.settings else gr.update()
+        for k in llm_assist.APPLY_KEYS
+    ]
+    return (*updates, llm_assist.format_recommendation_md(rec, applied=True))
+
+
 with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=ui_theme.FORCE_LIGHT_JS) as demo:
     gr.HTML(ui_theme.header_html(), elem_id="qf-header")
     with gr.Accordion("Tips", open=False, elem_id="qf-tips"):
@@ -764,6 +889,22 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                                   outputs=[video_state, video_gallery, video_pick, video_note], api_name=False)
                 video_pick.change(video_show_picked, inputs=[video_state, video_pick], outputs=video_gallery,
                                   api_name=False)
+                with gr.Accordion("AI Settings Assistant (scan photo & suggest settings)", open=True):
+                    with gr.Row():
+                        llm_goal = gr.Dropdown(
+                            choices=llm_assist.GOAL_CHOICES,
+                            value=llm_assist.DEFAULT_GOAL,
+                            label="Target workflow",
+                            scale=2,
+                        )
+                        llm_scan_btn = gr.Button("Scan photo & suggest settings", variant="secondary", scale=1)
+                    llm_rec_md = gr.Markdown(
+                        "Upload photo(s) and click **Scan photo & suggest settings** for tailored Image-to-3D "
+                        "settings (works offline out of the box; configure Local Ollama or cloud LLMs in **Setup**)."
+                    )
+                    llm_apply_btn = gr.Button("Apply recommended settings", interactive=False)
+                    llm_rec_state = gr.State(None)
+
                 remove_bg = gr.Checkbox(value=True, label="Remove background")
                 with gr.Accordion("Background removal", open=False):
                     bg_model = gr.Dropdown(
@@ -1154,6 +1295,50 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
             with gr.Accordion("System check", open=True):
                 env_md = gr.Markdown(envcheck.format_report(ENV_REPORT))
                 env_btn = gr.Button("Run the check again", size="sm")
+            with gr.Accordion("AI Settings Assistant (LLM)", open=False):
+                gr.Markdown(
+                    "Choose how **Scan photo & suggest settings** on the Create tab inspects your photo(s). "
+                    "**Offline (built-in)** needs no setup or extra VRAM. **Local Ollama** sends "
+                    "keep_alive: 0 after scanning so VRAM is freed before TRELLIS runs. Cloud API keys are saved "
+                    "locally in settings.json and never logged."
+                )
+                llm_provider = gr.Dropdown(
+                    choices=llm_assist.PROVIDER_CHOICES,
+                    value="offline",
+                    label="Provider",
+                )
+                with gr.Row():
+                    llm_ollama_url = gr.Textbox(
+                        value=llm_assist.DEFAULT_OLLAMA_URL,
+                        label="Ollama base URL",
+                        visible=False,
+                        scale=3,
+                    )
+                    llm_ollama_refresh = gr.Button("Refresh Ollama models", size="sm", visible=False, scale=1)
+                llm_ollama_model = gr.Dropdown(
+                    choices=[],
+                    value=llm_assist.DEFAULT_MODELS["ollama"],
+                    allow_custom_value=True,
+                    label="Ollama model (vision models marked [vision])",
+                    visible=False,
+                )
+                llm_cloud_model = gr.Textbox(
+                    value="",
+                    label="Model",
+                    visible=False,
+                    max_lines=1,
+                )
+                llm_api_key = gr.Textbox(
+                    value="",
+                    label="API key (stored locally, masked)",
+                    type="password",
+                    visible=False,
+                    max_lines=1,
+                )
+                with gr.Row():
+                    llm_save_btn = gr.Button("Save assistant settings", variant="primary")
+                    llm_test_btn = gr.Button("Test connection")
+                llm_setup_status = gr.Markdown("Using **Offline (built-in)**.")
     env_btn.click(run_env_check, outputs=[env_md, models_md, banner], api_name="env_check")
     models_btn.click(run_model_download, outputs=[models_md, models_result, banner], api_name="download_models")
 
@@ -1181,6 +1366,55 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
     for _btn in (generate_btn, reexport_btn, preview_btn, batch_start):
         _btn.click(ui_save_settings, inputs=settings_inputs, api_name=False, queue=False, show_progress="hidden")
     reset_settings_btn.click(ui_reset_settings, outputs=settings_inputs + [settings_status], api_name=False)
+
+    llm_cfg_inputs = [llm_provider, llm_ollama_url, llm_ollama_model, llm_cloud_model, llm_api_key]
+    llm_apply_outputs = [setting_components[k] for k in llm_assist.APPLY_KEYS] + [llm_rec_md]
+    demo.load(
+        llm_load_ui,
+        outputs=[llm_provider, llm_ollama_url, llm_ollama_refresh, llm_ollama_model,
+                 llm_cloud_model, llm_api_key, llm_setup_status],
+        api_name=False,
+        queue=False,
+    )
+    llm_provider.change(
+        llm_on_provider_change,
+        inputs=[llm_provider],
+        outputs=[llm_ollama_url, llm_ollama_refresh, llm_ollama_model, llm_cloud_model, llm_api_key, llm_setup_status],
+        api_name=False,
+        queue=False,
+    )
+    llm_ollama_refresh.click(
+        llm_refresh_ollama,
+        inputs=[llm_ollama_url, llm_ollama_model],
+        outputs=[llm_ollama_model, llm_setup_status],
+        api_name="llm_refresh_ollama",
+    )
+    llm_save_btn.click(
+        llm_save_settings,
+        inputs=llm_cfg_inputs,
+        outputs=[llm_setup_status],
+        api_name="llm_save",
+        queue=False,
+    )
+    llm_test_btn.click(
+        llm_test_connection,
+        inputs=llm_cfg_inputs,
+        outputs=[llm_setup_status],
+        api_name="llm_test",
+    )
+    llm_scan_btn.click(
+        llm_scan_photo,
+        inputs=[input_mode, input_image, multi_images, video_state, video_pick, llm_goal] + llm_cfg_inputs,
+        outputs=[llm_rec_state, llm_rec_md, llm_apply_btn],
+        api_name="llm_scan",
+    )
+    llm_apply_btn.click(
+        llm_apply_recommendation,
+        inputs=[llm_rec_state],
+        outputs=llm_apply_outputs,
+        api_name="llm_apply",
+        queue=False,
+    )
 
     generate_btn.click(
         fn=run_pipeline,

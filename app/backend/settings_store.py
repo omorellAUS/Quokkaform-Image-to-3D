@@ -214,8 +214,16 @@ def save(values: Dict[str, Any], log: Callable = print) -> Optional[Path]:
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix="settings_", suffix=".tmp", dir=p.parent)
+        payload: Dict[str, Any] = {"version": VERSION, "settings": clean}
+        if p.is_file():
+            try:
+                existing = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(existing, dict) and isinstance(existing.get("llm_assist"), dict):
+                    payload["llm_assist"] = existing["llm_assist"]
+            except (OSError, ValueError):
+                pass
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"version": VERSION, "settings": clean}, f, indent=2)
+            json.dump(payload, f, indent=2)
         os.replace(tmp, p)
     except OSError as e:
         log(f"[settings] could not save {p}: {e}")
