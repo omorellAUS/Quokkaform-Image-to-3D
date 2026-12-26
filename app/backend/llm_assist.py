@@ -5,10 +5,9 @@ Strictly advisory, schema-clamped settings assistant that scans uploaded
 photo(s) and recommends Image-to-3D settings with a plain-English explanation,
 deep-pocket/thin-feature risk warning, and practical tips.
 
-Supports six providers with zero extra pip dependencies (stdlib + PIL + NumPy):
+Supports five providers with zero extra pip dependencies (stdlib + PIL + NumPy):
 - offline: Built-in local image analysis (0 extra VRAM, works out of the box)
 - ollama:  Local Ollama vision model (deterministic keep_alive=0 + /api/ps unload)
-- grok:    xAI Grok API (OpenAI-compatible vision)
 - openai:  OpenAI ChatGPT API
 - claude:  Anthropic Claude Messages API
 - gemini:  Google Gemini generateContent API
@@ -54,19 +53,17 @@ from .texturing import DEFAULT_TEXTURE_MODE, TEXTURE_MODES
 PROVIDERS: Dict[str, str] = {
     "offline": "Offline (built-in)",
     "ollama": "Local Ollama",
-    "grok": "Grok (xAI)",
     "openai": "ChatGPT (OpenAI)",
     "claude": "Claude (Anthropic)",
     "gemini": "Gemini (Google)",
 }
 PROVIDER_CHOICES: List[Tuple[str, str]] = [(label, key) for key, label in PROVIDERS.items()]
-CLOUD_PROVIDERS = ("grok", "openai", "claude", "gemini")
+CLOUD_PROVIDERS = ("openai", "claude", "gemini")
 
 DEFAULT_OLLAMA_URL = "http://localhost:11434"
 DEFAULT_MODELS: Dict[str, str] = {
     "offline": "",
-    "ollama": "qwen3.5:4b",
-    "grok": "grok-2-vision-latest",
+    "ollama": "qwen3.5:9b",
     "openai": "gpt-4o-mini",
     "claude": "claude-sonnet-4-20250514",
     "gemini": "gemini-2.5-flash",
@@ -1240,7 +1237,9 @@ def analyze_offline(
         settings["cleanup_color"] = needs_color
 
     cluttered_bg = max(m["border_std"] for m in metrics_list) > 0.16
-    settings["bg_model"] = "birefnet-general" if cluttered_bg else "birefnet-general-lite"
+    # Always recommend BiRefNet lite: switching to BiRefNet full triggered a surprise ~970 MB
+    # first-run download. The tip below still points users at Preview cutout (and full, if needed).
+    settings["bg_model"] = "birefnet-general-lite"
 
     guard_notes: List[str] = []
     settings = clamp_settings(
@@ -1270,7 +1269,8 @@ def analyze_offline(
         )
     if cluttered_bg:
         tips.append(
-            "The background looks textured or busy — switched to BiRefNet full and recommend clicking 'Preview cutout' first."
+            "The background looks textured or busy — recommend clicking 'Preview cutout' first; "
+            "if the cutout is poor, you can manually switch Background removal to BiRefNet full (birefnet-general, ~970 MB download)."
         )
     if settings["cleanup"]:
         tips.append("Enabled AI Cleanup to lift dark shadows and balance lighting before TRELLIS runs.")
@@ -1634,20 +1634,6 @@ def _analyze_openai_compatible(
     )
 
 
-def analyze_with_grok(
-    images: Sequence[Any],
-    api_key: str,
-    model: str = DEFAULT_MODELS["grok"],
-    goal: str = DEFAULT_GOAL,
-    timeout: int = DEFAULT_TIMEOUT_S,
-    vram_gb: Optional[float] = None,
-) -> Recommendation:
-    return _analyze_openai_compatible(
-        "https://api.x.ai/v1/chat/completions", "grok", api_key, model, images,
-        goal=goal, timeout=timeout, vram_gb=vram_gb,
-    )
-
-
 def analyze_with_openai(
     images: Sequence[Any],
     api_key: str,
@@ -1783,8 +1769,6 @@ def analyze_images(
             images, model=model, base_url=cfg["ollama_url"], goal=goal, timeout=timeout, vram_gb=vram_gb
         )
     api_key = cfg["api_keys"].get(provider, "")
-    if provider == "grok":
-        return analyze_with_grok(images, api_key=api_key, model=model, goal=goal, timeout=timeout, vram_gb=vram_gb)
     if provider == "openai":
         return analyze_with_openai(images, api_key=api_key, model=model, goal=goal, timeout=timeout, vram_gb=vram_gb)
     if provider == "claude":
@@ -1835,9 +1819,7 @@ def test_connection(config: Optional[Dict[str, Any]] = None, timeout: int = 10) 
         return False, f"No API key entered for {PROVIDERS[provider]}."
 
     try:
-        if provider == "grok":
-            _http_json("https://api.x.ai/v1/models", method="GET", headers={"Authorization": f"Bearer {api_key}"}, timeout=timeout)
-        elif provider == "openai":
+        if provider == "openai":
             _http_json("https://api.openai.com/v1/models", method="GET", headers={"Authorization": f"Bearer {api_key}"}, timeout=timeout)
         elif provider == "claude":
             _http_json("https://api.anthropic.com/v1/models", method="GET", headers={"x-api-key": api_key, "anthropic-version": "2023-06-01"}, timeout=timeout)

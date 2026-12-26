@@ -1318,8 +1318,8 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                 gr.Markdown(
                     "Choose how **Scan photo & suggest settings** on the Create tab inspects your photo(s). "
                     "**Offline (built-in)** needs no setup or extra VRAM. **Local Ollama** sends "
-                    "keep_alive: 0 after scanning so VRAM is freed before TRELLIS runs. Cloud API keys are saved "
-                    "locally in settings.json and never logged."
+                    "keep_alive: 0 after scanning so VRAM is freed before TRELLIS runs. Cloud API keys are stored in "
+                    "Windows Credential Manager when available and never logged."
                 )
                 llm_provider = gr.Dropdown(
                     choices=llm_assist.PROVIDER_CHOICES,

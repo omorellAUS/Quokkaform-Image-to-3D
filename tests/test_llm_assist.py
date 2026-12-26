@@ -100,11 +100,11 @@ def test_schema_gate_blocks_injection_and_clamps_ranges():
     )
     rec = llm_assist.parse_recommendation_json(
         injected_reply,
-        provider_used="Grok (grok-2-vision-latest)",
+        provider_used="ChatGPT (gpt-4o-mini)",
         goal="freeform_cad",
         num_images=1,
-        provider="grok",
-        model="grok-2-vision-latest",
+        provider="openai",
+        model="gpt-4o-mini",
         vram_gb=12.0,
     )
     s = rec.settings
@@ -124,7 +124,7 @@ def test_schema_gate_blocks_injection_and_clamps_ranges():
     assert s["ss_steps"] == 50
     assert s["slat_steps"] == 1
     assert s["bg_model"] == settings_store.DEFAULTS["bg_model"]
-    assert rec.source == "grok:grok-2-vision-latest"
+    assert rec.source == "openai:gpt-4o-mini"
 
 
 def test_schema_gate_feature_align_disabled_at_60k():
@@ -179,7 +179,8 @@ def test_offline_mechanical_vs_organic():
 def test_offline_dark_cluttered_and_multi_image_and_goals():
     rec = llm_assist.analyze_offline([_dark_cluttered_image(), _mechanical_image()], goal="print_3d")
     assert rec.settings["cleanup"] is True
-    assert rec.settings["bg_model"] == "birefnet-general"
+    assert rec.settings["bg_model"] == "birefnet-general-lite"
+    assert any("Preview cutout" in t for t in rec.tips)
     assert rec.settings["multi_image_mode"] == "multidiffusion"
     assert rec.settings["export_quads"] is False
     assert rec.settings["simplify"] <= 0.88
@@ -211,15 +212,15 @@ def test_windows_credential_manager_and_plaintext_opt_in(tmp_path, monkeypatch):
 
     monkeypatch.setattr(llm_assist, "_CRED_BACKEND", _MockWinCred())
     cfg = llm_assist.default_config()
-    cfg["provider"] = "grok"
-    cfg["api_keys"]["grok"] = "xai-wincred-secret-777777"
+    cfg["provider"] = "openai"
+    cfg["api_keys"]["openai"] = "sk-wincred-secret-777777"
     saved_path, note = llm_assist.save_config(cfg)
     assert saved_path is not None
     assert "Windows Credential Manager" in note
     raw_disk = (tmp_path / "settings.json").read_text(encoding="utf-8")
-    assert "xai-wincred-secret-777777" not in raw_disk
-    assert store["QuokkaForm/llm_assist/grok"] == "xai-wincred-secret-777777"
-    assert llm_assist.load_config()["api_keys"]["grok"] == "xai-wincred-secret-777777"
+    assert "sk-wincred-secret-777777" not in raw_disk
+    assert store["QuokkaForm/llm_assist/openai"] == "sk-wincred-secret-777777"
+    assert llm_assist.load_config()["api_keys"]["openai"] == "sk-wincred-secret-777777"
 
     # 2. Non-Windows / unavailable Credential Manager -> refuses plaintext unless opted in
     class _NoCred:
@@ -329,6 +330,8 @@ def test_ollama_deterministic_unload_and_cuda_flush_before_trellis(monkeypatch):
 
 def test_ollama_vision_detection_and_list():
     assert llm_assist.is_ollama_vision_model("qwen3.5:4b") is True
+    assert llm_assist.is_ollama_vision_model("qwen3.5:9b") is True
+    assert llm_assist.DEFAULT_MODELS["ollama"] == "qwen3.5:9b"
     assert llm_assist.is_ollama_vision_model("qwen2.5vl:7b") is True
     assert llm_assist.is_ollama_vision_model("gemma4:12b") is True
     assert llm_assist.is_ollama_vision_model("qwen3:8b") is False
@@ -337,17 +340,17 @@ def test_ollama_vision_detection_and_list():
 
     def fake_urlopen(req, timeout=10):
         if req.full_url.endswith("/api/tags"):
-            return _FakeHTTPResponse({"models": [{"name": "qwen3:8b"}, {"name": "qwen3.5:4b"}]})
+            return _FakeHTTPResponse({"models": [{"name": "qwen3:8b"}, {"name": "qwen3.5:4b"}, {"name": "qwen3.5:9b"}]})
         if req.full_url.endswith("/api/show"):
             body = json.loads(req.data.decode("utf-8"))
-            caps = ["completion", "vision"] if body["name"] == "qwen3.5:4b" else ["completion"]
+            caps = ["completion", "vision"] if body["name"].startswith("qwen3.5") else ["completion"]
             return _FakeHTTPResponse({"capabilities": caps})
         raise AssertionError(req.full_url)
 
     with patch("urllib.request.urlopen", side_effect=fake_urlopen):
         models = llm_assist.list_ollama_models("http://localhost:11434")
-    assert models[0]["label"] == "qwen3.5:4b [vision]"
-    assert models[1]["label"] == "qwen3:8b [text-only]"
+    # Refresh lists every installed model; vision models first.
+    assert [m["label"] for m in models] == ["qwen3.5:4b [vision]", "qwen3.5:9b [vision]", "qwen3:8b [text-only]"]
 
 
 _SAMPLE_LLM_JSON = json.dumps(
@@ -377,11 +380,8 @@ _SAMPLE_LLM_JSON = json.dumps(
 )
 
 
-@pytest.mark.parametrize(
-    "provider,expected_url",
-    [("grok", "https://api.x.ai/v1/chat/completions"), ("openai", "https://api.openai.com/v1/chat/completions")],
-)
-def test_grok_and_openai_payloads(provider, expected_url):
+def test_openai_payload():
+    provider, expected_url = "openai", "https://api.openai.com/v1/chat/completions"
     captured = {}
 
     def fake_urlopen(req, timeout=60):
@@ -459,3 +459,59 @@ def test_sha256_sidecar_helper(tmp_path):
     text = sc.read_text(encoding="utf-8").strip()
     digest, name = text.split("  ")
     assert len(digest) == 64 and name == dummy.name
+
+
+# ---- Grok (xAI) removed: legacy config + provider list ----
+
+def test_provider_list_has_no_grok():
+    assert list(llm_assist.PROVIDERS) == ["offline", "ollama", "openai", "claude", "gemini"]
+    assert [label for label, _ in llm_assist.PROVIDER_CHOICES] == [
+        "Offline (built-in)", "Local Ollama", "ChatGPT (OpenAI)", "Claude (Anthropic)", "Gemini (Google)",
+    ]
+    assert "grok" not in llm_assist.CLOUD_PROVIDERS
+    assert "grok" not in llm_assist.DEFAULT_MODELS
+    assert not hasattr(llm_assist, "analyze_with_grok")
+
+
+def test_legacy_grok_settings_normalize_to_offline(tmp_path, monkeypatch):
+    monkeypatch.setenv("IMG3D_CONFIG_DIR", str(tmp_path))
+    llm_assist._SESSION_API_KEYS.clear()
+    legacy = {
+        "version": 1,
+        "settings": {},
+        "llm_assist": {
+            "provider": "grok",
+            "ollama_url": "http://localhost:11434",
+            "models": {"grok": "grok-2-vision-latest", "ollama": "qwen3.5:4b"},
+            "api_keys": {"grok": "xai-legacy-secret-123456", "openai": "sk-legacy-openai-123456"},
+            "allow_plaintext_key_fallback": True,
+        },
+    }
+    (tmp_path / "settings.json").write_text(json.dumps(legacy), encoding="utf-8")
+    cfg = llm_assist.load_config()
+    assert cfg["provider"] == "offline"
+    assert "grok" not in cfg["models"]
+    assert "grok" not in cfg["api_keys"]
+    assert cfg["models"]["ollama"] == "qwen3.5:4b"
+
+    # Dispatch and connection test fall back to the offline analyzer without error or network calls.
+    def boom(*a, **k):
+        raise AssertionError("network should not be used")
+
+    with patch("urllib.request.urlopen", side_effect=boom):
+        rec = llm_assist.analyze_images([_mechanical_image()], config=cfg, goal="freeform_cad")
+        ok, msg = llm_assist.test_connection({"provider": "grok"})
+    assert rec.source == "offline_rules"
+    assert ok is True and "Offline" in msg
+
+    # Saving rewrites the legacy block without the removed provider.
+    llm_assist.save_config(cfg)
+    saved = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))["llm_assist"]
+    assert saved["provider"] == "offline"
+    assert "grok" not in saved.get("models", {})
+
+
+def test_offline_cluttered_background_keeps_birefnet_lite():
+    rec = llm_assist.analyze_offline([_dark_cluttered_image()], goal="balanced")
+    assert rec.settings["bg_model"] == "birefnet-general-lite"
+    assert any("Preview cutout" in t for t in rec.tips)
