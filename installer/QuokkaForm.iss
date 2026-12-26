@@ -17,7 +17,8 @@
 #define AppName "QuokkaForm"
 #define AppFullName "QuokkaForm Images To Mesh Expert"
 ; Keep in sync with app/version.py (tests/test_installer_files.py checks it)
-#define AppVersion "1.0.0"
+#define AppVersion "2.0.0-beta"
+#define AppNumericVersion "2.0.0"
 #define AppEdition "Expert"
 #define AppPublisher "Perth Resoles"
 #define SourceDir "..\dist\QuokkaForm"
@@ -35,7 +36,7 @@ AppVerName={#AppFullName} {#AppVersion}
 ; %LOCALAPPDATA%\QuokkaForm data dir, so the Python runtime and the models are reused
 AppPublisher={#AppPublisher}
 AppCopyright=Copyright (c) {#AppPublisher}. Free for non-commercial use.
-VersionInfoVersion={#AppVersion}
+VersionInfoVersion={#AppNumericVersion}
 VersionInfoTextVersion={#AppVersion} {#AppEdition}
 VersionInfoCompany={#AppPublisher}
 VersionInfoDescription={#AppFullName} Setup

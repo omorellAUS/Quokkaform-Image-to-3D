@@ -1,5 +1,5 @@
-QuokkaForm Images To Mesh Expert 1.0.0 - Windows install
-========================================================
+QuokkaForm Images To Mesh Expert 2.0.0-beta - Windows install
+=============================================================
 
 QuokkaForm is free for personal, research and evaluation use. Two parts it
 uses (nvdiffrast and diff-gaussian-rasterization) are NON-COMMERCIAL only:
@@ -18,7 +18,7 @@ prebuilt texture-bake part cannot be used, see "Textures" below.)
 
 Option A - Installer (recommended)
 ----------------------------------
-1. Run QuokkaForm-Setup-1.0.0.exe.
+1. Run QuokkaForm-Setup-2.0.0-beta.exe.
    Windows SmartScreen may say "Windows protected your PC" because the
    installer is not code-signed (signing costs money). Click "More info",
    then "Run anyway".
@@ -35,14 +35,14 @@ Updating: close QuokkaForm and run the new QuokkaForm-Setup-<version>.exe
 over the old one (no uninstall). The Python runtime, the packages and the
 models are kept; the setup only checks them, so nothing big is downloaded
 again (a few minutes).
-Updating from 0.9.x to the Expert edition (1.0.0) works the same way: it
+Updating from 0.9.x or 1.0.0 to 2.0.0-beta works the same way: it
 uses the same install folder and the same %LOCALAPPDATA%\QuokkaForm data
 folder, so the ~3.5 GB runtime and the models are reused. No new packages
 are needed; settings, History and outputs are kept.
 
 Option B - Portable ZIP
 -----------------------
-1. Extract QuokkaForm-1.0.0-portable.zip anywhere (e.g. Documents).
+1. Extract QuokkaForm-2.0.0-beta-portable.zip anywhere (e.g. Documents).
 2. Double-click QuokkaForm.cmd. The first time it runs the same setup,
    later it opens the app straight away.
 3. "QuokkaForm Setup.cmd" repairs or reinstalls.

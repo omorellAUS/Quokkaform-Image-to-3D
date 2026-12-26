@@ -2,7 +2,7 @@
 
 # QuokkaForm – Images To Mesh
 
-**QuokkaForm Images To Mesh Expert** (version 1.0.0, Expert edition)
+**QuokkaForm Images To Mesh Expert** (version 2.0.0-beta, Expert edition)
 
 A free, open-source, local image-to-3D tool for Windows. Upload a photo of a real object (or several photos from different sides, or a short walk-around video) and get a downloadable, printable mesh on your own PC: background removal, then Microsoft TRELLIS on your NVIDIA GPU.
 
@@ -12,11 +12,11 @@ The app opens in its **own native window** (pywebview / Microsoft Edge WebView2)
 
 ## Current status
 
-**1.0.0 Expert edition** (November 2026). Single-image and experimental multi-image modes use `microsoft/TRELLIS-image-large` on an NVIDIA CUDA GPU. The original alpha used TripoSR and ran in a browser; that path has been replaced.
+**2.0.0-beta Expert edition** (December 2026). Single-image and experimental multi-image modes use `microsoft/TRELLIS-image-large` on an NVIDIA CUDA GPU. The original alpha used TripoSR and ran in a browser; that path has been replaced.
 
-The current build keeps the version number at **1.0.0**. Later CAD and edge-quality work (quad target up to 100,000, hard-surface sharpening, VRAM offload before decode) is included in this same edition.
+Beta 2.0 (`2.0.0-beta`) bundles all the Expert CAD and edge-quality work (quad target up to 100,000, hard-surface sharpening, VRAM offload before decode) together with the standalone portable ZIP, RAM/disk/GPU/WebView2 preflight checks, and automatic PyTorch `sdpa` attention fallback when `flash_attn` cannot run.
 
-The usual way to install or update is **QuokkaForm-Setup-1.0.0.exe**. Run it straight over an existing 0.9.x or 1.0.0 install — you do not need to uninstall first. Models, settings, History and outputs stay in `%LOCALAPPDATA%\QuokkaForm` and `Documents\QuokkaForm\outputs`.
+You can run QuokkaForm from the portable ZIP (**QuokkaForm-2.0.0-beta-portable.zip**) or install/update with **QuokkaForm-Setup-2.0.0-beta.exe**. Both reuse `%LOCALAPPDATA%\QuokkaForm` and `Documents\QuokkaForm\outputs`, so existing models, settings, History and outputs are kept.
 
 ## Features
 
@@ -55,7 +55,7 @@ The usual way to install or update is **QuokkaForm-Setup-1.0.0.exe**. Run it str
 
 ## Requirements
 
-**Installed app (QuokkaForm-Setup-1.0.0.exe)**
+**Installed app (QuokkaForm-Setup-2.0.0-beta.exe) / Portable ZIP (QuokkaForm-2.0.0-beta-portable.zip)**
 
 - Windows 10 or 11 (64-bit). The app is Windows-only; a macOS port was considered and dropped, because TRELLIS depends on NVIDIA CUDA.
 - NVIDIA GPU with a current driver (**551.61 or newer**, CUDA 12.4). An **RTX 3060 12 GB** is the card this edition is tested and tuned for. 8 GB is a practical minimum; 16 GB is what TRELLIS officially recommends.
@@ -72,7 +72,7 @@ The usual way to install or update is **QuokkaForm-Setup-1.0.0.exe**. Run it str
 ## Install (Windows)
 
 1. Close QuokkaForm if it is open.
-2. Run **QuokkaForm-Setup-1.0.0.exe**. If you already have 0.9.x or 1.0.0 installed, run the new setup **over the top** — do not uninstall first, so the models are kept.
+2. Run **QuokkaForm-Setup-2.0.0-beta.exe**. If you already have 0.9.x or 1.0.0 installed, run the new setup **over the top** — do not uninstall first, so the models are kept.
 3. If Windows SmartScreen warns (the installer is not code-signed), click **More info > Run anyway**.
 4. The first run on a new PC sets up its own Python 3.10 and packages (10–30 minutes) and can download the models. Later updates only check what is already there, which takes a few minutes.
 5. Open **QuokkaForm** from the Start menu or the desktop shortcut. It opens in its own window.
@@ -92,7 +92,11 @@ Uninstalling removes the program, Python runtime and logs. It **keeps** models, 
 
 Full steps, repair and uninstall: [INSTALL_WINDOWS.txt](INSTALL_WINDOWS.txt).
 
-If you have the portable ZIP instead: extract `QuokkaForm-1.0.0-portable.zip` and start `QuokkaForm.cmd`. It reuses the same runtime and models folder.
+If you have the portable ZIP instead: extract `QuokkaForm-2.0.0-beta-portable.zip` and start `QuokkaForm.cmd`. It reuses the same runtime and models folder.
+
+## Updating
+
+Close QuokkaForm, then either extract the new `QuokkaForm-2.0.0-beta-portable.zip` or run `QuokkaForm-Setup-2.0.0-beta.exe` over your existing install (no uninstall needed). Your Python runtime, packages, downloaded models, settings, History and outputs in `%LOCALAPPDATA%\QuokkaForm` and `Documents\QuokkaForm\outputs` are kept.
 
 ## From source (developers)
 
@@ -218,7 +222,7 @@ A walk-around video is turned into frames, then follows the same multi-image pat
 ├── app/
 │   ├── main.py                 # Gradio UI
 │   ├── desktop.py              # Native QuokkaForm window (pywebview / WebView2)
-│   ├── version.py              # App name, version 1.0.0, Expert edition, publisher
+│   ├── version.py              # App name, version 2.0.0-beta, Expert edition, publisher
 │   ├── stubs/kaolin/           # Tiny stand-in for the one kaolin function TRELLIS uses
 │   ├── ui_theme.py             # Theme, CSS, logo header, favicon
 │   ├── assets/                 # Logo, icon (.ico + PNG sizes)
@@ -288,9 +292,11 @@ All dates below are in Australia/Perth time (AWST, UTC+8), which is also how the
 
 **11 November 2026 — CAD quality update (still 1.0.0).** The version number was deliberately left at 1.0.0. The quad target was raised to **100,000** (default 20,000). Feature-aligned remesh is capped at **30,000** quads. Raw TRELLIS meshes are rebuilt watertight before remeshing; quads come from a less-simplified source mesh (Simplify 0.8) and are projected onto the original surface; a fold-unfold pass helps thin tips. **Hard-surface / sharp edges** (bilateral normal filter, vertex update, plane snapping) was added for mechanical models. Sampling flow models are moved to RAM and the CUDA cache is cleared before decode, to keep VRAM nearer 12 GB.
 
+**26 December 2026 — 2.0.0-beta.** Public Beta 2.0 release with a self-contained portable ZIP (`README_START_HERE.txt` + 3-step `QuokkaForm.cmd` launch), first-run RAM/disk/GPU/WebView2 preflight checks, and automatic fallback to PyTorch's built-in `sdpa` attention on older NVIDIA cards or when `flash_attn` cannot load.
+
 ## Roadmap and known limitations
 
-What is already in 1.0.0 Expert is listed under Features above. Still open or limited:
+What is already in 2.0.0-beta Expert is listed under Features above. Still open or limited:
 
 - **Thin tips** can shrink by about 1 mm on a 100 mm model when Hard-surface is on, and a few tip folds can still remain.
 - **`.3dm` fits are not yet tight.** Neighbouring faces may need *Surface > Stitch* in Fusion; some patches stay as mesh objects; on organic shapes expect mostly free-form NURBS patches. The Export info now reports an honest deviation, or **n/a** when nothing was fitted.
@@ -309,7 +315,7 @@ What is already in 1.0.0 Expert is listed under Features above. Still open or li
 |---|---|
 | No NVIDIA GPU / CUDA not available / CPU-only PyTorch | An NVIDIA card with a current driver is required, or run `start.bat --reinstall` / **QuokkaForm Setup (repair)** |
 | Driver too old | Install NVIDIA driver 551.61 or newer (CUDA 12.4) |
-| GPU too old for flash-attn | Set `ATTN_BACKEND=xformers` |
+| GPU too old for flash-attn | QuokkaForm automatically falls back to PyTorch `sdpa` attention (or set `ATTN_BACKEND=sdpa`) |
 | Model download failed or was interrupted | Check the connection and retry (finished files are kept), or run `start.bat --download-models` |
 | Damaged model file | Repair with `start.bat --download-models` |
 | Bad image (not an image, under 64 px, nothing left after background removal) | Use a normal JPG/PNG, try another background model or Select object |

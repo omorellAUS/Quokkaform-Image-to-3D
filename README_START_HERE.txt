@@ -1,5 +1,5 @@
-QuokkaForm Images To Mesh Expert 1.0.0 (Beta) - START HERE
-==========================================================
+QuokkaForm Images To Mesh Expert 2.0.0-beta - START HERE
+========================================================
 
 QuokkaForm turns photos or video into 3D meshes on your own Windows PC.
 It opens in its own window (no browser).
