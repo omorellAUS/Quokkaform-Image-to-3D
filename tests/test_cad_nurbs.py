@@ -186,3 +186,18 @@ def test_nurbs_alloc_budget_and_bounded_memory_on_large_curved_region(tmp_path):
     assigned = cn._assign_samples(v_s, polys_s, rep_s["groups"], tall, spacing=0.5)
     for g, pts in assigned.items():
         assert len(pts) <= cn.MAX_PATCH_SAMPLES
+
+
+def test_report_line_shows_status_badge():
+    base = dict(planes=1, nurbs=51, meshes=5, max=3.140, rms=0.147, edge_gap=1.185,
+                tolerance=0.2, within=False, fitted_area=0.9, notes=[])
+    partial = cn.report_line({**base, "status": "partial"})
+    fitted = cn.report_line({**base, "meshes": 0, "within": True, "max": 0.1, "status": "fitted"})
+    na = cn.report_line(dict(planes=0, nurbs=0, meshes=1, max=0.0, rms=0.0, edge_gap=0.0,
+                             tolerance=0.2, within=True, notes=["curved_001: kept as mesh (0 outlines)"],
+                             fitted_area=0.0, status="na"))
+    assert partial.startswith("NURBS .3dm: [partial]")
+    assert fitted.startswith("NURBS .3dm: [fitted]")
+    assert na.startswith("NURBS .3dm: [na]")
+    # reports written before the status field still get a badge
+    assert "[partial]" in cn.report_line(base)

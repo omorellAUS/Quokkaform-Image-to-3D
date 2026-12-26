@@ -647,7 +647,16 @@ def export_3dm(path: str, V: np.ndarray, polys: List[List[int]], groups: List[st
 
 
 def report_line(rep: dict) -> str:
-    s = (f"NURBS .3dm: {rep['planes']} planar faces + {rep['nurbs']} NURBS surfaces (degree 3)"
+    status = rep.get("status")
+    if status not in ("fitted", "partial", "na"):
+        # Older reports without a status field: derive the same three labels.
+        if rep.get("planes", 0) + rep.get("nurbs", 0) == 0:
+            status = "na"
+        elif rep.get("meshes", 0) == 0 and rep.get("within"):
+            status = "fitted"
+        else:
+            status = "partial"
+    s = (f"NURBS .3dm: [{status}] {rep['planes']} planar faces + {rep['nurbs']} NURBS surfaces (degree 3)"
          + (f" + {rep['meshes']} mesh fallback(s)" if rep["meshes"] else ""))
     if rep["planes"] + rep["nurbs"] == 0:
         # nothing was fitted: a deviation of 0.000 mm would read as a perfect fit
