@@ -34,6 +34,23 @@ Explicit Parameter Direction Reference
 - simplify_mm (>= 0, default 0.15 mm):
     Douglas-Peucker contour simplification tolerance in mm. Lower = finer
     detail and more vertices (0.0 = no simplification).
+- backing_thickness_mm (>= 0, default 0.0 mm):
+    Solid silhouette backing plate thickness (mm) underneath the geometry in
+    silhouette and multilayer modes. 0.0 = off; > 0.0 extrudes a single
+    unified solid plate from z = 0 to z = backing_thickness_mm that ties
+    floating decal islands and fine text into 1 connected printable solid.
+    (Inlay mode already includes a unified recessed base plate.)
+- backing_margin_mm (>= 0, default 2.0 mm):
+    Outward silhouette border & island-bridging padding (mm) when
+    backing_thickness_mm > 0. Higher = wider border around the silhouette.
+- mask_smooth_px (0–12 px, default 0.0 px):
+    Gaussian mask edge-smoothing radius in pixels before contour extraction.
+    Higher = softer, rounder edges and fewer pixel stair-steps (0.0 = off).
+- min_speckle_mm2 (0–25 mm^2, default 0.0 mm^2):
+    Minimum area threshold (mm^2) for speckle cleanup. Higher = more small
+    isolated outer fragments and micro-holes below this area are intentionally
+    filtered out (0.0 = off). Exact filtered counts are logged in manifest.json,
+    History, and Export info so silent_drops == 0 stays strictly honest.
 """
 
 from __future__ import annotations
@@ -54,9 +71,9 @@ import shapely
 from PIL import Image, ImageDraw
 from scipy import ndimage
 from scipy.spatial import cKDTree
-from shapely.geometry import MultiPolygon, Point, Polygon
+from shapely.geometry import LineString, MultiPolygon, Point, Polygon
 from shapely.geometry.polygon import orient
-from shapely.ops import unary_union
+from shapely.ops import nearest_points, unary_union
 from skimage.morphology import skeletonize
 import trimesh
 
@@ -95,6 +112,24 @@ PARAMETER_DIRECTIONS: Dict[str, str] = {
         "Douglas-Peucker tolerance (mm): lower = more detail and more vertices "
         "(0.0 disables simplification)."
     ),
+    "backing_thickness_mm": (
+        "Solid silhouette backing plate thickness (mm, >= 0): 0.0 = off; > 0.0 adds "
+        "a unified solid plate underneath (z = 0..backing_thickness_mm) tying floating "
+        "islands and text into 1 connected printable solid (silhouette & multilayer modes)."
+    ),
+    "backing_margin_mm": (
+        "Outward border & island-bridge padding (mm, >= 0, default 2.0) around the "
+        "silhouette when backing_thickness_mm > 0. Higher = wider unified margin."
+    ),
+    "mask_smooth_px": (
+        "Gaussian mask edge-smoothing sigma in pixels (0-12 px, default 0 = off): "
+        "higher = softer, rounder edges and less pixel stair-stepping."
+    ),
+    "min_speckle_mm2": (
+        "Minimum contour/hole area threshold in mm^2 (0-25 mm^2, default 0 = off): "
+        "higher = more small isolated fragments and micro-holes below this area are "
+        "intentionally filtered out and explicitly counted (silent_drops == 0)."
+    ),
 }
 
 
@@ -113,6 +148,9 @@ class VectorContourSet:
     island_count: int
     component_count: int
     dropped_tiny_contours: int = 0
+    filtered_speckles_outer: int = 0
+    filtered_speckles_holes: int = 0
+    filtered_speckles_total: int = 0
 
     def union_geometry(self):
         if not self.polygons:
@@ -379,6 +417,7 @@ def extract_mask(
     image: Image.Image,
     mask_source: str = "auto_bg",
     threshold: int = 128,
+    mask_smooth_px: float = 0.0,
 ) -> Tuple[np.ndarray, np.ndarray, Dict]:
     """Extract a clean binary foreground mask (uint8 0/255) and RGB array.
 
@@ -425,9 +464,32 @@ def extract_mask(
     else:
         raise ValueError(f"Unknown mask_source {mask_source!r}. Expected alpha, dark_on_light, light_on_dark, or auto_bg.")
 
-    fg_px = int(np.count_nonzero(mask))
-    if fg_px < 9:
+    fg_px_raw = int(np.count_nonzero(mask))
+    if fg_px_raw < 9:
         raise ValueError("No foreground shape found in the mask. Adjust the Mask source or threshold.")
+
+    smooth_px = float(np.clip(mask_smooth_px, 0.0, 12.0))
+    if smooth_px > 0.0:
+        blurred = cv2.GaussianBlur(
+            mask.astype(np.float32),
+            (0, 0),
+            sigmaX=smooth_px,
+            sigmaY=smooth_px,
+            borderType=cv2.BORDER_REPLICATE,
+        )
+        mask = np.where(blurred >= 128.0, 255, 0).astype(np.uint8)
+        fg_px = int(np.count_nonzero(mask))
+        if fg_px < 9:
+            raise ValueError(
+                f"Mask edge smoothing (mask_smooth_px={smooth_px:.1f}) removed all foreground pixels. "
+                "Lower mask_smooth_px or adjust the mask threshold."
+            )
+    else:
+        fg_px = fg_px_raw
+
+    stats["mask_smooth_px"] = round(smooth_px, 3)
+    stats["fg_px_before_smooth"] = fg_px_raw
+    stats["fg_px_after_smooth"] = fg_px
     stats["foreground_px"] = fg_px
     stats["image_size"] = [int(mask.shape[1]), int(mask.shape[0])]
     stats["duration_s"] = round(time.perf_counter() - t0, 4)
@@ -439,6 +501,7 @@ def mask_to_polygons(
     target_size_mm: float = 80.0,
     simplify_mm: float = DEFAULT_SIMPLIFY_MM,
     min_area_mm2: float = MIN_POLY_AREA_MM2,
+    min_speckle_mm2: float = 0.0,
 ) -> VectorContourSet:
     """Convert a binary mask (0/255) into deterministic mm-scaled Shapely polygons.
 
@@ -486,9 +549,16 @@ def mask_to_polygons(
             p = int(hier[p][3])
         depths[i] = d
 
+    speckle_thr = float(np.clip(min_speckle_mm2, 0.0, 25.0))
+    eff_min_outer = max(min_area_mm2, speckle_thr)
+    base_min_hole = min_area_mm2 * 0.25
+    eff_min_hole = max(base_min_hole, speckle_thr) if speckle_thr > 0.0 else base_min_hole
+
     polygons: List[Polygon] = []
     island_count = 0
     dropped_tiny = 0
+    filtered_speckles_outer = 0
+    filtered_speckles_holes = 0
 
     for i, cnt in enumerate(contours):
         if depths[i] % 2 != 0:
@@ -497,12 +567,20 @@ def mask_to_polygons(
             dropped_tiny += 1
             continue
         ext_pts = _to_mm(cnt)
+        ext_area = abs(signed_area(ext_pts))
+        if speckle_thr > 0.0 and min_area_mm2 <= ext_area < speckle_thr:
+            filtered_speckles_outer += 1
+            continue
+
         hole_rings: List[List[Tuple[float, float]]] = []
         child = int(hier[i][2])
         while child != -1:
             if len(contours[child]) >= 3:
                 h_pts = _to_mm(contours[child])
-                if abs(signed_area(h_pts)) >= min_area_mm2 * 0.25:
+                h_area = abs(signed_area(h_pts))
+                if speckle_thr > 0.0 and base_min_hole <= h_area < eff_min_hole:
+                    filtered_speckles_holes += 1
+                elif h_area >= eff_min_hole:
                     hole_rings.append(h_pts)
             child = int(hier[child][0])
 
@@ -511,15 +589,27 @@ def mask_to_polygons(
             poly = shapely.make_valid(poly)
         if simplify_mm > 0:
             poly = poly.simplify(float(simplify_mm), preserve_topology=True)
-        extracted = _extract_polygons(poly, min_area=min_area_mm2)
-        if not extracted:
+        extracted_base = _extract_polygons(poly, min_area=min_area_mm2)
+        if not extracted_base:
             dropped_tiny += 1
+            continue
+        if speckle_thr > 0.0:
+            extracted = [p for p in extracted_base if p.area >= eff_min_outer]
+            filtered_speckles_outer += len(extracted_base) - len(extracted)
+        else:
+            extracted = extracted_base
+        if not extracted:
             continue
         if depths[i] >= 2:
             island_count += len(extracted)
         polygons.extend(extracted)
 
     if not polygons:
+        if speckle_thr > 0.0:
+            raise ValueError(
+                f"All extracted contours were below min_speckle_mm2={speckle_thr:.2f} mm^2. "
+                "Lower the speckle cleanup threshold."
+            )
         raise ValueError("All extracted contours were below the minimum area threshold.")
 
     u = unary_union(polygons)
@@ -540,6 +630,7 @@ def mask_to_polygons(
     u2 = unary_union(norm_polys)
     bx0, by0, bx1, by1 = u2.bounds
     hole_count = sum(len(p.interiors) for p in norm_polys)
+    filtered_speckles_total = filtered_speckles_outer + filtered_speckles_holes
 
     return VectorContourSet(
         polygons=norm_polys,
@@ -551,6 +642,9 @@ def mask_to_polygons(
         island_count=island_count,
         component_count=len(norm_polys),
         dropped_tiny_contours=dropped_tiny,
+        filtered_speckles_outer=filtered_speckles_outer,
+        filtered_speckles_holes=filtered_speckles_holes,
+        filtered_speckles_total=filtered_speckles_total,
     )
 
 
@@ -1125,6 +1219,194 @@ def add_hanging_loop(
     return _extract_polygons(merged, min_area=MIN_POLY_AREA_MM2)
 
 
+def build_backing_plate_polygon(
+    polygons: Sequence[Polygon],
+    margin_mm: float = 2.0,
+    add_loop: bool = False,
+    loop_hole_mm: float = 4.0,
+    loop_wall_mm: float = 2.0,
+) -> Polygon:
+    """Build a single unified outer silhouette polygon enclosing all foreground islands.
+
+    Algorithm:
+      1. Strip all interior holes from the foreground polygons and pad outward by
+         eff_margin = max(margin_mm, 0.35) mm (rounded join) so every decal wall sits
+         strictly inside the backing plate with >= 0.35 mm analytic deck clearance.
+      2. If floating islands remain farther apart than 2 * eff_margin, connect the
+         closest pair iteratively with rounded minimum-spanning-tree bridges of radius
+         max(eff_margin, 1.5) mm until unary_union yields 1 single connected polygon,
+         then strip any enclosed void holes so the plate is completely solid (0 holes).
+      3. When add_loop=True, fuse a hanging eyelet onto the topmost point of the
+         backing plate (ensuring the through-hole never intersects the decal region).
+    """
+    if not polygons:
+        raise ValueError("No polygons available to build backing plate.")
+
+    eff_margin = max(float(margin_mm), 0.35)
+    filled_outers = [orient(Polygon(p.exterior), sign=1.0) for p in polygons]
+    u_filled = unary_union(filled_outers)
+
+    padded = u_filled.buffer(eff_margin, join_style="round", quad_segs=16)
+    comps = [
+        orient(Polygon(p.exterior), sign=1.0)
+        for p in _extract_polygons(padded, min_area=MIN_POLY_AREA_MM2)
+    ]
+    if not comps:
+        raise ValueError("Failed to construct backing plate silhouette.")
+
+    bridge_r = max(eff_margin, 1.5)
+    while len(comps) > 1:
+        best_pair = (0, 1)
+        best_dist = float("inf")
+        for i in range(len(comps)):
+            for j in range(i + 1, len(comps)):
+                d = comps[i].distance(comps[j])
+                if d < best_dist:
+                    best_dist = d
+                    best_pair = (i, j)
+        pi, pj = comps[best_pair[0]], comps[best_pair[1]]
+        pt_a, pt_b = nearest_points(pi, pj)
+        bridge = LineString([pt_a, pt_b]).buffer(
+            bridge_r, cap_style="round", join_style="round", quad_segs=12
+        )
+        merged = unary_union(comps + [bridge])
+        comps = [
+            orient(Polygon(p.exterior), sign=1.0)
+            for p in _extract_polygons(merged, min_area=MIN_POLY_AREA_MM2)
+        ]
+
+    backing_poly = orient(Polygon(comps[0].exterior), sign=1.0)
+
+    if add_loop:
+        outer_r = max(loop_hole_mm / 2.0 + loop_wall_mm, 1.5)
+        inner_r = max(loop_hole_mm / 2.0, 0.5)
+        pts = _ring_points_open(backing_poly.exterior)
+        idx = int(np.argmax(pts[:, 1]))
+        cx, top_y = float(pts[idx, 0]), float(pts[idx, 1])
+        cy = top_y + outer_r - min(loop_wall_mm * 0.85, outer_r * 0.55)
+        decal_guard = u_filled.buffer(0.20, join_style="round", quad_segs=8)
+        for _ in range(10):
+            inner_disc = Point(cx, cy).buffer(inner_r, quad_segs=24)
+            if not decal_guard.intersects(inner_disc):
+                break
+            cy += max(0.5, inner_r * 0.5)
+        outer_disc = Point(cx, cy).buffer(outer_r, quad_segs=24)
+        inner_disc = Point(cx, cy).buffer(inner_r, quad_segs=24)
+        merged_loop = unary_union([backing_poly, outer_disc]).difference(inner_disc)
+        looped = _extract_polygons(merged_loop, min_area=MIN_POLY_AREA_MM2)
+        if looped:
+            backing_poly = orient(max(looped, key=lambda p: p.area), sign=1.0)
+
+    depinched = _depinch_polygons([backing_poly], min_area=MIN_POLY_AREA_MM2)
+    return orient(max(depinched, key=lambda p: p.area), sign=1.0)
+
+
+def build_backed_silhouette_solid(
+    backing_poly: Polygon,
+    decal_polygons: Sequence[Polygon],
+    backing_thickness_mm: float,
+    decal_thickness_mm: float,
+    draft_angle_deg: float = 0.0,
+    bevel_mm: float = 0.0,
+    warnings_out: Optional[List[str]] = None,
+) -> trimesh.Trimesh:
+    """Analytically stitch a unified backing plate (z = 0..backing_t) under decal extrusions (z = backing_t..backing_t + decal_t).
+
+    Uses exact shared-boundary CDT deck triangulation at z = backing_t so the result is
+    strictly 1 single connected, watertight, manifold solid with zero T-junctions and
+    zero internal coplanar faces.
+    """
+    backing_t = max(float(backing_thickness_mm), 0.4)
+    decal_t = max(float(decal_thickness_mm), 0.4)
+    z_mid = backing_t
+    z_top = backing_t + decal_t
+    draft_deg = float(np.clip(draft_angle_deg, 0.0, 15.0))
+    bevel = float(np.clip(bevel_mm, 0.0, min(2.0, decal_t * 0.45)))
+
+    backing_clean = orient(backing_poly, sign=1.0)
+    decal_clean = _depinch_polygons(list(decal_polygons), min_area=MIN_POLY_AREA_MM2)
+
+    parts: List[Tuple[np.ndarray, np.ndarray]] = []
+
+    # 1. Backing plate bottom cap at z = 0 (-Z normal)
+    bv2, bf = _triangulate_polygon_2d(backing_clean)
+    parts.append((np.column_stack([bv2, np.zeros(len(bv2), dtype=np.float64)]), bf[:, [0, 2, 1]]))
+
+    # 2. Backing plate vertical walls (0 -> z_mid), including any eyelet hole
+    b_rings = [_ring_points_open(backing_clean.exterior)] + [_ring_points_open(h) for h in backing_clean.interiors]
+    parts.append(_loft_rings(b_rings, 0.0, b_rings, z_mid, invert_wall=False))
+
+    # 3. Analytic transition deck at z = z_mid: backing_clean  decal_clean
+    cap_outers: List[Polygon] = [orient(Polygon(_ring_points_open(backing_clean.exterior)), sign=1.0)]
+    for p in decal_clean:
+        for dh in p.interiors:
+            cap_outers.append(orient(Polygon(_ring_points_open(dh)[::-1]), sign=1.0))
+
+    hole_rings_cw: List[Tuple[np.ndarray, Polygon]] = []
+    for bh in backing_clean.interiors:
+        pts_cw = _ring_points_open(bh)
+        hole_rings_cw.append((pts_cw, Polygon(pts_cw)))
+    for p in decal_clean:
+        pts_cw = _ring_points_open(p.exterior)[::-1]
+        hole_rings_cw.append((pts_cw, Polygon(pts_cw)))
+
+    cap_holes: List[List[np.ndarray]] = [[] for _ in cap_outers]
+    for pts_cw, hpoly in hole_rings_cw:
+        rep = hpoly.representative_point()
+        containing = [idx for idx, cap in enumerate(cap_outers) if cap.area > hpoly.area and cap.contains(rep)]
+        if containing:
+            owner = min(containing, key=lambda idx: cap_outers[idx].area)
+            cap_holes[owner].append(pts_cw)
+
+    for cap, holes in zip(cap_outers, cap_holes):
+        cap_poly = orient(Polygon(_ring_points_open(cap.exterior), holes), sign=1.0)
+        dv2, df = _triangulate_polygon_2d(cap_poly)
+        parts.append((np.column_stack([dv2, np.full(len(dv2), z_mid, dtype=np.float64)]), df))
+
+    # 4. Raised decal extrusions from z_mid to z_top (with optional draft & bevel)
+    for p in decal_clean:
+        poly = orient(p, sign=1.0)
+        slices: List[Tuple[float, Polygon]] = [(z_mid, poly)]
+        if bevel > 1e-6:
+            z_bevel_start = z_top - bevel
+            draft_inset = (z_bevel_start - z_mid) * math.tan(math.radians(draft_deg)) if draft_deg > 1e-6 else 0.0
+            mid_poly, actual_draft = _safe_1to1_inset(poly, draft_inset)
+            if draft_inset > 1e-4 and actual_draft < draft_inset * 0.9 and warnings_out is not None:
+                warnings_out.append(
+                    f"Draft inset clamped from {draft_inset:.3f} mm to {actual_draft:.3f} mm "
+                    "to prevent narrow-feature self-intersection."
+                )
+            slices.append((z_bevel_start, mid_poly))
+            top_poly, actual_bevel = _safe_1to1_inset(mid_poly, bevel)
+            if actual_bevel < bevel * 0.9 and warnings_out is not None:
+                warnings_out.append(
+                    f"Top bevel clamped from {bevel:.3f} mm to {actual_bevel:.3f} mm "
+                    "to keep narrow corners watertight."
+                )
+            slices.append((z_top, top_poly))
+        elif draft_deg > 1e-6:
+            draft_inset = decal_t * math.tan(math.radians(draft_deg))
+            top_poly, actual_draft = _safe_1to1_inset(poly, draft_inset)
+            if actual_draft < draft_inset * 0.9 and warnings_out is not None:
+                warnings_out.append(
+                    f"Draft inset clamped from {draft_inset:.3f} mm to {actual_draft:.3f} mm "
+                    "to prevent narrow-feature self-intersection."
+                )
+            slices.append((z_top, top_poly))
+        else:
+            slices.append((z_top, poly))
+
+        for (za, pa), (zb, pb) in zip(slices[:-1], slices[1:]):
+            rings_a = [_ring_points_open(pa.exterior)] + [_ring_points_open(h) for h in pa.interiors]
+            rings_b = [_ring_points_open(pb.exterior)] + [_ring_points_open(h) for h in pb.interiors]
+            parts.append(_loft_rings(rings_a, za, rings_b, zb, invert_wall=False))
+
+        tv2, tf = _triangulate_polygon_2d(slices[-1][1])
+        parts.append((np.column_stack([tv2, np.full(len(tv2), z_top, dtype=np.float64)]), tf))
+
+    return _assemble_clean_mesh(parts)
+
+
 def build_recessed_inlay_base(
     pocket_polygons: Sequence[Polygon],
     base_margin_mm: float = 6.0,
@@ -1220,21 +1502,47 @@ def build_multilayer_solid(
     base_thickness_mm: float = 2.0,
     layer_step_mm: float = 1.0,
     simplify_mm: float = DEFAULT_SIMPLIFY_MM,
+    backing_poly: Optional[Polygon] = None,
+    backing_thickness_mm: float = 0.0,
+    min_speckle_mm2: float = 0.0,
 ) -> Tuple[trimesh.Trimesh, List[Dict]]:
-    """Quantize foreground luminance into 2–4 nested height tiers and stitch into a watertight STL."""
+    """Quantize foreground luminance into 2–4 nested height tiers and stitch into a watertight STL.
+
+    When backing_poly is provided and backing_thickness_mm > 0, prepends a unified solid
+    backing slab at z = 0..backing_thickness_mm and stacks all luminance tiers above it so
+    total Z height = backing_thickness_mm + base_thickness_mm + (n_luma_tiers - 1) * layer_step_mm.
+    """
     n_layers = int(np.clip(num_layers, 2, 4))
     base_t = max(float(base_thickness_mm), 0.8)
     step = max(float(layer_step_mm), 0.4)
+    has_backing = backing_poly is not None and float(backing_thickness_mm) > 0.0
+    backing_t = max(float(backing_thickness_mm), 0.4) if has_backing else 0.0
+    z_off = backing_t
+    sub_min_area = max(MIN_POLY_AREA_MM2 * 2.0, float(np.clip(min_speckle_mm2, 0.0, 25.0)))
 
     luma = (0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]).astype(np.float32)
     fg = mask > 0
     fg_vals = luma[fg]
 
     base_clean = _depinch_polygons(list(base_contours.polygons), min_area=MIN_POLY_AREA_MM2)
-    tier_polys: List[List[Polygon]] = [base_clean]
-    tier_meta: List[Dict] = [
-        {"tier": 1, "z_from_mm": 0.0, "z_to_mm": round(base_t, 3), "components": len(base_contours.polygons)}
-    ]
+    tier_polys: List[List[Polygon]] = []
+    tier_meta: List[Dict] = []
+    if has_backing and backing_poly is not None:
+        tier_polys.append([orient(backing_poly, sign=1.0)])
+        tier_meta.append({
+            "tier": 0,
+            "role": "backing_plate",
+            "z_from_mm": 0.0,
+            "z_to_mm": round(backing_t, 3),
+            "components": 1,
+        })
+    tier_polys.append(base_clean)
+    tier_meta.append({
+        "tier": 1,
+        "z_from_mm": round(z_off, 3),
+        "z_to_mm": round(z_off + base_t, 3),
+        "components": len(base_clean),
+    })
 
     u0 = unary_union(base_contours.polygons)
     minx, miny, maxx, maxy = u0.bounds
@@ -1284,7 +1592,7 @@ def build_multilayer_solid(
                 cand_geom = cand_geom.simplify(simplify_mm, preserve_topology=True)
             cand_geom = cand_geom.intersection(prev_geom.buffer(-0.20, join_style="mitre", mitre_limit=3.0))
 
-        sub_polys = _extract_polygons(cand_geom, min_area=MIN_POLY_AREA_MM2 * 2.0)
+        sub_polys = _extract_polygons(cand_geom, min_area=sub_min_area)
         if not sub_polys:
             fallback_geom = prev_geom.buffer(-max(0.8, target_mm * 0.04), join_style="mitre", mitre_limit=3.0)
             sub_polys = _extract_polygons(fallback_geom, min_area=MIN_POLY_AREA_MM2)
@@ -1295,14 +1603,14 @@ def build_multilayer_solid(
         prev_geom = unary_union(sub_polys)
         tier_meta.append({
             "tier": idx + 1,
-            "z_from_mm": round(base_t + (idx - 1) * step, 3),
-            "z_to_mm": round(base_t + idx * step, 3),
+            "z_from_mm": round(z_off + base_t + (idx - 1) * step, 3),
+            "z_to_mm": round(z_off + base_t + idx * step, 3),
             "components": len(sub_polys),
         })
 
     parts: List[Tuple[np.ndarray, np.ndarray]] = []
     n_actual = len(tier_polys)
-    z_levels = [0.0, base_t] + [base_t + i * step for i in range(1, n_actual)]
+    z_levels = [0.0] + [float(tm["z_to_mm"]) for tm in tier_meta]
 
     for ti in range(n_actual):
         z_lo = z_levels[ti]
@@ -1644,6 +1952,10 @@ def run_extrude2d(
     num_layers: int = 3,
     layer_step_mm: float = 1.0,
     min_wall_mm: float = DEFAULT_MIN_WALL_MM,
+    backing_thickness_mm: float = 0.0,
+    backing_margin_mm: float = 2.0,
+    mask_smooth_px: float = 0.0,
+    min_speckle_mm2: float = 0.0,
     export_obj: bool = True,
     save_history: bool = True,
     history_root: Optional[str | Path] = None,
@@ -1665,11 +1977,26 @@ def run_extrude2d(
     dropped_components = 0
     silent_drops = 0
 
-    mask, rgb, mask_stats = extract_mask(image, mask_source=mask_source, threshold=threshold)
+    backing_t = max(0.0, float(backing_thickness_mm))
+    backing_m = max(0.0, float(backing_margin_mm))
+    smooth_px = float(np.clip(mask_smooth_px, 0.0, 12.0))
+    speckle_mm2 = float(np.clip(min_speckle_mm2, 0.0, 25.0))
+
+    mask, rgb, mask_stats = extract_mask(
+        image,
+        mask_source=mask_source,
+        threshold=threshold,
+        mask_smooth_px=smooth_px,
+    )
     stages["mask_extract"] = mask_stats
 
     t1 = time.perf_counter()
-    contours = mask_to_polygons(mask, target_size_mm=target_size_mm, simplify_mm=simplify_mm)
+    contours = mask_to_polygons(
+        mask,
+        target_size_mm=target_size_mm,
+        simplify_mm=simplify_mm,
+        min_speckle_mm2=speckle_mm2,
+    )
     stages["contour_vectorize"] = {
         "duration_s": round(time.perf_counter() - t1, 4),
         "outer_count": contours.outer_count,
@@ -1679,6 +2006,10 @@ def run_extrude2d(
         "width_mm": contours.width_mm,
         "height_mm": contours.height_mm,
         "dropped_tiny_contours": contours.dropped_tiny_contours,
+        "min_speckle_mm2": round(speckle_mm2, 3),
+        "filtered_speckles_outer": contours.filtered_speckles_outer,
+        "filtered_speckles_holes": contours.filtered_speckles_holes,
+        "filtered_speckles_total": contours.filtered_speckles_total,
     }
 
     t_exp = time.perf_counter()
@@ -1694,7 +2025,16 @@ def run_extrude2d(
 
     if mode == "silhouette":
         work_polys = list(contours.polygons)
-        if add_loop:
+        backing_poly: Optional[Polygon] = None
+        if backing_t > 0.0:
+            backing_poly = build_backing_plate_polygon(
+                work_polys,
+                margin_mm=backing_m,
+                add_loop=bool(add_loop),
+                loop_hole_mm=loop_hole_mm,
+                loop_wall_mm=loop_wall_mm,
+            )
+        elif add_loop:
             work_polys = add_hanging_loop(work_polys, loop_hole_mm=loop_hole_mm, loop_wall_mm=loop_wall_mm)
         wall_report = validate_min_wall(work_polys, min_wall_mm=min_wall_mm)
         if wall_report.thin_wall_warning:
@@ -1703,22 +2043,42 @@ def run_extrude2d(
             "duration_s": round(time.perf_counter() - t2, 4),
             "mode": "silhouette",
             "add_loop": bool(add_loop),
+            "backing_thickness_mm": round(backing_t, 3),
+            "backing_margin_mm": round(backing_m, 3),
         }
 
         t3 = time.perf_counter()
-        solid = extrude_polygons(
-            work_polys,
-            0.0,
-            thickness_mm,
-            draft_angle_deg=draft_angle_deg,
-            bevel_mm=bevel_mm,
-            warnings_out=warnings,
-        )
-        stages["extrude_solid"] = {"duration_s": round(time.perf_counter() - t3, 4), "mode": "silhouette"}
-
-        u_work = unary_union(work_polys)
-        bx0, by0, bx1, by1 = u_work.bounds
-        exp_ext = [bx1 - bx0, by1 - by0, float(thickness_mm)]
+        if backing_poly is not None:
+            solid = build_backed_silhouette_solid(
+                backing_poly,
+                work_polys,
+                backing_thickness_mm=backing_t,
+                decal_thickness_mm=thickness_mm,
+                draft_angle_deg=draft_angle_deg,
+                bevel_mm=bevel_mm,
+                warnings_out=warnings,
+            )
+            bx0, by0, bx1, by1 = backing_poly.bounds
+            exp_z = max(backing_t, 0.4) + max(float(thickness_mm), 0.4)
+            exp_ext = [bx1 - bx0, by1 - by0, exp_z]
+        else:
+            solid = extrude_polygons(
+                work_polys,
+                0.0,
+                thickness_mm,
+                draft_angle_deg=draft_angle_deg,
+                bevel_mm=bevel_mm,
+                warnings_out=warnings,
+            )
+            u_work = unary_union(work_polys)
+            bx0, by0, bx1, by1 = u_work.bounds
+            exp_ext = [bx1 - bx0, by1 - by0, float(thickness_mm)]
+        stages["extrude_solid"] = {
+            "duration_s": round(time.perf_counter() - t3, 4),
+            "mode": "silhouette",
+            "backing_enabled": backing_poly is not None,
+            "backing_thickness_mm": round(backing_t, 3),
+        }
         mv = validate_mesh(solid, "silhouette")
         bp = check_bbox_parity(mv.extents_mm, exp_ext, "silhouette")
         mesh_checks["silhouette"] = asdict(mv)
@@ -1797,7 +2157,17 @@ def run_extrude2d(
             bevel_mm=bevel_mm,
             warnings_out=warnings,
         )
-        stages["extrude_solid"] = {"duration_s": round(time.perf_counter() - t3, 4), "mode": "inlay"}
+        if backing_t > 0.0:
+            warnings.append(
+                "Note: Inlay mode already builds a unified recessed base plate; "
+                "extra backing_thickness_mm is skipped for inlay mode."
+            )
+        stages["extrude_solid"] = {
+            "duration_s": round(time.perf_counter() - t3, 4),
+            "mode": "inlay",
+            "backing_enabled": False,
+            "backing_note": "Inlay mode includes its own unified recessed base plate.",
+        }
 
         mv_base = validate_mesh(base_mesh, "inlay_base")
         mv_ins = validate_mesh(insert_mesh, "inlay_insert")
@@ -1852,10 +2222,22 @@ def run_extrude2d(
         wall_report = validate_min_wall(contours.polygons, min_wall_mm=min_wall_mm)
         if wall_report.thin_wall_warning:
             warnings.append(wall_report.message)
+        backing_poly_ml: Optional[Polygon] = None
+        if backing_t > 0.0:
+            backing_poly_ml = build_backing_plate_polygon(
+                contours.polygons,
+                margin_mm=backing_m,
+                add_loop=bool(add_loop),
+                loop_hole_mm=loop_hole_mm,
+                loop_wall_mm=loop_wall_mm,
+            )
         stages["offset_clearance"] = {
             "duration_s": round(time.perf_counter() - t2, 4),
             "mode": "multilayer",
             "num_layers": int(np.clip(num_layers, 2, 4)),
+            "backing_thickness_mm": round(backing_t, 3),
+            "backing_margin_mm": round(backing_m, 3),
+            "add_loop": bool(add_loop),
         }
 
         t3 = time.perf_counter()
@@ -1867,15 +2249,25 @@ def run_extrude2d(
             base_thickness_mm=base_thickness_mm,
             layer_step_mm=layer_step_mm,
             simplify_mm=simplify_mm,
+            backing_poly=backing_poly_ml,
+            backing_thickness_mm=backing_t,
+            min_speckle_mm2=speckle_mm2,
         )
         stages["extrude_solid"] = {
             "duration_s": round(time.perf_counter() - t3, 4),
             "mode": "multilayer",
+            "backing_enabled": backing_poly_ml is not None,
+            "backing_thickness_mm": round(backing_t, 3),
             "tiers": tier_meta,
         }
         mv = validate_mesh(multi_mesh, "multilayer")
         exp_z = tier_meta[-1]["z_to_mm"]
-        bp = check_bbox_parity(mv.extents_mm, [contours.width_mm, contours.height_mm, exp_z], "multilayer")
+        if backing_poly_ml is not None:
+            bx0, by0, bx1, by1 = backing_poly_ml.bounds
+            exp_xy = [bx1 - bx0, by1 - by0]
+        else:
+            exp_xy = [contours.width_mm, contours.height_mm]
+        bp = check_bbox_parity(mv.extents_mm, [exp_xy[0], exp_xy[1], exp_z], "multilayer")
         mesh_checks["multilayer"] = asdict(mv)
         bbox_checks["multilayer"] = asdict(bp)
         if not mv.passed:
@@ -1932,6 +2324,10 @@ def run_extrude2d(
             "num_layers": int(num_layers),
             "layer_step_mm": float(layer_step_mm),
             "min_wall_mm": float(min_wall_mm),
+            "backing_thickness_mm": round(backing_t, 3),
+            "backing_margin_mm": round(backing_m, 3),
+            "mask_smooth_px": round(smooth_px, 3),
+            "min_speckle_mm2": round(speckle_mm2, 3),
         },
         "parameter_directions": PARAMETER_DIRECTIONS,
         "contours": {
@@ -1947,6 +2343,9 @@ def run_extrude2d(
         "bbox_parity": bbox_checks,
         "clearance_report": asdict(clearance_report) if clearance_report else None,
         "wall_report": asdict(wall_report),
+        "filtered_speckles_outer": contours.filtered_speckles_outer,
+        "filtered_speckles_holes": contours.filtered_speckles_holes,
+        "filtered_speckles_total": contours.filtered_speckles_total,
         "dropped_components": dropped_components,
         "silent_drops": silent_drops,
         "warnings": warnings,
@@ -1978,6 +2377,17 @@ def run_extrude2d(
             f"male -{cr.clearance_mm/2:.3f}) | measured median {cr.measured_gap_median_mm:.3f} mm "
             f"(min {cr.measured_gap_min_mm:.3f} mm) | {'PASS' if cr.passed else 'CHECK'}"
         )
+    if backing_t > 0.0 and mode in ("silhouette", "multilayer"):
+        info_lines.append(
+            f"Backing plate: ON ({backing_t:.2f} mm thick, {backing_m:.2f} mm margin"
+            f"{', + hanging loop' if add_loop else ''})"
+        )
+    if smooth_px > 0.0 or speckle_mm2 > 0.0 or contours.filtered_speckles_total > 0:
+        info_lines.append(
+            f"Mask cleanup: smooth={smooth_px:.1f} px | speckle filter (< {speckle_mm2:.2f} mm^2): "
+            f"filtered {contours.filtered_speckles_outer} outer fragment(s) and "
+            f"{contours.filtered_speckles_holes} micro-hole(s) (total {contours.filtered_speckles_total})"
+        )
     info_lines.append(f"Wall check: {wall_report.message}")
     info_lines.append(f"silent_drops: {silent_drops} | dropped_components: {dropped_components}")
     if warnings:
@@ -2008,6 +2418,9 @@ def run_extrude2d(
                     "pipeline": "extrude2d",
                     "stages": stages,
                     "silent_drops": silent_drops,
+                    "filtered_speckles_outer": contours.filtered_speckles_outer,
+                    "filtered_speckles_holes": contours.filtered_speckles_holes,
+                    "filtered_speckles_total": contours.filtered_speckles_total,
                     "clearance_report": manifest["clearance_report"],
                     "bbox_parity": bbox_checks,
                 },

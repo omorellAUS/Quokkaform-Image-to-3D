@@ -373,18 +373,38 @@ def test_gradio_ui_extrude2d_endpoint_wired(tmp_path):
 
     api = m.demo.get_api_info()["named_endpoints"]
     assert "/extrude2d_run" in api
-    # Call UI handler directly on an L-shape inlay
+    # Call UI handler directly on an L-shape inlay (and verify new printability params are wired)
+    assert len(api["/extrude2d_run"]["parameters"]) == 27
     out = m.run_extrude2d_ui(
         _l_shape_image(), "dark_on_light", 128, "inlay", 60.0, 0.15,
         4.0, 0.0, 0.0, False, 4.0, 2.0,
         0.20, 5.0, 2.5, 6.0, 3.0, "rounded_rect",
         3, 1.0, 0.80, True, str(tmp_path / "out"),
+        0.0, 0.0, 0.0, 2.0,
     )
     contour_png, glb_path, info_text, stl_base, stl_ins, obj_path, svg_path, dxf_path, manifest_path = out
     for fp in (contour_png, glb_path, stl_base, stl_ins, obj_path, svg_path, dxf_path, manifest_path):
         assert fp and Path(fp).is_file(), f"Missing output file: {fp}"
     assert "PASS (watertight, manifold)" in info_text
     assert "silent_drops: 0" in info_text
+
+    # Also verify silhouette + backing plate + smoothing + speckle cleanup via UI handler
+    out2 = m.run_extrude2d_ui(
+        _l_shape_image(), "dark_on_light", 128, "silhouette", 60.0, 0.15,
+        3.0, 0.0, 0.0, True, 4.0, 2.0,
+        0.20, 5.0, 2.5, 6.0, 3.0, "rounded_rect",
+        3, 1.0, 0.80, True, str(tmp_path / "out"),
+        1.5, 0.5, 2.0, 2.0,
+    )
+    _, _, info2, stl2, _, _, _, _, man2 = out2
+    assert stl2 and Path(stl2).is_file()
+    assert "Backing plate: ON" in info2
+    assert "PASS (watertight, manifold)" in info2
+    assert "silent_drops: 0" in info2
+    m2 = json.loads(Path(man2).read_text(encoding="utf-8"))
+    assert m2["parameters"]["backing_thickness_mm"] == 2.0
+    assert m2["parameters"]["mask_smooth_px"] == 1.5
+    assert m2["parameters"]["min_speckle_mm2"] == 0.5
 def _noisy_multicontour_checkerboard_image() -> Image.Image:
     """Noisy multi-tone ornament-like image with dozens of contours, holes, thin walls, and checkerboard pinches."""
     rng = np.random.default_rng(42)
@@ -494,3 +514,185 @@ def test_multilayer_noisy_multicontour_checkerboard_watertight(tmp_path):
                 assert mv.boundary_edges == 0
                 assert mv.non_manifold_edges == 0
                 assert mv.degenerate_faces == 0
+
+
+def _multi_island_ornament_image() -> Image.Image:
+    """Multi-island ornament fixture: main ring-with-hole + 3 separated floating text/dot islands."""
+    img = Image.new("RGB", (260, 260), (255, 255, 255))
+    d = ImageDraw.Draw(img)
+    # Main medallion with interior hole and darker inner shade for multilayer tiers
+    d.ellipse([55, 25, 205, 165], fill=(110, 110, 110))
+    d.ellipse([85, 50, 175, 140], fill=(30, 30, 30))
+    d.ellipse([112, 77, 148, 113], fill=(255, 255, 255))
+    # Separated floating islands (like detached lettering below the medallion)
+    d.rectangle([38, 195, 82, 232], fill=(40, 40, 40))
+    d.rectangle([108, 195, 152, 232], fill=(80, 80, 80))
+    d.rectangle([178, 195, 222, 232], fill=(35, 35, 35))
+    return img
+
+
+def test_solid_backing_plate_unifies_floating_islands_and_loop(tmp_path):
+    im = _multi_island_ornament_image()
+
+    # Baseline without backing: floating islands remain multiple disconnected components
+    res_no_back = e2d.run_extrude2d(
+        im,
+        tmp_path / "no_back",
+        mode="silhouette",
+        mask_source="dark_on_light",
+        threshold=180,
+        target_size_mm=80.0,
+        simplify_mm=0.15,
+        thickness_mm=3.0,
+        backing_thickness_mm=0.0,
+        save_history=False,
+    )
+    reloaded_no_back = trimesh.load(res_no_back.files["stl"], force="mesh", process=True)
+    assert len(reloaded_no_back.split()) >= 4
+
+    # Silhouette WITH solid backing plate + hanging loop -> 1 unified watertight manifold solid
+    res_sil = e2d.run_extrude2d(
+        im,
+        tmp_path / "sil_backed",
+        mode="silhouette",
+        mask_source="dark_on_light",
+        threshold=180,
+        target_size_mm=80.0,
+        simplify_mm=0.15,
+        thickness_mm=3.0,
+        add_loop=True,
+        loop_hole_mm=4.0,
+        loop_wall_mm=2.0,
+        backing_thickness_mm=2.0,
+        backing_margin_mm=2.0,
+        save_history=False,
+    )
+    assert res_sil.silent_drops == 0
+    assert res_sil.manifest["parameters"]["backing_thickness_mm"] == 2.0
+    assert res_sil.manifest["mesh_checks"]["silhouette"]["passed"] is True
+    assert res_sil.manifest["bbox_parity"]["silhouette"]["passed"] is True
+
+    reloaded_sil = trimesh.load(res_sil.files["stl"], force="mesh", process=True)
+    mv_sil = e2d.validate_mesh(reloaded_sil, "reload:sil_backed")
+    assert mv_sil.passed is True, mv_sil.errors
+    assert mv_sil.is_watertight is True
+    assert mv_sil.boundary_edges == 0
+    assert mv_sil.non_manifold_edges == 0
+    assert mv_sil.degenerate_faces == 0
+    assert mv_sil.volume_mm3 > 0
+    assert len(reloaded_sil.split()) == 1
+    assert abs(float(reloaded_sil.extents[2]) - 5.0) < 1e-2
+
+    # Multilayer WITH solid backing plate + hanging loop -> 1 unified watertight manifold solid
+    res_ml = e2d.run_extrude2d(
+        im,
+        tmp_path / "ml_backed",
+        mode="multilayer",
+        mask_source="dark_on_light",
+        threshold=180,
+        target_size_mm=80.0,
+        simplify_mm=0.15,
+        num_layers=3,
+        base_thickness_mm=2.0,
+        layer_step_mm=1.0,
+        add_loop=True,
+        backing_thickness_mm=2.0,
+        backing_margin_mm=2.0,
+        save_history=False,
+    )
+    assert res_ml.silent_drops == 0
+    assert res_ml.manifest["mesh_checks"]["multilayer"]["passed"] is True
+    assert res_ml.manifest["bbox_parity"]["multilayer"]["passed"] is True
+    tiers = res_ml.manifest["stages"]["extrude_solid"]["tiers"]
+    assert tiers[0]["role"] == "backing_plate"
+    exp_z_ml = tiers[-1]["z_to_mm"]
+    assert exp_z_ml >= 5.0  # 2.0 backing + 2.0 base + >=1 tier step
+
+    reloaded_ml = trimesh.load(res_ml.files["stl"], force="mesh", process=True)
+    mv_ml = e2d.validate_mesh(reloaded_ml, "reload:ml_backed")
+    assert mv_ml.passed is True, mv_ml.errors
+    assert mv_ml.is_watertight is True
+    assert mv_ml.boundary_edges == 0
+    assert mv_ml.non_manifold_edges == 0
+    assert mv_ml.degenerate_faces == 0
+    assert mv_ml.volume_mm3 > 0
+    assert len(reloaded_ml.split()) == 1
+    assert abs(float(reloaded_ml.extents[2]) - exp_z_ml) < 1e-2
+
+
+def test_mask_smoothing_and_speckle_cleanup_honest_accounting(tmp_path):
+    im = _noisy_multicontour_checkerboard_image()
+
+    res_raw = e2d.run_extrude2d(
+        im,
+        tmp_path / "raw",
+        mode="silhouette",
+        mask_source="dark_on_light",
+        threshold=128,
+        target_size_mm=80.0,
+        simplify_mm=0.15,
+        thickness_mm=3.0,
+        mask_smooth_px=0.0,
+        min_speckle_mm2=0.0,
+        save_history=False,
+    )
+
+    hist_root = tmp_path / "history"
+    res_clean = e2d.run_extrude2d(
+        im,
+        tmp_path / "clean",
+        mode="silhouette",
+        mask_source="dark_on_light",
+        threshold=128,
+        target_size_mm=80.0,
+        simplify_mm=0.15,
+        thickness_mm=3.0,
+        mask_smooth_px=3.0,
+        min_speckle_mm2=2.0,
+        backing_thickness_mm=1.5,
+        backing_margin_mm=2.0,
+        save_history=True,
+        history_root=hist_root,
+        run_name="cleaned_ornament",
+    )
+
+    # Smoothing + speckle cleanup substantially reduces contour clutter & mesh face jaggedness
+    raw_outers = res_raw.manifest["contours"]["outer_count"]
+    clean_outers = res_clean.manifest["contours"]["outer_count"]
+    raw_faces = res_raw.manifest["mesh_checks"]["silhouette"]["face_count"]
+    clean_faces = res_clean.manifest["mesh_checks"]["silhouette"]["face_count"]
+    assert clean_outers < raw_outers
+    assert clean_faces < raw_faces
+
+    # Honest speckle accounting in manifest.json
+    f_out = res_clean.manifest["filtered_speckles_outer"]
+    f_hol = res_clean.manifest["filtered_speckles_holes"]
+    f_tot = res_clean.manifest["filtered_speckles_total"]
+    assert f_tot == f_out + f_hol
+    assert f_tot > 0
+    assert res_clean.manifest["stages"]["mask_extract"]["mask_smooth_px"] == 3.0
+    assert res_clean.manifest["stages"]["contour_vectorize"]["filtered_speckles_total"] == f_tot
+    assert res_clean.silent_drops == 0
+    assert "speckle filter" in res_clean.info_text.lower()
+    assert "silent_drops: 0" in res_clean.info_text
+
+    # Honest accounting in History settings.json
+    assert res_clean.history_folder is not None
+    hist_meta = json.loads((Path(res_clean.history_folder) / "settings.json").read_text(encoding="utf-8"))
+    assert hist_meta["settings"]["mask_smooth_px"] == 3.0
+    assert hist_meta["settings"]["min_speckle_mm2"] == 2.0
+    assert hist_meta["filtered_speckles_outer"] == f_out
+    assert hist_meta["filtered_speckles_holes"] == f_hol
+    assert hist_meta["filtered_speckles_total"] == f_tot
+    assert hist_meta["silent_drops"] == 0
+
+    # Reloaded STL (process=True) is 1 single watertight manifold solid
+    reloaded = trimesh.load(res_clean.files["stl"], force="mesh", process=True)
+    mv = e2d.validate_mesh(reloaded, "reload:cleaned_backed")
+    assert mv.passed is True, mv.errors
+    assert mv.is_watertight is True
+    assert mv.boundary_edges == 0
+    assert mv.non_manifold_edges == 0
+    assert mv.degenerate_faces == 0
+    assert mv.volume_mm3 > 0
+    assert len(reloaded.split()) == 1

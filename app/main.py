@@ -840,6 +840,7 @@ def _e2d_mode_visibility(mode):
         gr.update(visible=(mode == "silhouette")),
         gr.update(visible=(mode == "inlay")),
         gr.update(visible=(mode == "multilayer")),
+        gr.update(visible=(mode in ("silhouette", "multilayer"))),
     )
 
 
@@ -867,6 +868,10 @@ def run_extrude2d_ui(
     min_wall_mm,
     export_obj,
     output_dir_val,
+    mask_smooth_px=0.0,
+    min_speckle_mm2=0.0,
+    backing_thickness_mm=0.0,
+    backing_margin_mm=2.0,
 ):
     """Run local-first 2D Extrude & Inlay Studio (CPU only, zero external API dependencies)."""
     import tempfile
@@ -899,6 +904,10 @@ def run_extrude2d_ui(
             num_layers=int(num_layers),
             layer_step_mm=float(layer_step_mm),
             min_wall_mm=float(min_wall_mm),
+            backing_thickness_mm=float(backing_thickness_mm),
+            backing_margin_mm=float(backing_margin_mm),
+            mask_smooth_px=float(mask_smooth_px),
+            min_speckle_mm2=float(min_speckle_mm2),
             export_obj=bool(export_obj),
             save_history=True,
             history_root=out_root,
@@ -1347,6 +1356,17 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                         label="Mask threshold (0-255)",
                         info="Alpha >= threshold, Dark on light < threshold, Light on dark > threshold.",
                     )
+                    with gr.Row():
+                        e2d_mask_smooth_px = gr.Slider(
+                            0.0, 12.0, value=0.0, step=0.5,
+                            label="Mask edge smoothing (px)",
+                            info="Higher = softer, rounder mask edges and fewer pixel stair-steps (0 = off).",
+                        )
+                        e2d_min_speckle_mm2 = gr.Number(
+                            value=0.0, minimum=0.0, maximum=25.0, step=0.5,
+                            label="Speckle cleanup min area (mm²)",
+                            info="Higher = drops more small fragments & micro-holes below this area (0 = off; logged).",
+                        )
                     e2d_mode = gr.Radio(
                         choices=[
                             ("Silhouette / Ornament", "silhouette"),
@@ -1414,6 +1434,19 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                         with gr.Row():
                             e2d_num_layers = gr.Slider(2, 4, value=3, step=1, label="Height tiers (2-4)")
                             e2d_layer_step_mm = gr.Number(value=1.0, minimum=0.4, maximum=10.0, label="Step per tier (mm)")
+
+                    with gr.Group(visible=False) as e2d_backing_group:
+                        with gr.Row():
+                            e2d_backing_thick_mm = gr.Number(
+                                value=0.0, minimum=0.0, maximum=20.0, step=0.5,
+                                label="Solid backing plate (mm)",
+                                info=">= 0 mm; 0 = off; > 0 adds a unified solid silhouette plate underneath to tie floating islands/text into 1 printable piece.",
+                            )
+                            e2d_backing_margin_mm = gr.Number(
+                                value=2.0, minimum=0.0, maximum=15.0, step=0.5,
+                                label="Backing plate margin (mm)",
+                                info="Outward border & island-bridging padding around silhouette when backing > 0.",
+                            )
 
                     e2d_export_obj = gr.Checkbox(value=True, label="Also export OBJ")
                     e2d_run_btn = gr.Button("Generate 2D Vectors & 3D Extrusion", variant="primary")
@@ -1763,7 +1796,7 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
     e2d_mode.change(
         _e2d_mode_visibility,
         inputs=[e2d_mode],
-        outputs=[e2d_sil_group, e2d_inlay_group, e2d_multi_group],
+        outputs=[e2d_sil_group, e2d_inlay_group, e2d_multi_group, e2d_backing_group],
         api_name=False,
     )
     e2d_run_btn.click(
@@ -1773,6 +1806,7 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
             e2d_thickness_mm, e2d_draft_deg, e2d_bevel_mm, e2d_add_loop, e2d_loop_hole_mm, e2d_loop_wall_mm,
             e2d_clearance_mm, e2d_base_thick_mm, e2d_recess_mm, e2d_margin_mm, e2d_inlay_thick_mm,
             e2d_base_shape, e2d_num_layers, e2d_layer_step_mm, e2d_min_wall_mm, e2d_export_obj, output_dir,
+            e2d_mask_smooth_px, e2d_min_speckle_mm2, e2d_backing_thick_mm, e2d_backing_margin_mm,
         ],
         outputs=[
             e2d_contour_img, e2d_viewer, e2d_info, e2d_stl_file, e2d_stl_insert_file,
