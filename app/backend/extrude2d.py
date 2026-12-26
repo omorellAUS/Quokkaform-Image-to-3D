@@ -53,6 +53,7 @@ import numpy as np
 import shapely
 from PIL import Image, ImageDraw
 from scipy import ndimage
+from scipy.spatial import cKDTree
 from shapely.geometry import MultiPolygon, Point, Polygon
 from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
@@ -293,6 +294,83 @@ def _ring_points_open(ring) -> np.ndarray:
     return pts
 
 
+def _has_pinched_contacts(polys: Sequence[Polygon], tol: float = 1e-4) -> bool:
+    """Detect kissing/pinched vertices or touching rings that create non-manifold edges on extrusion."""
+    if not polys:
+        return False
+    pts_list: List[np.ndarray] = []
+    ring_ids: List[np.ndarray] = []
+    ring_spans: List[Tuple[int, int]] = []
+    rid = 0
+    cursor = 0
+    for p in polys:
+        ext_pts = _ring_points_open(p.exterior)
+        if len(ext_pts) >= 3:
+            pts_list.append(ext_pts)
+            ring_ids.append(np.full(len(ext_pts), rid, dtype=np.int64))
+            ring_spans.append((cursor, cursor + len(ext_pts) - 1))
+            cursor += len(ext_pts)
+            rid += 1
+        holes = list(p.interiors)
+        for hi, h in enumerate(holes):
+            if h.distance(p.exterior) < tol:
+                return True
+            for hj in range(hi + 1, len(holes)):
+                if h.distance(holes[hj]) < tol:
+                    return True
+            h_pts = _ring_points_open(h)
+            if len(h_pts) >= 3:
+                pts_list.append(h_pts)
+                ring_ids.append(np.full(len(h_pts), rid, dtype=np.int64))
+                ring_spans.append((cursor, cursor + len(h_pts) - 1))
+                cursor += len(h_pts)
+                rid += 1
+    if not pts_list:
+        return False
+    all_pts = np.vstack(pts_list)
+    all_rids = np.concatenate(ring_ids)
+    tree = cKDTree(all_pts)
+    for i, j in tree.query_pairs(r=tol):
+        ri, rj = int(all_rids[i]), int(all_rids[j])
+        if ri != rj:
+            return True
+        lo, hi = ring_spans[ri]
+        if abs(i - j) > 1 and not ((i == lo and j == hi) or (j == lo and i == hi)):
+            return True
+    if len(polys) > 1:
+        stree = shapely.STRtree(list(polys))
+        pairs = stree.query(list(polys), predicate="dwithin", distance=tol)
+        for a, b in zip(pairs[0].tolist(), pairs[1].tolist()):
+            if a < b:
+                return True
+    return False
+
+
+def _depinch_polygons(
+    polys: List[Polygon],
+    min_area: float = MIN_POLY_AREA_MM2,
+    tol: float = 1e-4,
+) -> List[Polygon]:
+    """Separate kissing vertices / pixel-grid diagonal pinches with a minimal inward mitre inset.
+
+    Clean polygons with zero pinched contacts are returned untouched.
+    When contacts exist, applies the smallest inset in (1e-3, 2.5e-3, 5e-3) mm
+    so extruded vertical walls are strictly manifold (no 4-face vertical edges).
+    """
+    if not polys or not _has_pinched_contacts(polys, tol=tol):
+        return polys
+    geom = unary_union(polys)
+    best: List[Polygon] = polys
+    for eps in (1e-3, 2.5e-3, 5e-3):
+        eroded = geom.buffer(-eps, join_style="mitre", mitre_limit=2.0)
+        cand = _extract_polygons(eroded, min_area=min_area)
+        if cand:
+            best = cand
+            if not _has_pinched_contacts(cand, tol=tol):
+                return cand
+    return best
+
+
 # ---------------------------------------------------------------------------
 # 2. Mask Extraction & Deterministic Contour Vectorization
 # ---------------------------------------------------------------------------
@@ -458,6 +536,7 @@ def mask_to_polygons(
         ]
         norm_polys.extend(_extract_polygons(Polygon(ext, holes), min_area=min_area_mm2))
 
+    norm_polys = _depinch_polygons(norm_polys, min_area=min_area_mm2)
     u2 = unary_union(norm_polys)
     bx0, by0, bx1, by1 = u2.bounds
     hole_count = sum(len(p.interiors) for p in norm_polys)
@@ -621,9 +700,84 @@ def render_contour_preview(
 # 4. Watertight & Manifold 3D Solid Extrusion Engine
 # ---------------------------------------------------------------------------
 
-def _triangulate_polygon_2d(poly: Polygon) -> Tuple[np.ndarray, np.ndarray]:
-    """Triangulate an oriented Polygon (outer CCW, holes CW) via mapbox_earcut.
+def _ring_boundary_edges(rings: Sequence[np.ndarray]) -> set[Tuple[int, int]]:
+    """Return the exact set of undirected boundary edges for a sequence of open rings."""
+    edges: set[Tuple[int, int]] = set()
+    off = 0
+    for r in rings:
+        n = len(r)
+        for i in range(n):
+            a = off + i
+            b = off + ((i + 1) % n)
+            edges.add((a, b) if a < b else (b, a))
+        off += n
+    return edges
 
+
+def _cap_matches_rings(verts: np.ndarray, faces: np.ndarray, ring_edges: set[Tuple[int, int]]) -> bool:
+    """Verify cap triangulation preserves every ring boundary edge 1-to-1 with zero degenerate faces."""
+    if len(faces) == 0:
+        return False
+    es = np.vstack([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
+    u, c = np.unique(np.sort(es, axis=1), axis=0, return_counts=True)
+    if np.any(c > 2):
+        return False
+    cap_bnd = set(map(tuple, u[c == 1].tolist()))
+    if cap_bnd != ring_edges:
+        return False
+    p0 = verts[faces[:, 0]]
+    p1 = verts[faces[:, 1]]
+    p2 = verts[faces[:, 2]]
+    areas = 0.5 * np.abs((p1[:, 0] - p0[:, 0]) * (p2[:, 1] - p0[:, 1]) - (p1[:, 1] - p0[:, 1]) * (p2[:, 0] - p0[:, 0]))
+    return bool(np.all(areas >= 1e-10))
+
+
+def _triangulate_cdt(rings: Sequence[np.ndarray], verts: np.ndarray) -> Optional[np.ndarray]:
+    """Exact Constrained Delaunay Triangulation via GEOS (Shapely >= 2.1)."""
+    if not hasattr(shapely, "constrained_delaunay_triangles"):
+        return None
+    clean_poly = orient(Polygon(rings[0], rings[1:]), sign=1.0)
+    if not clean_poly.is_valid:
+        return None
+    gc = shapely.constrained_delaunay_triangles(clean_poly)
+    if gc.is_empty:
+        return None
+    vmap: Dict[Tuple[float, float], int] = {
+        (float(p[0]), float(p[1])): idx for idx, p in enumerate(verts)
+    }
+    tris: List[Tuple[int, int, int]] = []
+    for tri in gc.geoms:
+        coords = list(tri.exterior.coords)[:3]
+        if len(coords) < 3:
+            continue
+        idxs: List[int] = []
+        for x, y in coords:
+            key = (float(x), float(y))
+            vi = vmap.get(key)
+            if vi is None:
+                d2 = np.sum((verts - np.array([x, y], dtype=np.float64)) ** 2, axis=1)
+                vi = int(np.argmin(d2))
+                if d2[vi] > 1e-10:
+                    return None
+            idxs.append(vi)
+        if idxs[0] == idxs[1] or idxs[1] == idxs[2] or idxs[2] == idxs[0]:
+            continue
+        p0, p1, p2 = verts[idxs[0]], verts[idxs[1]], verts[idxs[2]]
+        cr = float((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]))
+        if cr < 0:
+            tris.append((idxs[0], idxs[2], idxs[1]))
+        else:
+            tris.append((idxs[0], idxs[1], idxs[2]))
+    if not tris:
+        return None
+    return np.asarray(tris, dtype=np.int64)
+
+
+def _triangulate_polygon_2d(poly: Polygon) -> Tuple[np.ndarray, np.ndarray]:
+    """Triangulate an oriented Polygon (outer CCW, holes CW) preserving all boundary edges 1-to-1.
+
+    Uses GEOS Constrained Delaunay Triangulation (Shapely >= 2.1) as the primary path
+    so pixel-grid collinear edges never produce T-junctions, with mapbox_earcut fallback.
     Returns (verts_2d [N, 2], faces_ccw [M, 3]) with CCW winding (+Z normal).
     """
     poly = orient(poly, sign=1.0)
@@ -633,6 +787,12 @@ def _triangulate_polygon_2d(poly: Polygon) -> Tuple[np.ndarray, np.ndarray]:
         if len(pts) >= 3:
             rings.append(pts)
     verts = np.vstack(rings).astype(np.float64)
+    ring_edges = _ring_boundary_edges(rings)
+
+    cdt_faces = _triangulate_cdt(rings, verts)
+    if cdt_faces is not None and _cap_matches_rings(verts, cdt_faces, ring_edges):
+        return verts, cdt_faces
+
     ring_ends = np.cumsum([len(r) for r in rings], dtype=np.uint32)
     tri_idx = earcut.triangulate_float64(verts, ring_ends).reshape(-1, 3).astype(np.int64)
     if len(tri_idx) == 0:
@@ -644,12 +804,19 @@ def _triangulate_polygon_2d(poly: Polygon) -> Tuple[np.ndarray, np.ndarray]:
     flip = cross < 0
     if np.any(flip):
         tri_idx[flip] = tri_idx[flip][:, [0, 2, 1]]
-    tri_idx = _eliminate_collinear_tris(verts, tri_idx)
+    tri_idx = _eliminate_collinear_tris(verts, tri_idx, boundary_edges=ring_edges)
     return verts, tri_idx
 
 
-def _eliminate_collinear_tris(verts: np.ndarray, faces: np.ndarray) -> np.ndarray:
-    """Split adjacent triangles in-place to remove zero-area collinear earcut triangles."""
+def _eliminate_collinear_tris(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    boundary_edges: Optional[set[Tuple[int, int]]] = None,
+) -> np.ndarray:
+    """Split adjacent interior triangles in-place to remove zero-area collinear earcut triangles.
+
+    Never splits or flips an edge in boundary_edges so cap boundaries stay matched to vertical walls.
+    """
     tris: List[Optional[Tuple[int, int, int]]] = [tuple(int(x) for x in f) for f in faces]
     for _ in range(8):
         changed = False
@@ -679,6 +846,8 @@ def _eliminate_collinear_tris(verts: np.ndarray, faces: np.ndarray) -> np.ndarra
                 u, v, w = b, c, a
             else:
                 u, v, w = c, a, b
+            if boundary_edges is not None and ((u, v) if u < v else (v, u)) in boundary_edges:
+                continue
             # Opposite face shares undirected edge {u, v} (try both directions)
             adj = edge_to_face.get((v, u))
             if adj is None or adj == fi or tris[adj] is None:
@@ -1061,7 +1230,8 @@ def build_multilayer_solid(
     fg = mask > 0
     fg_vals = luma[fg]
 
-    tier_polys: List[List[Polygon]] = [list(base_contours.polygons)]
+    base_clean = _depinch_polygons(list(base_contours.polygons), min_area=MIN_POLY_AREA_MM2)
+    tier_polys: List[List[Polygon]] = [base_clean]
     tier_meta: List[Dict] = [
         {"tier": 1, "z_from_mm": 0.0, "z_to_mm": round(base_t, 3), "components": len(base_contours.polygons)}
     ]
@@ -1120,6 +1290,7 @@ def build_multilayer_solid(
             sub_polys = _extract_polygons(fallback_geom, min_area=MIN_POLY_AREA_MM2)
         if not sub_polys:
             break
+        sub_polys = _depinch_polygons(sub_polys, min_area=MIN_POLY_AREA_MM2)
         tier_polys.append(sub_polys)
         prev_geom = unary_union(sub_polys)
         tier_meta.append({
@@ -1577,8 +1748,8 @@ def run_extrude2d(
             fem_geom = nom_union
             mal_geom = nom_union
 
-        female_polys = _extract_polygons(fem_geom, min_area=MIN_POLY_AREA_MM2)
-        male_polys = _extract_polygons(mal_geom, min_area=MIN_POLY_AREA_MM2)
+        female_polys = _depinch_polygons(_extract_polygons(fem_geom, min_area=MIN_POLY_AREA_MM2), min_area=MIN_POLY_AREA_MM2)
+        male_polys = _depinch_polygons(_extract_polygons(mal_geom, min_area=MIN_POLY_AREA_MM2), min_area=MIN_POLY_AREA_MM2)
         if not male_polys:
             raise ValueError(
                 f"clearance_mm={clr:.2f} mm completely collapsed the male insert. "

@@ -385,3 +385,112 @@ def test_gradio_ui_extrude2d_endpoint_wired(tmp_path):
         assert fp and Path(fp).is_file(), f"Missing output file: {fp}"
     assert "PASS (watertight, manifold)" in info_text
     assert "silent_drops: 0" in info_text
+def _noisy_multicontour_checkerboard_image() -> Image.Image:
+    """Noisy multi-tone ornament-like image with dozens of contours, holes, thin walls, and checkerboard pinches."""
+    rng = np.random.default_rng(42)
+    h, w = 220, 170
+    yy, xx = np.mgrid[0:h, 0:w]
+    dist = np.sqrt((xx - w / 2.0) ** 2 + (yy - h / 2.0) ** 2)
+    inside = dist < 72
+    pattern = (
+        120
+        + 65 * np.sin(xx * 0.35) * np.cos(yy * 0.35)
+        + 40 * np.sin((xx + yy) * 0.25)
+        + rng.integers(-35, 36, size=(h, w))
+    )
+    gray = np.clip(pattern, 10, 245).astype(np.uint8)
+    img = np.full((h, w, 3), 255, dtype=np.uint8)
+    for c in range(3):
+        img[:, :, c] = np.where(inside, gray, 255)
+    # Explicit diagonal checkerboard touches (pixel-grid kissing vertices)
+    for dy in range(44, 72, 2):
+        for dx in range(56, 84, 2):
+            img[dy, dx] = 20
+            img[dy + 1, dx + 1] = 20
+            img[dy, dx + 1] = 250
+            img[dy + 1, dx] = 250
+    return Image.fromarray(img, mode="RGB")
+
+
+def test_depinch_and_cdt_preserve_collinear_and_kissing_contours():
+    from shapely.geometry import Polygon
+
+    # Clean non-touching polygons must be returned untouched
+    clean = [Polygon([(0, 0), (10, 0), (10, 10), (0, 10)])]
+    assert e2d._has_pinched_contacts(clean) is False
+    assert e2d._depinch_polygons(clean) is clean
+
+    # Diagonal checkerboard kissing squares would create a 4-face non-manifold vertical edge if not depinched
+    kissing = [
+        Polygon([(0, 0), (5, 0), (5, 5), (0, 5)]),
+        Polygon([(5, 5), (10, 5), (10, 10), (5, 10)]),
+    ]
+    assert e2d._has_pinched_contacts(kissing) is True
+    fixed = e2d._depinch_polygons(kissing)
+    assert len(fixed) == 2
+    assert e2d._has_pinched_contacts(fixed) is False
+    mesh = e2d.extrude_polygons(fixed, 0.0, 4.0)
+    mesh.merge_vertices()
+    mv = e2d.validate_mesh(mesh, "depinched")
+    assert mv.passed is True
+    assert mv.boundary_edges == 0
+    assert mv.non_manifold_edges == 0
+    assert mv.degenerate_faces == 0
+    assert mv.volume_mm3 > 0
+
+    # Multiple holes sharing exact same horizontal row (regression for earcut collinear-bridge boundary drops)
+    collinear_holes = Polygon(
+        [(0, 0), (40, 0), (40, 20), (0, 20)],
+        holes=[
+            [(4, 8), (4, 12), (10, 12), (10, 8)],
+            [(14, 8), (14, 12), (22, 12), (22, 8)],
+            [(26, 8), (26, 12), (34, 12), (34, 8)],
+        ],
+    )
+    m_col = e2d.extrude_polygon_solid(collinear_holes, 0.0, 5.0)
+    mv_col = e2d.validate_mesh(m_col, "collinear_holes")
+    assert mv_col.passed is True
+    assert mv_col.is_watertight is True
+    assert mv_col.boundary_edges == 0
+    assert mv_col.non_manifold_edges == 0
+    assert mv_col.degenerate_faces == 0
+    assert mv_col.volume_mm3 > 0
+
+
+def test_multilayer_noisy_multicontour_checkerboard_watertight(tmp_path):
+    im = _noisy_multicontour_checkerboard_image()
+    for mode in ("multilayer", "silhouette", "inlay"):
+        res = e2d.run_extrude2d(
+            im,
+            tmp_path / mode,
+            mode=mode,
+            mask_source="dark_on_light",
+            threshold=128,
+            target_size_mm=80.0,
+            simplify_mm=0.15,
+            num_layers=3,
+            base_thickness_mm=5.0,
+            layer_step_mm=1.0,
+            save_history=False,
+        )
+        assert res.manifest["contours"]["outer_count"] >= 40
+        assert res.manifest["contours"]["hole_count"] >= 20
+        assert res.silent_drops == 0
+        for name, mc in res.manifest["mesh_checks"].items():
+            assert mc["passed"] is True, f"{mode}/{name} failed: {mc}"
+            assert mc["is_watertight"] is True
+            assert mc["boundary_edges"] == 0
+            assert mc["non_manifold_edges"] == 0
+            assert mc["degenerate_faces"] == 0
+            assert mc["volume_mm3"] > 0
+        for name, bp in res.manifest["bbox_parity"].items():
+            assert bp["passed"] is True, f"{mode}/{name} bbox parity failed: {bp}"
+        # Verify reloaded STL (as a slicer loads and welds vertices) is strictly watertight & manifold
+        for k, fp in res.files.items():
+            if fp.endswith(".stl"):
+                reloaded = trimesh.load(fp, force="mesh", process=True)
+                mv = e2d.validate_mesh(reloaded, f"reload:{mode}:{k}")
+                assert mv.passed is True, f"Reloaded STL {mode}/{k} failed: {mv.errors}"
+                assert mv.boundary_edges == 0
+                assert mv.non_manifold_edges == 0
+                assert mv.degenerate_faces == 0
