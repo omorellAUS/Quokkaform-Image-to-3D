@@ -1,0 +1,387 @@
+"""Comprehensive tests for Phase 3 — 2D Extrude & Inlay Studio (app/backend/extrude2d.py)."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import numpy as np
+import pytest
+import trimesh
+from PIL import Image, ImageDraw
+
+from app.backend import extrude2d as e2d
+
+
+# ---------------------------------------------------------------------------
+# Synthetic Test Fixtures (100% deterministic, zero external assets/APIs)
+# ---------------------------------------------------------------------------
+
+def _donut_with_island_image(size: int = 256) -> Image.Image:
+    """Transparent PNG with outer ring, circular cutout hole, and nested center island."""
+    im = Image.new("RGBA", (size, size), (255, 255, 255, 0))
+    d = ImageDraw.Draw(im)
+    d.ellipse([24, 24, size - 24, size - 24], fill=(35, 50, 80, 255))
+    d.ellipse([74, 74, size - 74, size - 74], fill=(0, 0, 0, 0))
+    d.ellipse([104, 104, size - 104, size - 104], fill=(130, 155, 195, 255))
+    return im
+
+
+def _multi_island_and_holes_image(size: int = 320) -> Image.Image:
+    """Two separate shapes: a plate with TWO cutout holes + a nested island, plus a second standalone island."""
+    im = Image.new("RGBA", (size, size), (255, 255, 255, 0))
+    d = ImageDraw.Draw(im)
+    # Main rounded-rect body on left with two cutout holes and an island inside hole 1
+    d.rectangle([20, 40, 210, 280], fill=(30, 40, 55, 255))
+    # Hole 1 (top) with nested island inside
+    d.ellipse([55, 65, 175, 165], fill=(0, 0, 0, 0))
+    d.ellipse([95, 95, 135, 135], fill=(60, 90, 140, 255))
+    # Hole 2 (bottom)
+    d.rectangle([65, 195, 165, 255], fill=(0, 0, 0, 0))
+    # Second standalone outer island on right
+    d.ellipse([235, 100, 305, 220], fill=(45, 70, 110, 255))
+    return im
+
+
+def _l_shape_image(size: int = 256) -> Image.Image:
+    """Dark-on-light crisp L-shape for testing true geometric offsetting vs ad-hoc XY scaling."""
+    im = Image.new("RGB", (size, size), (250, 250, 250))
+    d = ImageDraw.Draw(im)
+    d.rectangle([32, 32, 112, 224], fill=(20, 20, 25))
+    d.rectangle([32, 144, 224, 224], fill=(20, 20, 25))
+    return im
+
+
+def _ring_with_hole_image(size: int = 256) -> Image.Image:
+    """Light-on-dark ring with inner hole (for outer-shrink + inner-hole-expand inlay offset test)."""
+    im = Image.new("RGB", (size, size), (12, 14, 18))
+    d = ImageDraw.Draw(im)
+    d.ellipse([28, 28, size - 28, size - 28], fill=(235, 240, 245))
+    d.ellipse([86, 86, size - 86, size - 86], fill=(12, 14, 18))
+    return im
+
+
+def _thin_bridge_image(size: int = 256) -> Image.Image:
+    """Two squares connected by a very thin 3-pixel (~0.9 mm at 80 mm) bridge."""
+    im = Image.new("RGBA", (size, size), (255, 255, 255, 0))
+    d = ImageDraw.Draw(im)
+    d.rectangle([20, 60, 100, 196], fill=(30, 30, 30, 255))
+    d.rectangle([156, 60, 236, 196], fill=(30, 30, 30, 255))
+    # Very narrow bridge (2 px high -> ~0.7 mm at 80 mm scale)
+    d.rectangle([100, 127, 156, 129], fill=(30, 30, 30, 255))
+    return im
+
+
+def _multitone_badge_image(size: int = 256) -> Image.Image:
+    """Multi-tone badge on transparent background for 3-layer colour-swap testing."""
+    im = Image.new("RGBA", (size, size), (255, 255, 255, 0))
+    d = ImageDraw.Draw(im)
+    d.ellipse([24, 24, size - 24, size - 24], fill=(210, 215, 220, 255))
+    d.ellipse([58, 58, size - 58, size - 58], fill=(120, 125, 130, 255))
+    d.ellipse([96, 96, size - 96, size - 96], fill=(30, 35, 40, 255))
+    return im
+
+
+def _parse_dxf_polylines(dxf_text: str):
+    """Parse LWPOLYLINE entities from ASCII DXF -> list of (layer, closed_flag, [(x, y), ...])."""
+    lines = [l.strip() for l in dxf_text.splitlines()]
+    out = []
+    i = 0
+    while i < len(lines) - 1:
+        if lines[i] == "0" and lines[i + 1] == "LWPOLYLINE":
+            layer = ""
+            closed = 0
+            pts = []
+            i += 2
+            cur_x = None
+            while i < len(lines) - 1:
+                code, val = lines[i], lines[i + 1]
+                if code == "0":
+                    break
+                if code == "8":
+                    layer = val
+                elif code == "70":
+                    closed = int(val)
+                elif code == "10":
+                    cur_x = float(val)
+                elif code == "20" and cur_x is not None:
+                    pts.append((cur_x, float(val)))
+                    cur_x = None
+                i += 2
+            out.append((layer, closed, pts))
+        else:
+            i += 2
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 1. Winding, Hole Separation, Multi-Island & SVG/DXF/STL Cross-Format Tests
+# ---------------------------------------------------------------------------
+
+def test_donut_with_nested_island_winding_and_extrusion(tmp_path):
+    im = _donut_with_island_image()
+    mask, _, _ = e2d.extract_mask(im, mask_source="alpha")
+    contours = e2d.mask_to_polygons(mask, target_size_mm=80.0)
+
+    assert contours.outer_count == 2
+    assert contours.hole_count == 1
+    assert contours.island_count == 1
+    assert contours.component_count == 2
+
+    # Explicit winding: every exterior strictly CCW (>0), every hole strictly CW (<0)
+    for poly in contours.polygons:
+        assert e2d.signed_area(list(poly.exterior.coords)) > 0
+        for hole in poly.interiors:
+            assert e2d.signed_area(list(hole.coords)) < 0
+
+    res = e2d.run_extrude2d(
+        im, tmp_path / "donut", mode="silhouette", mask_source="alpha",
+        target_size_mm=80.0, thickness_mm=4.0, save_history=False,
+    )
+    mc = res.manifest["mesh_checks"]["silhouette"]
+    assert mc["passed"] is True
+    assert mc["is_watertight"] is True
+    assert mc["boundary_edges"] == 0
+    assert mc["non_manifold_edges"] == 0
+    assert mc["degenerate_faces"] == 0
+    assert mc["volume_mm3"] > 0
+    assert res.silent_drops == 0
+
+
+def test_multi_island_and_cutout_holes_across_svg_dxf_stl(tmp_path):
+    """Multi-island + multiple cutout holes verified consistently across SVG, DXF, and STL."""
+    im = _multi_island_and_holes_image()
+    res = e2d.run_extrude2d(
+        im, tmp_path / "multi_island", mode="silhouette", mask_source="alpha",
+        target_size_mm=100.0, thickness_mm=5.0, save_history=False,
+    )
+    c_info = res.manifest["contours"]
+    # 3 outer polygons: main plate, standalone right island, nested island inside hole 1
+    assert c_info["outer_count"] == 3
+    assert c_info["hole_count"] == 2
+    assert c_info["island_count"] == 1
+    assert res.silent_drops == 0
+
+    # --- SVG checks ---
+    svg_text = Path(res.files["svg"]).read_text(encoding="utf-8")
+    assert 'fill-rule="evenodd"' in svg_text
+    assert 'width="' in svg_text and 'mm"' in svg_text
+    assert 'height="' in svg_text and 'mm"' in svg_text
+    root = ET.fromstring(svg_text)
+    ns = {"svg": "http://www.w3.org/2000/svg"}
+    paths = root.findall(".//svg:path", ns)
+    assert len(paths) == 3
+    # Main plate path contains 3 subpaths (1 outer + 2 holes -> 3 'M ' commands)
+    subpath_counts = sorted(p.attrib["d"].count("M ") for p in paths)
+    assert subpath_counts == [1, 1, 3]
+
+    # --- DXF checks (explicit OUTER CCW and HOLE CW layers) ---
+    dxf_text = Path(res.files["dxf"]).read_text(encoding="utf-8")
+    assert "$INSUNITS" in dxf_text
+    polylines = _parse_dxf_polylines(dxf_text)
+    outer_pls = [pl for pl in polylines if pl[0] == "OUTER"]
+    hole_pls = [pl for pl in polylines if pl[0] == "HOLE"]
+    assert len(outer_pls) == 3
+    assert len(hole_pls) == 2
+    for _, closed, pts in outer_pls:
+        assert closed == 1
+        assert e2d.signed_area(pts) > 0, "DXF OUTER ring must be CCW"
+    for _, closed, pts in hole_pls:
+        assert closed == 1
+        assert e2d.signed_area(pts) < 0, "DXF HOLE ring must be CW"
+
+    # --- STL checks (watertight, manifold, 3 separate bodies, positive volume, 3-axis parity) ---
+    mesh = trimesh.load(res.files["stl"], force="mesh")
+    mv = e2d.validate_mesh(mesh, "stl_reloaded")
+    assert mv.passed is True
+    assert mv.is_watertight is True
+    assert mv.boundary_edges == 0
+    assert mv.non_manifold_edges == 0
+    assert mv.volume_mm3 > 0
+    bodies = mesh.split(only_watertight=True)
+    assert len(bodies) == 3, f"Expected 3 watertight bodies (2 islands + 1 main plate), got {len(bodies)}"
+    bp = res.manifest["bbox_parity"]["silhouette"]
+    assert bp["passed"] is True
+    assert bp["min_ratio"] >= 0.99
+
+
+# ---------------------------------------------------------------------------
+# 2. Inlay Clearance Gate Tests (L-Shape, Ring w/ Hole, Parametric Sweep)
+# ---------------------------------------------------------------------------
+
+def test_inlay_clearance_l_shape_and_ring_true_radial_offset(tmp_path):
+    """Verify true geometric radial offset (NOT uniform XY scaling) on both L-shape and ring-with-hole."""
+    # A) L-shape (dark_on_light)
+    l_res = e2d.run_extrude2d(
+        _l_shape_image(), tmp_path / "l_inlay", mode="inlay", mask_source="dark_on_light",
+        target_size_mm=80.0, clearance_mm=0.25, base_thickness_mm=5.0,
+        recess_depth_mm=2.5, inlay_thickness_mm=3.0, save_history=False,
+    )
+    cr_l = l_res.manifest["clearance_report"]
+    assert cr_l["passed"] is True
+    assert cr_l["male_strictly_smaller"] is True
+    assert cr_l["female_strictly_larger"] is True
+    assert cr_l["male_inside_female"] is True
+    assert abs(cr_l["measured_gap_median_mm"] - 0.25) < 0.03
+    assert l_res.manifest["mesh_checks"]["inlay_base"]["passed"] is True
+    assert l_res.manifest["mesh_checks"]["inlay_insert"]["passed"] is True
+    assert l_res.silent_drops == 0
+
+    # B) Ring with inner hole (light_on_dark):
+    # Outer edge must shrink inward AND inner hole must expand outward on the male insert!
+    r_res = e2d.run_extrude2d(
+        _ring_with_hole_image(), tmp_path / "ring_inlay", mode="inlay", mask_source="light_on_dark",
+        target_size_mm=80.0, clearance_mm=0.25, base_thickness_mm=5.0,
+        recess_depth_mm=2.5, inlay_thickness_mm=3.0, save_history=False,
+    )
+    cr_r = r_res.manifest["clearance_report"]
+    assert cr_r["passed"] is True
+    assert abs(cr_r["outer_wall_gap_median_mm"] - 0.25) < 0.03
+    assert cr_r["inner_hole_gap_median_mm"] is not None
+    assert abs(cr_r["inner_hole_gap_median_mm"] - 0.25) < 0.03
+    assert r_res.manifest["mesh_checks"]["inlay_base"]["passed"] is True
+    assert r_res.manifest["mesh_checks"]["inlay_insert"]["passed"] is True
+    assert r_res.silent_drops == 0
+
+
+def test_inlay_parametric_clearance_sweep_015_020_025(tmp_path):
+    """Parametric sweep across clearance_mm in (0.15, 0.20, 0.25): strictly monotonic radial gap,
+    strictly decreasing male insert area, strictly increasing female pocket area."""
+    im = _ring_with_hole_image()
+    clearances = (0.15, 0.20, 0.25)
+    measured_gaps = []
+    male_areas = []
+    female_areas = []
+    hole_gaps = []
+
+    for clr in clearances:
+        res = e2d.run_extrude2d(
+            im, tmp_path / f"sweep_{int(clr * 100)}",
+            mode="inlay", mask_source="light_on_dark",
+            target_size_mm=80.0, clearance_mm=clr,
+            base_thickness_mm=5.0, recess_depth_mm=2.5, inlay_thickness_mm=3.0,
+            save_history=False,
+        )
+        cr = res.manifest["clearance_report"]
+        assert cr["passed"] is True, f"Clearance gate failed at {clr} mm: {cr}"
+        assert abs(cr["measured_gap_median_mm"] - clr) < 0.03
+        assert abs(cr["inner_hole_gap_median_mm"] - clr) < 0.03
+        assert res.manifest["mesh_checks"]["inlay_base"]["passed"] is True
+        assert res.manifest["mesh_checks"]["inlay_insert"]["passed"] is True
+        assert res.silent_drops == 0
+        measured_gaps.append(cr["measured_gap_median_mm"])
+        hole_gaps.append(cr["inner_hole_gap_median_mm"])
+        male_areas.append(cr["male_insert_area_mm2"])
+        female_areas.append(cr["female_pocket_area_mm2"])
+
+    # Strictly monotonic radial gap on both outer walls and inner holes
+    assert measured_gaps[0] < measured_gaps[1] < measured_gaps[2]
+    assert hole_gaps[0] < hole_gaps[1] < hole_gaps[2]
+    # Male insert strictly shrinks as clearance_mm increases
+    assert male_areas[0] > male_areas[1] > male_areas[2]
+    # Female pocket strictly expands as clearance_mm increases
+    assert female_areas[0] < female_areas[1] < female_areas[2]
+
+
+def test_inlay_zero_clearance_vs_positive_and_min_wall_warning(tmp_path):
+    im = _l_shape_image()
+    r0 = e2d.run_extrude2d(
+        im, tmp_path / "clr0", mode="inlay", mask_source="dark_on_light",
+        target_size_mm=80.0, clearance_mm=0.0, save_history=False,
+    )
+    cr0 = r0.manifest["clearance_report"]
+    assert cr0["passed"] is True
+    assert cr0["measured_gap_median_mm"] == 0.0
+    assert abs(cr0["male_insert_area_mm2"] - cr0["nominal_area_mm2"]) < 1e-2
+
+    # Thin bridge triggers explicit min-wall warning
+    thin_res = e2d.run_extrude2d(
+        _thin_bridge_image(), tmp_path / "thin", mode="silhouette", mask_source="alpha",
+        target_size_mm=80.0, min_wall_mm=1.5, save_history=False,
+    )
+    wr = thin_res.manifest["wall_report"]
+    assert wr["thin_wall_warning"] is True
+    assert any("Thin wall" in w for w in thin_res.warnings)
+    assert thin_res.silent_drops == 0
+
+
+# ---------------------------------------------------------------------------
+# 3. Watertight, Manifold & 3-Axis Parity Across All 3 Modes + History/Manifest
+# ---------------------------------------------------------------------------
+
+def test_silhouette_with_hanging_loop_draft_and_bevel(tmp_path):
+    im = _donut_with_island_image()
+    res = e2d.run_extrude2d(
+        im, tmp_path / "ornament", mode="silhouette", mask_source="alpha",
+        target_size_mm=70.0, thickness_mm=4.5, draft_angle_deg=4.0, bevel_mm=0.5,
+        add_loop=True, loop_hole_mm=4.0, loop_wall_mm=2.2,
+        save_history=True, history_root=tmp_path / "history", run_name="ornament",
+    )
+    mc = res.manifest["mesh_checks"]["silhouette"]
+    bp = res.manifest["bbox_parity"]["silhouette"]
+    assert mc["passed"] is True
+    assert mc["is_watertight"] is True
+    assert mc["boundary_edges"] == 0
+    assert mc["non_manifold_edges"] == 0
+    assert mc["degenerate_faces"] == 0
+    assert bp["passed"] is True
+    assert abs(mc["extents_mm"][2] - 4.5) < 0.01
+    # Loop adds height above the 70 mm circle
+    assert mc["extents_mm"][1] > 72.0
+    assert res.silent_drops == 0
+
+    # Manifest + History stage attribution check
+    manifest = json.loads(Path(res.manifest_path).read_text(encoding="utf-8"))
+    for stage in ("mask_extract", "contour_vectorize", "offset_clearance", "extrude_solid", "export_2d_3d"):
+        assert stage in manifest["stages"]
+    assert manifest["local_only"] is True
+    assert manifest["external_api_used"] is False
+    assert res.history_folder is not None
+    assert (Path(res.history_folder) / "settings.json").is_file()
+    assert (Path(res.history_folder) / "manifest.json").is_file()
+
+
+def test_multilayer_colour_swap_watertight_and_stepped(tmp_path):
+    im = _multitone_badge_image()
+    res = e2d.run_extrude2d(
+        im, tmp_path / "multi", mode="multilayer", mask_source="alpha",
+        target_size_mm=75.0, num_layers=3, base_thickness_mm=2.0, layer_step_mm=1.2,
+        save_history=False,
+    )
+    mc = res.manifest["mesh_checks"]["multilayer"]
+    bp = res.manifest["bbox_parity"]["multilayer"]
+    tiers = res.manifest["stages"]["extrude_solid"]["tiers"]
+    assert len(tiers) == 3
+    assert mc["passed"] is True
+    assert mc["is_watertight"] is True
+    assert mc["boundary_edges"] == 0
+    assert mc["non_manifold_edges"] == 0
+    assert mc["degenerate_faces"] == 0
+    assert bp["passed"] is True
+    assert abs(mc["extents_mm"][2] - 4.4) < 0.05  # 2.0 + 2 * 1.2
+    assert res.silent_drops == 0
+
+
+def test_gradio_ui_extrude2d_endpoint_wired(tmp_path):
+    os.environ.setdefault("IMG3D_CONFIG_DIR", str(tmp_path / "cfg"))
+    os.environ.setdefault("IMG3D_OUTPUT_DIR", str(tmp_path / "out"))
+    sys.argv = ["x"]
+    from app import main as m
+
+    api = m.demo.get_api_info()["named_endpoints"]
+    assert "/extrude2d_run" in api
+    # Call UI handler directly on an L-shape inlay
+    out = m.run_extrude2d_ui(
+        _l_shape_image(), "dark_on_light", 128, "inlay", 60.0, 0.15,
+        4.0, 0.0, 0.0, False, 4.0, 2.0,
+        0.20, 5.0, 2.5, 6.0, 3.0, "rounded_rect",
+        3, 1.0, 0.80, True, str(tmp_path / "out"),
+    )
+    contour_png, glb_path, info_text, stl_base, stl_ins, obj_path, svg_path, dxf_path, manifest_path = out
+    for fp in (contour_png, glb_path, stl_base, stl_ins, obj_path, svg_path, dxf_path, manifest_path):
+        assert fp and Path(fp).is_file(), f"Missing output file: {fp}"
+    assert "PASS (watertight, manifold)" in info_text
+    assert "silent_drops: 0" in info_text

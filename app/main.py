@@ -17,7 +17,7 @@ paths.apply_env()
 import gradio as gr
 from PIL import Image
 from app import download_models, selection_ui, ui_theme
-from app.backend import batch, cleanup as ai_cleanup, envcheck, history, llm_assist, scale as scaling, settings_store, video_frames
+from app.backend import batch, cleanup as ai_cleanup, envcheck, extrude2d, history, llm_assist, scale as scaling, settings_store, video_frames
 from app.backend.background import BG_MODELS, DEFAULT_BG_MODEL, DEFAULT_TOLERANCE, check_bg_model
 from app.backend.errors import check_image, friendly_message
 from app.backend.cad_quads import DEFAULT_QUADS, QUAD_MAX, QUAD_MIN, QUAD_PRESETS
@@ -834,6 +834,95 @@ def llm_apply_recommendation(rec_dict):
     return (*updates, llm_assist.format_recommendation_md(rec, applied=True))
 
 
+
+def _e2d_mode_visibility(mode):
+    return (
+        gr.update(visible=(mode == "silhouette")),
+        gr.update(visible=(mode == "inlay")),
+        gr.update(visible=(mode == "multilayer")),
+    )
+
+
+def run_extrude2d_ui(
+    image,
+    mask_source,
+    threshold,
+    mode,
+    target_size_mm,
+    simplify_mm,
+    thickness_mm,
+    draft_angle_deg,
+    bevel_mm,
+    add_loop,
+    loop_hole_mm,
+    loop_wall_mm,
+    clearance_mm,
+    base_thickness_mm,
+    recess_depth_mm,
+    base_margin_mm,
+    inlay_thickness_mm,
+    base_shape,
+    num_layers,
+    layer_step_mm,
+    min_wall_mm,
+    export_obj,
+    output_dir_val,
+):
+    """Run local-first 2D Extrude & Inlay Studio (CPU only, zero external API dependencies)."""
+    import tempfile
+
+    if image is None:
+        raise gr.Error("Upload a 2D image, logo, or transparent PNG first.")
+    try:
+        out_root = history.output_root(output_dir_val)
+        work_dir = Path(tempfile.mkdtemp(prefix="qf_e2d_"))
+        res = extrude2d.run_extrude2d(
+            image,
+            work_dir,
+            mode=mode,
+            mask_source=mask_source,
+            threshold=int(threshold),
+            target_size_mm=float(target_size_mm),
+            simplify_mm=float(simplify_mm),
+            thickness_mm=float(thickness_mm),
+            draft_angle_deg=float(draft_angle_deg),
+            bevel_mm=float(bevel_mm),
+            add_loop=bool(add_loop),
+            loop_hole_mm=float(loop_hole_mm),
+            loop_wall_mm=float(loop_wall_mm),
+            clearance_mm=float(clearance_mm),
+            base_thickness_mm=float(base_thickness_mm),
+            recess_depth_mm=float(recess_depth_mm),
+            base_margin_mm=float(base_margin_mm),
+            inlay_thickness_mm=float(inlay_thickness_mm),
+            base_shape=base_shape,
+            num_layers=int(num_layers),
+            layer_step_mm=float(layer_step_mm),
+            min_wall_mm=float(min_wall_mm),
+            export_obj=bool(export_obj),
+            save_history=True,
+            history_root=out_root,
+            run_name=mode,
+        )
+        f = res.files
+        return (
+            res.contour_preview_path,
+            res.preview_glb_path,
+            res.info_text,
+            f.get("stl"),
+            f.get("stl_insert"),
+            f.get("obj"),
+            f.get("svg"),
+            f.get("dxf"),
+            f.get("manifest"),
+        )
+    except ValueError as exc:
+        raise gr.Error(str(exc))
+    except Exception as exc:
+        traceback.print_exc()
+        raise gr.Error(f"2D Extrude failed: {exc}")
+
+
 with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=ui_theme.FORCE_LIGHT_JS) as demo:
     gr.HTML(ui_theme.header_html(), elem_id="qf-header")
     with gr.Accordion("Tips", open=False, elem_id="qf-tips"):
@@ -1233,6 +1322,118 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                 gif_file = gr.File(label="Download turntable GIF")
                 info_box = gr.Textbox(label="Export info (size, triangles, timings, VRAM)", lines=6, interactive=False)
 
+        with gr.Tab("2D Extrude", id="extrude2d"):
+            gr.Markdown("2D Extrude & Inlay Studio", elem_classes="qf-section-title")
+            gr.Markdown(
+                "Convert a 2D silhouette, logo, or cutout PNG into deterministic **SVG / DXF** contours "
+                "(outer CCW, holes CW, nested islands preserved) and watertight, manifold **STL / OBJ** "
+                "extrusions — **100% local on CPU**, no external API or GPU required."
+            )
+            with gr.Row():
+                with gr.Column(scale=1):
+                    e2d_image = gr.Image(type="pil", image_mode="RGBA", label="Upload 2D image / logo / PNG")
+                    e2d_mask_source = gr.Dropdown(
+                        choices=[
+                            ("Auto background removal (BiRefNet lite)", "auto_bg"),
+                            ("Image alpha (transparent PNG)", "alpha"),
+                            ("Dark on light (luminance < threshold)", "dark_on_light"),
+                            ("Light on dark (luminance > threshold)", "light_on_dark"),
+                        ],
+                        value="dark_on_light",
+                        label="Mask source",
+                    )
+                    e2d_threshold = gr.Slider(
+                        1, 254, value=128, step=1,
+                        label="Mask threshold (0-255)",
+                        info="Alpha >= threshold, Dark on light < threshold, Light on dark > threshold.",
+                    )
+                    e2d_mode = gr.Radio(
+                        choices=[
+                            ("Silhouette / Ornament", "silhouette"),
+                            ("2-Part Inlay (Base + Insert)", "inlay"),
+                            ("Multi-layer / Colour-swap", "multilayer"),
+                        ],
+                        value="inlay",
+                        label="Extrusion mode",
+                    )
+                    with gr.Row():
+                        e2d_size_mm = gr.Number(value=80.0, minimum=5.0, maximum=500.0, label="Longest XY side (mm)")
+                        e2d_simplify_mm = gr.Number(
+                            value=0.15, minimum=0.0, maximum=2.0, step=0.05,
+                            label="Simplify tolerance (mm)",
+                            info="Lower = finer detail & more vertices (0 = off).",
+                        )
+                        e2d_min_wall_mm = gr.Number(
+                            value=0.80, minimum=0.2, maximum=5.0, step=0.1,
+                            label="Min wall warning (mm)",
+                            info="Flags walls/bridges thinner than this value.",
+                        )
+
+                    with gr.Group(visible=False) as e2d_sil_group:
+                        with gr.Row():
+                            e2d_thickness_mm = gr.Number(value=4.0, minimum=0.5, maximum=100.0, label="Thickness (mm)")
+                            e2d_draft_deg = gr.Slider(
+                                0.0, 15.0, value=0.0, step=0.5,
+                                label="Draft angle (deg)",
+                                info="Positive tapers top face inward for mold/print release.",
+                            )
+                            e2d_bevel_mm = gr.Slider(
+                                0.0, 2.0, value=0.0, step=0.1,
+                                label="Top bevel (mm)",
+                                info="Positive chamfers top rim inward by bevel_mm.",
+                            )
+                        with gr.Row():
+                            e2d_add_loop = gr.Checkbox(value=False, label="Add hanging loop / keychain eyelet")
+                            e2d_loop_hole_mm = gr.Number(value=4.0, minimum=1.5, maximum=20.0, label="Loop hole dia (mm)")
+                            e2d_loop_wall_mm = gr.Number(value=2.0, minimum=1.0, maximum=10.0, label="Loop wall (mm)")
+
+                    with gr.Group(visible=True) as e2d_inlay_group:
+                        gr.Markdown(
+                            "**Clearance direction:** Positive **clearance_mm** is the total per-wall radial gap — "
+                            "**female pocket expands outward by +clearance/2** and **male insert shrinks inward by -clearance/2** "
+                            "(true geometric polygon offset on every wall and inner hole, never uniform XY scaling)."
+                        )
+                        with gr.Row():
+                            e2d_clearance_mm = gr.Number(
+                                value=0.20, minimum=0.0, maximum=2.0, step=0.05,
+                                label="Radial clearance (mm)",
+                                info="0.15 tight / 0.20 standard / 0.25 easy press-fit.",
+                            )
+                            e2d_base_shape = gr.Dropdown(
+                                choices=[("Rounded rectangle plate", "rounded_rect"), ("Offset contour plate", "contour")],
+                                value="rounded_rect",
+                                label="Base plate shape",
+                            )
+                        with gr.Row():
+                            e2d_base_thick_mm = gr.Number(value=5.0, minimum=1.6, maximum=50.0, label="Base thickness (mm)")
+                            e2d_recess_mm = gr.Number(value=2.5, minimum=0.4, maximum=40.0, label="Pocket recess depth (mm)")
+                            e2d_margin_mm = gr.Number(value=6.0, minimum=1.5, maximum=50.0, label="Base margin (mm)")
+                            e2d_inlay_thick_mm = gr.Number(value=3.0, minimum=0.5, maximum=50.0, label="Insert thickness (mm)")
+
+                    with gr.Group(visible=False) as e2d_multi_group:
+                        with gr.Row():
+                            e2d_num_layers = gr.Slider(2, 4, value=3, step=1, label="Height tiers (2-4)")
+                            e2d_layer_step_mm = gr.Number(value=1.0, minimum=0.4, maximum=10.0, label="Step per tier (mm)")
+
+                    e2d_export_obj = gr.Checkbox(value=True, label="Also export OBJ")
+                    e2d_run_btn = gr.Button("Generate 2D Vectors & 3D Extrusion", variant="primary")
+
+                with gr.Column(scale=1):
+                    e2d_contour_img = gr.Image(label="2D Contour Preview (Blue: Outer CCW | Orange: Holes CW)", interactive=False)
+                    e2d_viewer = gr.Model3D(label="3D Extrusion Preview (GLB)")
+                    e2d_info = gr.Textbox(
+                        label="Validation & Export Info (watertight, 3-axis parity, clearance, silent_drops)",
+                        lines=8, interactive=False,
+                    )
+                    with gr.Row():
+                        e2d_stl_file = gr.File(label="Download STL (or Inlay Base STL)")
+                        e2d_stl_insert_file = gr.File(label="Download Inlay Insert STL")
+                    with gr.Row():
+                        e2d_obj_file = gr.File(label="Download OBJ")
+                        e2d_svg_file = gr.File(label="Download SVG (mm)")
+                        e2d_dxf_file = gr.File(label="Download DXF (mm)")
+                        e2d_manifest_file = gr.File(label="Download manifest.json")
+
         with gr.Tab("Batch", id="batch"):
             gr.Markdown("Batch", elem_classes="qf-section-title")
             gr.Markdown(
@@ -1558,6 +1759,27 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                        outputs=[sel_state, sel_view, sel_status], api_name="sel_auto")
     sel_clear.click(selection_ui.clear, inputs=[sel_state, sel_photo], outputs=[sel_state, sel_view, sel_status],
                     api_name="sel_clear")
+
+    e2d_mode.change(
+        _e2d_mode_visibility,
+        inputs=[e2d_mode],
+        outputs=[e2d_sil_group, e2d_inlay_group, e2d_multi_group],
+        api_name=False,
+    )
+    e2d_run_btn.click(
+        run_extrude2d_ui,
+        inputs=[
+            e2d_image, e2d_mask_source, e2d_threshold, e2d_mode, e2d_size_mm, e2d_simplify_mm,
+            e2d_thickness_mm, e2d_draft_deg, e2d_bevel_mm, e2d_add_loop, e2d_loop_hole_mm, e2d_loop_wall_mm,
+            e2d_clearance_mm, e2d_base_thick_mm, e2d_recess_mm, e2d_margin_mm, e2d_inlay_thick_mm,
+            e2d_base_shape, e2d_num_layers, e2d_layer_step_mm, e2d_min_wall_mm, e2d_export_obj, output_dir,
+        ],
+        outputs=[
+            e2d_contour_img, e2d_viewer, e2d_info, e2d_stl_file, e2d_stl_insert_file,
+            e2d_obj_file, e2d_svg_file, e2d_dxf_file, e2d_manifest_file,
+        ],
+        api_name="extrude2d_run",
+    )
 
     batch_load.click(batch_queue, inputs=[batch_files, batch_folder, batch_recursive, batch_subfolders],
                      outputs=[batch_jobs, batch_msg], api_name="batch_queue", queue=False)
