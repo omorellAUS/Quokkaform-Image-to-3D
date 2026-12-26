@@ -36,6 +36,42 @@ if str(STUBS_PATH) not in sys.path:
 # runs; ATTN_BACKEND is flash_attn unless overridden, e.g. xformers).
 os.environ.setdefault("SPCONV_ALGO", "native")
 
+
+def choose_attention_backend() -> str:
+    """flash_attn when it can run, otherwise PyTorch's built-in sdpa (slower, same result).
+
+    TRELLIS reads ATTN_BACKEND when it is first imported (lazily, in
+    get_pipeline), so this runs at import time. flash_attn needs an RTX 30xx
+    or newer (compute capability 8.0+) and a working flash-attn install; on
+    older GPUs, or if flash-attn cannot be loaded, fall back to sdpa instead
+    of failing. A backend the user chose (xformers, sdpa, naive) is kept.
+    """
+    chosen = os.environ.get("ATTN_BACKEND", "").strip().lower()
+    if chosen and chosen != "flash_attn":
+        return chosen
+    backend, reason = "flash_attn", ""
+    try:
+        import flash_attn  # noqa: F401
+    except Exception as e:  # not installed or broken
+        backend, reason = "sdpa", f"flash-attn could not be loaded ({type(e).__name__})"
+    else:
+        try:
+            if torch.cuda.is_available():
+                major, minor = torch.cuda.get_device_capability(0)
+                if major < 8:
+                    backend = "sdpa"
+                    reason = (f"this GPU has compute capability {major}.{minor}; "
+                              "flash-attn needs 8.0 or newer (RTX 30xx+)")
+        except Exception:
+            pass
+    os.environ["ATTN_BACKEND"] = backend
+    if backend != "flash_attn":
+        print(f"[attention] {reason}; using PyTorch sdpa instead of flash-attn.", flush=True)
+    return backend
+
+
+ATTN_BACKEND = choose_attention_backend()
+
 _pipeline = None
 _offloaded = False  # models moved to system RAM to make room (offload_pipeline)
 

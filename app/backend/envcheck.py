@@ -144,7 +144,7 @@ def environment_report(models_missing_mb: float = 0.0, model_dir: Optional[Path]
                                     "generation may be slow or run out of memory."))
     if r["capability"] and _version_tuple(r["capability"]) < (8, 0) and r["attn_backend"] == "flash_attn":
         problems.append(("warning", f"This GPU (compute capability {r['capability']}) is older than RTX 30xx: "
-                                    "flash-attn will not run on it. Set ATTN_BACKEND=xformers (see README)."))
+                                    "flash-attn does not run on it; QuokkaForm uses PyTorch sdpa instead (slower, same result)."))
     if r["ram_gb"] is not None and r["ram_gb"] < RECOMMENDED_RAM_GB - 0.5:
         problems.append(("warning", f"{r['ram_gb']:.0f} GB of system RAM: BiRefNet background removal needs about "
                                     "6-7 GB; pick IS-Net or U2-Net if the PC runs out of memory."))

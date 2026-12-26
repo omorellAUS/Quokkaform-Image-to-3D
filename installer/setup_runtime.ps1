@@ -5,7 +5,7 @@
 .DESCRIPTION
     Installs everything QuokkaForm needs for the current user, without admin
     rights and without a system Python:
-      1. checks the NVIDIA GPU, driver and VRAM (friendly messages)
+      1. checks the NVIDIA GPU, driver and VRAM, RAM and free disk (friendly messages)
       2. Python 3.10 (uv download, else the same pinned build directly,
          else an installed Python 3.10) -> %LOCALAPPDATA%\QuokkaForm\runtime\python
       3. a virtual environment         -> %LOCALAPPDATA%\QuokkaForm\runtime\venv
@@ -414,6 +414,39 @@ if ($null -eq $gpu) {
     }
 }
 
+# ------------------------------------------------- 1b. RAM and free disk
+Step 'Checking system RAM and free disk space'
+$ramGB = $null
+try {
+    $ramGB = [math]::Round((Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory / 1GB, 0)
+} catch {
+    try { $ramGB = [math]::Round((Get-WmiObject -Class Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory / 1GB, 0) } catch { $ramGB = $null }
+}
+if ($null -eq $ramGB) {
+    Say 'System RAM: could not be read.'
+} else {
+    Say ('System RAM: ' + $ramGB + ' GB')
+    if ($ramGB -lt 12) {
+        Warn ('This PC has ' + $ramGB + ' GB of RAM. 16 GB or more is recommended; with less, close other programs and ' +
+              'pick IS-Net or U2-Net for background removal (BiRefNet needs about 6-7 GB).')
+    } elseif ($ramGB -lt 16) {
+        Warn ('This PC has ' + $ramGB + ' GB of RAM (16 GB or more recommended). Close other programs while generating.')
+    }
+}
+$freeGB = $null
+try {
+    $freeGB = [math]::Round(([System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($DataDir))).AvailableFreeSpace / 1GB, 1)
+} catch { $freeGB = $null }
+if ($null -eq $freeGB) {
+    Say 'Free disk space: could not be read.'
+} else {
+    Say ('Free disk space on ' + [System.IO.Path]::GetPathRoot($DataDir) + ': ' + $freeGB + ' GB (about 15 GB needed: packages ~8 GB + models ~4.4 GB)')
+    if ($freeGB -lt 15) {
+        Warn ('Only ' + $freeGB + ' GB free on ' + [System.IO.Path]::GetPathRoot($DataDir) + '. QuokkaForm needs about 15 GB ' +
+              '(Python and packages ~8 GB, AI models ~4.4 GB, plus room to work). Free up space before continuing.')
+    }
+}
+
 # ------------------------------------------------------------------- 2. uv
 Step 'Preparing uv (Python package manager)'
 $Uv = Join-Path $AppDir 'tools\uv.exe'
@@ -619,6 +652,6 @@ if ($script:Warnings.Count -gt 0) {
 } else {
     Say 'QuokkaForm is ready.' 'Green'
 }
-Say 'Start it from the Start menu (QuokkaForm) or the desktop shortcut.'
+Say 'Start QuokkaForm from the Start menu (QuokkaForm), the desktop shortcut, or QuokkaForm.cmd in the program folder.'
 Say ('Log file: ' + $LogFile)
 Finish 0

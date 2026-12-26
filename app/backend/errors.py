@@ -143,7 +143,7 @@ def friendly_message(exc: BaseException, action: str = "Generation", settings: O
                 f"{paths.repair_command()}. {CONSOLE}")
     if kind == "old_gpu":
         return (f"{action} failed: this graphics card is too old for a GPU feature in use (flash-attn needs an "
-                "RTX 30xx or newer). Close QuokkaForm, set ATTN_BACKEND=xformers (see README) and start again. "
+                "RTX 30xx or newer). Close QuokkaForm, set ATTN_BACKEND=sdpa (PyTorch's built-in attention) and start again. "
                 f"{CONSOLE}")
     if kind == "corrupt":
         return (f"{action} failed: a downloaded model file is damaged (probably an interrupted download). "

@@ -48,7 +48,8 @@ UV_ZIP = f"https://github.com/astral-sh/uv/releases/download/{UV_VERSION}/uv-x86
 UV_SHA256 = "a38b8d1902b7cfbc76b423ba1bb456f623f42064cdc72628b6075b89afd1019a"
 SAM2_VERSION = "1.1.0"
 
-DOCS = ["LICENSE", "THIRD_PARTY_LICENSES.md", "LICENCE_FINDINGS.md", "README.md", "INSTALL_WINDOWS.txt"]
+DOCS = ["LICENSE", "THIRD_PARTY_LICENSES.md", "LICENCE_FINDINGS.md", "README.md", "INSTALL_WINDOWS.txt",
+        "README_START_HERE.txt"]
 INSTALLER_FILES = ["setup_runtime.ps1", "verify_runtime.py", "requirements-lock-win.txt", "NOTICE.txt"]
 LAUNCHERS = ["QuokkaForm.cmd", "QuokkaForm Setup.cmd"]
 LOCK_ARGS = ["--python-platform", "x86_64-pc-windows-msvc", "--python-version", "3.10",
@@ -219,6 +220,10 @@ def build(out: Path, trellis_src=None, uv_zip=None, python=None, make_zip=True) 
             for p in sorted(dest.rglob("*")):
                 if p.is_file():
                     z.write(p, Path(APP_NAME) / p.relative_to(dest))
+            # also at the top of the zip, so it is the first thing seen after unzipping
+            start = dest / "README_START_HERE.txt"
+            if start.is_file():
+                z.write(start, start.name)
         log(f"Wrote {zpath} ({zpath.stat().st_size / 1024 ** 2:.1f} MB)")
         return zpath
     return dest
