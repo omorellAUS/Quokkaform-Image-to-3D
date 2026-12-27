@@ -459,22 +459,43 @@ def export_meshes(
                 quad_line += f"\nRegions preview not written ({e})."
         nurbs = None
         nurbs_err = None
+        step_rep = None
+        step_err = None
         _t_nurbs = time.perf_counter()
         if co.get("nurbs"):
-            from . import cad_nurbs
+            from . import cad_nurbs, step_export
 
             npath = os.path.join(output_dir, "model_nurbs.3dm")
+            spath = os.path.join(output_dir, "model.step")
+            fitted_records = None
             try:
                 if rep.get("groups") is None:
                     raise cad_nurbs.NurbsError("needs 'Group flat faces' (the faces come from the groups)")
                 nurbs = cad_nurbs.export_3dm(npath, qv, qp, rep["groups"], qsrc,
                                              co.get("nurbs_tolerance", cad_nurbs.DEFAULT_TOLERANCE_MM),
-                                             co.get("nurbs_spacing", cad_nurbs.DEFAULT_SPACING_MM))
+                                             co.get("nurbs_spacing", cad_nurbs.DEFAULT_SPACING_MM),
+                                             include_fitted=True)
+                fitted_records = nurbs.pop("_fitted_records", None)
                 paths["cad_3dm"] = npath
                 quad_line += "\n" + cad_nurbs.report_line(nurbs)
             except Exception as e:
                 nurbs_err = str(e)
                 quad_line += f"\nNURBS .3dm not written: {e}"
+            try:
+                if rep.get("groups") is None:
+                    raise ValueError("needs 'Group flat faces' (the faces come from the groups)")
+                step_rep = step_export.export_nurbs_step(
+                    spath, qv, qp, rep["groups"], qsrc,
+                    co.get("nurbs_tolerance", cad_nurbs.DEFAULT_TOLERANCE_MM),
+                    co.get("nurbs_spacing", cad_nurbs.DEFAULT_SPACING_MM),
+                    fitted_records=fitted_records,
+                    nurbs_report=nurbs,
+                )
+                paths["cad_step"] = spath
+                quad_line += "\n" + step_export.step_report_line(step_rep)
+            except Exception as e:
+                step_err = str(e)
+                quad_line += f"\nB-Rep .step not written: {e}"
         _dt_nurbs = round(time.perf_counter() - _t_nurbs, 3)
 
         feat = rep.get("features") or {}
@@ -529,6 +550,28 @@ def export_meshes(
         else:
             stages["cad_3dm"] = {"status": "na", "note": "NURBS .3dm export disabled"}
 
+        if step_rep is not None:
+            stages["cad_step"] = {
+                "status": step_rep.get("status", "partial"),
+                "note": step_rep.get("note", ""),
+                "planes": int(step_rep["planes"]),
+                "nurbs": int(step_rep["nurbs"]),
+                "fallback_groups": int(step_rep["fallback_groups"]),
+                "fallback_faces": int(step_rep["fallback_faces"]),
+                "total_faces": int(step_rep["total_faces"]),
+                "max_mm": round(float(step_rep["max"]), 4),
+                "rms_mm": round(float(step_rep["rms"]), 4),
+                "edge_gap_mm": round(float(step_rep["edge_gap"]), 4),
+                "tolerance_mm": float(step_rep["tolerance"]),
+                "within": bool(step_rep["within"]),
+                "bbox_mm": step_rep.get("bbox_mm"),
+                "validation_passed": bool((step_rep.get("validation") or {}).get("passed", False)),
+            }
+        elif co.get("nurbs"):
+            stages["cad_step"] = {"status": "na", "note": step_err or "B-Rep .step not written"}
+        else:
+            stages["cad_step"] = {"status": "na", "note": "B-Rep .step export disabled"}
+
         if stats is not None:
             st = {k: rep[k] for k in ("faces", "quads", "triangles", "quad_ratio", "watertight",
                                       "boundary_edges", "nonmanifold_edges", "degenerate", "target")}
@@ -536,6 +579,10 @@ def export_meshes(
             if nurbs is not None:
                 st["nurbs"] = {k: nurbs[k] for k in ("status", "note", "planes", "nurbs", "meshes", "max", "rms",
                                                      "edge_gap", "tolerance", "within")}
+            if step_rep is not None:
+                st["step"] = {k: step_rep[k] for k in ("status", "note", "planes", "nurbs", "fallback_groups",
+                                                       "fallback_faces", "total_faces", "max", "rms",
+                                                       "edge_gap", "tolerance", "within", "bbox_mm")}
             stats["cad_quads"] = st
 
     if "cad_rebuild" not in stages:
@@ -544,6 +591,8 @@ def export_meshes(
         stages["cad_quads"] = {"status": "skipped"}
     if "cad_3dm" not in stages:
         stages["cad_3dm"] = {"status": "na", "note": "NURBS .3dm export disabled"}
+    if "cad_step" not in stages:
+        stages["cad_step"] = {"status": "na", "note": "B-Rep .step export disabled"}
 
     x, y, z = zmesh.extents
     if stats is not None:

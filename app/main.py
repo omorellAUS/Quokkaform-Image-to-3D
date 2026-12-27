@@ -246,6 +246,7 @@ def run_pipeline(
             _regions_md(result.paths),  # CAD regions (flat / curved groups) + NURBS summary
             result.paths.get("quad_groups_glb"),  # regions preview (coloured by group)
             result.paths.get("cad_3dm"),  # NURBS .3dm (optional)
+            result.paths.get("cad_step"), # B-Rep .step (optional)
         )
 
     if result.video_job is None:
@@ -289,6 +290,8 @@ def _regions_md(paths) -> str:
             "saved as OBJ groups (g / usemtl) in model_quads.obj")
     if (paths or {}).get("cad_3dm"):
         text += "; NURBS / planar faces in model_nurbs.3dm"
+    if (paths or {}).get("cad_step"):
+        text += "; B-Rep surfaces in model.step"
     return text
 
 
@@ -414,6 +417,7 @@ def run_reexport(
         _regions_md(paths),
         paths.get("quad_groups_glb"),
         paths.get("cad_3dm"),
+        paths.get("cad_step"),
     )
 
 
@@ -546,7 +550,7 @@ def history_load(folder):
         _scale_md({"scale_text": _history_scale_text(run["meta"])}),
         (run["meta"].get("scale") or {}).get("measures"),
         p.get("video_gif"),
-        _regions_md(p), p.get("quad_groups_glb"), p.get("cad_3dm"),
+        _regions_md(p), p.get("quad_groups_glb"), p.get("cad_3dm"), p.get("cad_step"),
     )
 
 
@@ -966,6 +970,9 @@ def run_extrude2d_ui(
             res.info_text,
             f.get("stl"),
             f.get("stl_insert"),
+            f.get("step"),
+            f.get("step_base"),
+            f.get("step_insert"),
             f.get("obj"),
             f.get("svg"),
             f.get("dxf"),
@@ -1225,8 +1232,8 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                                  "matches the target count.",
                         )
                         cad_nurbs = gr.Checkbox(
-                            value=False, label="NURBS surfaces on rounded edges (.3dm)",
-                            info="Also saves model_nurbs.3dm (Rhino format, opens in Fusion 360): flat groups "
+                            value=False, label="NURBS & B-Rep surfaces (.3dm + .step)",
+                            info="Also saves model_nurbs.3dm and AP214 model.step (opens in Fusion 360): flat groups "
                                  "as planar trimmed faces, curved groups as degree-3 NURBS surfaces fitted "
                                  "to the mesh. Faces are separate: stitch them in your CAD tool.",
                         )
@@ -1371,7 +1378,9 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                 quad_file = gr.File(label="Download quad mesh (OBJ)")
                 regions_md = gr.Markdown(elem_id="qf-regions")  # CAD region count
                 regions_viewer = gr.Model3D(label="CAD regions preview (coloured by group)")
-                nurbs_file = gr.File(label="Download NURBS surfaces (.3dm)")
+                with gr.Row():
+                    nurbs_file = gr.File(label="Download NURBS surfaces (.3dm)")
+                    step_file = gr.File(label="Download B-Rep surfaces (.step)")
                 video_player = gr.Video(label="360° preview video", interactive=False)
                 video_file = gr.File(label="Download 360° video (MP4)")
                 gif_file = gr.File(label="Download turntable GIF")
@@ -1539,6 +1548,10 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                     with gr.Row():
                         e2d_stl_file = gr.File(label="Download STL (or Inlay Base STL)")
                         e2d_stl_insert_file = gr.File(label="Download Inlay Insert STL")
+                    with gr.Row():
+                        e2d_step_file = gr.File(label="Download B-Rep STEP (model.step / inlay_assembly.step)")
+                        e2d_step_base_file = gr.File(label="Download Inlay Base STEP")
+                        e2d_step_insert_file = gr.File(label="Download Inlay Insert STEP")
                     with gr.Row():
                         e2d_obj_file = gr.File(label="Download OBJ")
                         e2d_svg_file = gr.File(label="Download SVG (mm)")
@@ -1818,7 +1831,7 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
         outputs=[
             processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box,
             raw_mesh, reexport_btn, video_player, video_file, run_folder, scale_md, scale_state, gif_file,
-            regions_md, regions_viewer, nurbs_file,
+            regions_md, regions_viewer, nurbs_file, step_file,
         ],
     )
 
@@ -1846,7 +1859,7 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                 quad_group_flat, quad_flat_angle, quad_adaptive, cad_nurbs, nurbs_tolerance, nurbs_spacing,
                 hard_surface, hard_surface_strength],
         outputs=[model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box, scale_md,
-                 regions_md, regions_viewer, nurbs_file],
+                 regions_md, regions_viewer, nurbs_file, step_file],
     )
 
     sel_outputs = [sel_state, sel_photo, sel_view, sel_status]
@@ -1906,6 +1919,7 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
         ],
         outputs=[
             e2d_contour_img, e2d_viewer, e2d_info, e2d_stl_file, e2d_stl_insert_file,
+            e2d_step_file, e2d_step_base_file, e2d_step_insert_file,
             e2d_obj_file, e2d_svg_file, e2d_dxf_file, e2d_manifest_file,
         ],
         api_name="extrude2d_run",
@@ -1931,7 +1945,7 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
         history_load, inputs=[hist_sel],
         outputs=[processed_image, model_viewer, glb_file, obj_file, stl_file, ply_file, quad_file, info_box,
                  raw_mesh, reexport_btn, video_player, video_file, run_folder, tabs, scale_md, scale_state, gif_file,
-                 regions_md, regions_viewer, nurbs_file],
+                 regions_md, regions_viewer, nurbs_file, step_file],
         api_name="history_load",
     )
 

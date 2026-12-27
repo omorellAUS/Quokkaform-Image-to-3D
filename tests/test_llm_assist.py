@@ -774,15 +774,15 @@ def test_clamp_2d_settings_allowlist_and_bounds():
     assert s["mask_source"] == "dark_on_light"
     assert s["mask_threshold"] == 254
     assert s["mask_smooth_px"] == 0.0
-    assert s["min_speckle_mm2"] == 25.0
-    assert s["backing_enabled"] is True and s["backing_thickness_mm"] == 20.0
+    assert s["min_speckle_mm2"] == 1.5
+    assert s["backing_enabled"] is True and s["backing_thickness_mm"] == 3.5
     assert s["backing_margin_mm"] == 0.0
     assert s["num_layers"] == 6
     assert s["layer_step_mm"] == 0.4
     assert s["base_thickness_mm"] == 0.8
     assert s["height_direction"] == "light_raised"
     assert s["clearance_mm"] == 2.0
-    assert s["simplify_mm"] == 0.0
+    assert s["simplify_mm"] == 0.02
     s2 = llm_assist.clamp_2d_settings({"num_layers": 1, "backing_enabled": False, "backing_thickness_mm": 3})
     assert s2["num_layers"] == 2
     assert s2["backing_thickness_mm"] == 0.0
@@ -874,3 +874,34 @@ def test_gradio_2d_helper_wired(tmp_path, monkeypatch):
     assert "Applied" in out[-1]
     with pytest.raises(Exception):
         m.llm_apply_2d(None)
+
+
+def test_clamp_2d_settings_qwen_runaway_values():
+    """Regression: qwen3.5:9b runaway 2D values must clamp to safe ceilings with guard notes."""
+    notes = []
+    s = llm_assist.clamp_2d_settings(
+        {
+            "mode": "multilayer",
+            "simplify_mm": 1.00,
+            "min_speckle_mm2": 3.00,
+            "mask_smooth_px": 4.0,
+            "backing_enabled": True,
+            "backing_thickness_mm": 8.00,
+        },
+        notes=notes,
+    )
+    assert 0.02 <= s["simplify_mm"] <= 0.25 and s["simplify_mm"] == 0.25
+    assert 0.0 <= s["min_speckle_mm2"] <= 1.5 and s["min_speckle_mm2"] == 1.5
+    assert 0.0 <= s["mask_smooth_px"] <= 2.5 and s["mask_smooth_px"] == 2.5
+    assert 0.8 <= s["backing_thickness_mm"] <= 3.5 and s["backing_thickness_mm"] == 3.5
+    assert any("simplify_mm" in n for n in notes)
+    assert any("min_speckle_mm2" in n for n in notes)
+    assert any("mask_smooth_px" in n for n in notes)
+    assert any("backing_thickness_mm" in n for n in notes)
+
+    # Also verify vision prompt advertises the exact tightened bounds and directions
+    sys_prompt, _ = llm_assist._build_2d_prompts("multilayer")
+    assert "0.02-0.25" in sys_prompt
+    assert "0.0-1.5" in sys_prompt
+    assert "0.0-2.5" in sys_prompt
+    assert "0.8-3.5" in sys_prompt

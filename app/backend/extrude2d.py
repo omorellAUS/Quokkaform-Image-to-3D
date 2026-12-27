@@ -2191,6 +2191,9 @@ def run_extrude2d(
     files["dxf"] = dxf_path
 
     t2 = time.perf_counter()
+    step_checks: Dict[str, Any] = {}
+    from . import step_export
+
     preview_meshes: List[Tuple[str, trimesh.Trimesh, Tuple[int, int, int, int]]] = []
     female_polys_for_preview: Optional[List[Polygon]] = None
     male_polys_for_preview: Optional[List[Polygon]] = None
@@ -2267,6 +2270,28 @@ def run_extrude2d(
             obj_path = str(out_dir / "silhouette.obj")
             solid.export(obj_path)
             files["obj"] = obj_path
+
+        if backing_poly is not None:
+            bt_s = max(backing_t, 0.4)
+            dt_s = max(float(thickness_mm), 0.4)
+            sil_specs = [
+                ("backing_plate", [backing_poly], 0.0, bt_s),
+                ("silhouette", work_polys, bt_s, bt_s + dt_s),
+            ]
+        else:
+            sil_specs = [("silhouette", work_polys, 0.0, max(float(thickness_mm), 0.4))]
+        step_rep = step_export.export_prisms_step(
+            out_dir / "model.step", sil_specs, product_name="QuokkaForm_Silhouette"
+        )
+        files["step"] = step_rep["path"]
+        step_checks["model"] = {
+            "filename": "model.step",
+            "solid_count": step_rep["solid_count"],
+            "body_names": step_rep["body_names"],
+            **step_rep["validation"],
+        }
+        if not step_rep["validation"]["passed"]:
+            warnings.extend(step_rep["validation"]["errors"])
         if backing_poly is not None:
             sil_bands = [
                 (max(backing_t, 0.4), BACKING_PREVIEW_RGBA),
@@ -2389,7 +2414,38 @@ def run_extrude2d(
             files["obj"] = base_obj
             files["obj_insert"] = ins_obj
 
-        z_floor = max(float(base_thickness_mm), 1.6) - float(np.clip(recess_depth_mm, 0.4, max(float(base_thickness_mm), 1.6) - 0.6))
+        base_t_eff = max(float(base_thickness_mm), 1.6)
+        z_floor = base_t_eff - float(np.clip(recess_depth_mm, 0.4, base_t_eff - 0.6))
+        inlay_steps = step_export.export_recessed_inlay_step(
+            out_dir / "inlay_base.step",
+            out_dir / "inlay_insert.step",
+            out_dir / "inlay_assembly.step",
+            base_outer=base_outer,
+            female_polys=female_polys,
+            male_polys=male_polys,
+            z_floor=z_floor,
+            base_thickness_mm=base_t_eff,
+            inlay_thickness_mm=float(inlay_thickness_mm),
+        )
+        files["step"] = inlay_steps["step_assembly"]["path"]
+        files["step_assembly"] = inlay_steps["step_assembly"]["path"]
+        files["step_base"] = inlay_steps["step_base"]["path"]
+        files["step_insert"] = inlay_steps["step_insert"]["path"]
+        for skey, sname in (
+            ("step_base", "inlay_base"),
+            ("step_insert", "inlay_insert"),
+            ("step_assembly", "inlay_assembly"),
+        ):
+            srep = inlay_steps[skey]
+            step_checks[sname] = {
+                "filename": os.path.basename(srep["path"]),
+                "solid_count": srep["solid_count"],
+                "body_names": srep["body_names"],
+                **srep["validation"],
+            }
+            if not srep["validation"]["passed"]:
+                warnings.extend(srep["validation"]["errors"])
+
         ins_preview = insert_mesh.copy()
         ins_preview.apply_translation([0.0, 0.0, z_floor + 0.5])
         preview_meshes.append(("inlay_base", base_mesh, (195, 200, 210, 255)))
@@ -2465,6 +2521,23 @@ def run_extrude2d(
             obj_path = str(out_dir / "multilayer.obj")
             multi_mesh.export(obj_path)
             files["obj"] = obj_path
+
+        ml_specs = []
+        for tm, tp in zip(tier_meta, ml_tier_polys):
+            tname = "backing_plate" if tm.get("role") == "backing_plate" else f"tier_{tm['tier']}"
+            ml_specs.append((tname, tp, float(tm["z_from_mm"]), float(tm["z_to_mm"])))
+        step_rep = step_export.export_prisms_step(
+            out_dir / "model.step", ml_specs, product_name="QuokkaForm_Multilayer"
+        )
+        files["step"] = step_rep["path"]
+        step_checks["model"] = {
+            "filename": "model.step",
+            "solid_count": step_rep["solid_count"],
+            "body_names": step_rep["body_names"],
+            **step_rep["validation"],
+        }
+        if not step_rep["validation"]["passed"]:
+            warnings.extend(step_rep["validation"]["errors"])
         ml_bands: List[Tuple[float, Tuple[int, int, int, int]]] = []
         tier_overlays = []
         luma_i = 0
@@ -2538,6 +2611,7 @@ def run_extrude2d(
         "stages": stages,
         "mesh_checks": mesh_checks,
         "bbox_parity": bbox_checks,
+        "step_checks": step_checks,
         "clearance_report": asdict(clearance_report) if clearance_report else None,
         "wall_report": asdict(wall_report),
         "filtered_speckles_outer": contours.filtered_speckles_outer,
@@ -2566,6 +2640,13 @@ def run_extrude2d(
             f"Mesh [{name}]: {ex[0]:.2f} x {ex[1]:.2f} x {ex[2]:.2f} mm | "
             f"{mc['face_count']:,} tris | vol {mc['volume_mm3']:.1f} mm^3 | {status} | "
             f"3-axis parity min={bp['min_ratio']:.3f}"
+        )
+    for sname, sc in step_checks.items():
+        sex = sc.get("bbox_mm") or [0.0, 0.0, 0.0]
+        s_status = "PASS (watertight manifold B-Rep)" if (sc.get("passed") and sc.get("manifold_closed_shells")) else "CHECK"
+        info_lines.append(
+            f"B-Rep STEP [{sc.get('filename', sname)}]: {sc.get('solid_count', 0)} solid body(ies) | "
+            f"{sex[0]:.2f} x {sex[1]:.2f} x {sex[2]:.2f} mm | {s_status}"
         )
     if clearance_report:
         cr = clearance_report

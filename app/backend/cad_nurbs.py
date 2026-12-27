@@ -538,7 +538,8 @@ def _polyline_curve(r, P, close=True):
 
 
 def export_3dm(path: str, V: np.ndarray, polys: List[List[int]], groups: List[str], source: trimesh.Trimesh,
-               tolerance: float = DEFAULT_TOLERANCE_MM, spacing: float = DEFAULT_SPACING_MM) -> dict:
+               tolerance: float = DEFAULT_TOLERANCE_MM, spacing: float = DEFAULT_SPACING_MM,
+               include_fitted: bool = False) -> dict:
     """Write the .3dm; returns a report (counts, deviations, notes)."""
     import rhino3dm as r
 
@@ -558,6 +559,7 @@ def export_3dm(path: str, V: np.ndarray, polys: List[List[int]], groups: List[st
         by_group[g].append(p)
     samples_of = _assign_samples(V, polys, groups, source, spacing)
     faces = []
+    fitted_records = []
     notes = []
     all_d_max, sq_sum, n_pts = 0.0, 0.0, 0
     for g in sorted(by_group):
@@ -581,6 +583,8 @@ def export_3dm(path: str, V: np.ndarray, polys: List[List[int]], groups: List[st
                 if res["holes"]:
                     notes.append(f"{g}: {len(res['holes'])} hole(s) not cut (outline curves added)")
                 kind = "plane"
+                if include_fitted:
+                    fitted_records.append(dict(group=g, kind="plane", res=res, polys=gp))
             else:
                 res = fit_curved(V, gp, source, tolerance, spacing, samples_of.get(g))
                 srf = _rhino_surface(r, res["ctrl"])
@@ -590,6 +594,8 @@ def export_3dm(path: str, V: np.ndarray, polys: List[List[int]], groups: List[st
                 attr.LayerIndex = layer_ids["NURBS surfaces"]
                 f.Objects.AddBrep(brep, attr)
                 kind = "nurbs"
+                if include_fitted:
+                    fitted_records.append(dict(group=g, kind="nurbs", res=res, polys=gp))
         except Exception as e:  # anything odd: keep the quads of that group as a mesh
             mesh = r.Mesh()
             Vs, ps = _sub(V, gp)
@@ -604,6 +610,8 @@ def export_3dm(path: str, V: np.ndarray, polys: List[List[int]], groups: List[st
             f.Objects.AddMesh(mesh, attr)
             notes.append(f"{g}: kept as mesh ({e})")
             faces.append(dict(group=g, kind="mesh", max=None, rms=None, edge_gap=None))
+            if include_fitted:
+                fitted_records.append(dict(group=g, kind="mesh", res=None, polys=gp))
             continue
         faces.append(dict(group=g, kind=kind, max=res["max"], rms=res["rms"], edge_gap=res["edge_gap"],
                           ctrl=list(res.get("n", ())) or None))
@@ -637,13 +645,16 @@ def export_3dm(path: str, V: np.ndarray, polys: List[List[int]], groups: List[st
             f"{planes_n} planar + {nurbs_n} NURBS fitted, {meshes_n} mesh fallback(s); "
             f"max {all_d_max:.3f} mm vs {tolerance:g} mm tolerance"
         )
-    return dict(status=fit_status, note=fit_note,
-                fitted_area=sum(a_of[x["group"]] for x in fitted) / a_tot,
-                path=path, faces=faces, planes=planes_n,
-                nurbs=nurbs_n, meshes=meshes_n,
-                max=all_d_max, rms=rms_val,
-                edge_gap=max((x["edge_gap"] for x in fitted), default=0.0), tolerance=tolerance,
-                within=within_val, notes=notes, joined=False)
+    out = dict(status=fit_status, note=fit_note,
+               fitted_area=sum(a_of[x["group"]] for x in fitted) / a_tot,
+               path=path, faces=faces, planes=planes_n,
+               nurbs=nurbs_n, meshes=meshes_n,
+               max=all_d_max, rms=rms_val,
+               edge_gap=max((x["edge_gap"] for x in fitted), default=0.0), tolerance=tolerance,
+               within=within_val, notes=notes, joined=False)
+    if include_fitted:
+        out["_fitted_records"] = fitted_records
+    return out
 
 
 def report_line(rep: dict) -> str:

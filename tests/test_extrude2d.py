@@ -382,8 +382,8 @@ def test_gradio_ui_extrude2d_endpoint_wired(tmp_path):
         3, 1.0, 0.80, True, str(tmp_path / "out"),
         0.0, 0.0, 0.0, 2.0,
     )
-    contour_png, glb_path, info_text, stl_base, stl_ins, obj_path, svg_path, dxf_path, manifest_path = out
-    for fp in (contour_png, glb_path, stl_base, stl_ins, obj_path, svg_path, dxf_path, manifest_path):
+    contour_png, glb_path, info_text, stl_base, stl_ins, step_asm, step_base, step_ins, obj_path, svg_path, dxf_path, manifest_path = out
+    for fp in (contour_png, glb_path, stl_base, stl_ins, step_asm, step_base, step_ins, obj_path, svg_path, dxf_path, manifest_path):
         assert fp and Path(fp).is_file(), f"Missing output file: {fp}"
     assert "PASS (watertight, manifold)" in info_text
     assert "silent_drops: 0" in info_text
@@ -396,7 +396,8 @@ def test_gradio_ui_extrude2d_endpoint_wired(tmp_path):
         3, 1.0, 0.80, True, str(tmp_path / "out"),
         1.5, 0.5, 2.0, 2.0,
     )
-    _, _, info2, stl2, _, _, _, _, man2 = out2
+    _, _, info2, stl2, _, step2, _, _, _, _, _, man2 = out2
+    assert step2 and Path(step2).is_file()
     assert stl2 and Path(stl2).is_file()
     assert "Backing plate: ON" in info2
     assert "PASS (watertight, manifold)" in info2

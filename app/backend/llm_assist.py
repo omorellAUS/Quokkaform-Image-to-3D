@@ -2096,7 +2096,7 @@ def _extrude2d_defaults() -> Dict[str, Any]:
         "base_thickness_mm": 5.0,
         "height_direction": "dark_raised",
         "clearance_mm": 0.20,
-        "simplify_mm": 0.10,
+        "simplify_mm": 0.05,
     }
 
 
@@ -2137,25 +2137,61 @@ def clamp_2d_settings(
     out["mode"] = _choice("mode", EXTRUDE2D_MODES)
     out["mask_source"] = _choice("mask_source", EXTRUDE2D_MASK_SOURCES)
     out["mask_threshold"] = _to_int(src.get("mask_threshold"), 1, 254, d["mask_threshold"])
-    out["mask_smooth_px"] = _to_float(src.get("mask_smooth_px"), 0.0, 12.0, 0.5, d["mask_smooth_px"])
-    out["min_speckle_mm2"] = _to_float(src.get("min_speckle_mm2"), 0.0, 25.0, 0.0, d["min_speckle_mm2"])
+    def _raw_num(key: str) -> Optional[float]:
+        v = src.get(key)
+        if v is None or isinstance(v, bool):
+            return None
+        try:
+            f = float(v)
+            return f if f == f else None
+        except (TypeError, ValueError):
+            return None
+
+    raw_smooth = _raw_num("mask_smooth_px")
+    out["mask_smooth_px"] = _to_float(src.get("mask_smooth_px"), 0.0, 2.5, 0.5, d["mask_smooth_px"])
+    if notes is not None and raw_smooth is not None and raw_smooth > 2.5 + 1e-9:
+        notes.append(
+            f"Clamped mask_smooth_px from {raw_smooth:g} to {out['mask_smooth_px']:g} px "
+            "(safe range 0.0-2.5 px; higher = softer edges)."
+        )
+
+    raw_speckle = _raw_num("min_speckle_mm2")
+    out["min_speckle_mm2"] = _to_float(src.get("min_speckle_mm2"), 0.0, 1.5, 0.0, d["min_speckle_mm2"])
+    if notes is not None and raw_speckle is not None and raw_speckle > 1.5 + 1e-9:
+        notes.append(
+            f"Clamped min_speckle_mm2 from {raw_speckle:g} to {out['min_speckle_mm2']:g} mm^2 "
+            "(safe range 0.0-1.5 mm^2 so thin lettering is preserved; higher = more fragments removed)."
+        )
+
     out["backing_enabled"] = _to_bool(src.get("backing_enabled"), d["backing_enabled"])
-    out["backing_thickness_mm"] = _to_float(
-        src.get("backing_thickness_mm"), 0.0, 20.0, 0.0, d["backing_thickness_mm"]
-    )
+    raw_backing = _raw_num("backing_thickness_mm")
     out["backing_margin_mm"] = _to_float(src.get("backing_margin_mm"), 0.0, 15.0, 0.0, d["backing_margin_mm"])
-    if out["backing_enabled"] and out["backing_thickness_mm"] <= 0.0:
-        out["backing_thickness_mm"] = 2.0
     if not out["backing_enabled"]:
         out["backing_thickness_mm"] = 0.0
-    elif out["backing_thickness_mm"] < 0.4:
-        out["backing_thickness_mm"] = 0.4
+    else:
+        if raw_backing is None or raw_backing <= 0.0:
+            out["backing_thickness_mm"] = 1.8
+        else:
+            out["backing_thickness_mm"] = _to_float(raw_backing, 0.8, 3.5, 0.0, 1.8)
+            if notes is not None and (raw_backing > 3.5 + 1e-9 or raw_backing < 0.8 - 1e-9):
+                notes.append(
+                    f"Clamped backing_thickness_mm from {raw_backing:g} to {out['backing_thickness_mm']:g} mm "
+                    "(safe range 0.8-3.5 mm when backing is enabled; higher = thicker plate)."
+                )
+
     out["num_layers"] = _to_int(src.get("num_layers"), 2, 6, d["num_layers"])
     out["layer_step_mm"] = _to_float(src.get("layer_step_mm"), 0.4, 10.0, 0.0, d["layer_step_mm"])
     out["base_thickness_mm"] = _to_float(src.get("base_thickness_mm"), 0.8, 50.0, 0.0, d["base_thickness_mm"])
     out["height_direction"] = _choice("height_direction", EXTRUDE2D_HEIGHT_DIRECTIONS)
     out["clearance_mm"] = _to_float(src.get("clearance_mm"), 0.0, 2.0, 0.05, d["clearance_mm"])
-    out["simplify_mm"] = _to_float(src.get("simplify_mm"), 0.0, 2.0, 0.0, d["simplify_mm"])
+
+    raw_simp = _raw_num("simplify_mm")
+    out["simplify_mm"] = _to_float(src.get("simplify_mm"), 0.02, 0.25, 0.0, d["simplify_mm"])
+    if notes is not None and raw_simp is not None and (raw_simp > 0.25 + 1e-9 or raw_simp < 0.02 - 1e-9):
+        notes.append(
+            f"Clamped simplify_mm from {raw_simp:g} to {out['simplify_mm']:g} mm "
+            "(safe range 0.02-0.25 mm; lower = finer detail)."
+        )
     return {k: out[k] for k in EXTRUDE2D_APPLY_KEYS}
 
 
@@ -2392,19 +2428,21 @@ def _build_2d_prompts(goal: str) -> Tuple[str, str]:
         "multilayer (luminance height tiers for filament colour swaps).\n"
         "height_direction: 'dark_raised' = darker tones stand HIGHER (dark text/outlines on light art); "
         "'light_raised' = lighter tones stand HIGHER (bright details on dark art).\n"
-        "simplify_mm: LOWER = finer detail (0.0-2.0). num_layers: 2-6, higher = more tiers. "
-        "min_speckle_mm2: higher = more small fragments removed; keep 0 to preserve thin text.\n"
+        "simplify_mm: LOWER = finer detail (strictly 0.02-0.25 mm, default 0.05). num_layers: 2-6, higher = more tiers. "
+        "min_speckle_mm2: strictly 0.0-1.5 mm^2 (higher = more small fragments removed; keep 0 to preserve thin text). "
+        "mask_smooth_px: strictly 0.0-2.5 px (higher = softer edges, default 0.5). "
+        "backing_thickness_mm: strictly 0.8-3.5 mm when backing_enabled is true (default 1.8), 0 when disabled.\n"
         "If the image is a heavily shaded full-colour photo or figurine, say so in warnings and suggest "
         "the 3D Create tab may look better than flat 2D tiers.\n"
         "Schema: {\"image_type\": \"flat_graphic\"|\"line_art\"|\"tonal_graphic\"|\"shaded_photo\", "
         "\"summary\": str, \"tips\": [str], \"warnings\": [str], \"settings\": {"
         "\"mode\": \"silhouette\"|\"inlay\"|\"multilayer\", "
         "\"mask_source\": \"auto_bg\"|\"alpha\"|\"dark_on_light\"|\"light_on_dark\", "
-        "\"mask_threshold\": int 1..254, \"mask_smooth_px\": float 0..12, \"min_speckle_mm2\": float 0..25, "
-        "\"backing_enabled\": bool, \"backing_thickness_mm\": float 0..20, \"backing_margin_mm\": float 0..15, "
+        "\"mask_threshold\": int 1..254, \"mask_smooth_px\": float 0..2.5, \"min_speckle_mm2\": float 0..1.5, "
+        "\"backing_enabled\": bool, \"backing_thickness_mm\": float 0.8..3.5 (or 0 if disabled), \"backing_margin_mm\": float 0..15, "
         "\"num_layers\": int 2..6, \"layer_step_mm\": float 0.4..10, \"base_thickness_mm\": float 0.8..50, "
         "\"height_direction\": \"dark_raised\"|\"light_raised\", \"clearance_mm\": float 0..2, "
-        "\"simplify_mm\": float 0..2}}"
+        "\"simplify_mm\": float 0.02..0.25}}"
     )
     user_prompt = (
         f"Goal: {EXTRUDE2D_GOALS[goal]}.\n"
