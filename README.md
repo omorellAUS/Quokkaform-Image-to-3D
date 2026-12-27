@@ -2,7 +2,7 @@
 
 # QuokkaForm – Images To Mesh
 
-**QuokkaForm Images To Mesh Expert** (version 2.0.5-beta, Expert edition)
+**QuokkaForm Images To Mesh Expert** (version 2.0.6-beta, Expert edition)
 
 A free, open-source, local image-to-3D tool for Windows. Upload a photo of a real object (or several photos from different sides, or a short walk-around video) and get a downloadable, printable mesh on your own PC: background removal, then Microsoft TRELLIS on your NVIDIA GPU.
 
@@ -12,11 +12,11 @@ The app opens in its **own native window** (pywebview / Microsoft Edge WebView2)
 
 ## Current status
 
-**2.0.5-beta Expert edition** (December 2026). Single-image and experimental multi-image modes use `microsoft/TRELLIS-image-large` on an NVIDIA CUDA GPU. The original alpha used TripoSR and ran in a browser; that path has been replaced.
+**2.0.6-beta Expert edition** (December 2026). Single-image and experimental multi-image modes use `microsoft/TRELLIS-image-large` on an NVIDIA CUDA GPU. The original alpha used TripoSR and ran in a browser; that path has been replaced.
 
-Beta 2.0 (`2.0.5-beta`) bundles all the Expert CAD and edge-quality work (quad target up to 100,000, hard-surface sharpening, VRAM offload before decode) together with the standalone portable ZIP, RAM/disk/GPU/WebView2 preflight checks, and automatic PyTorch `sdpa` attention fallback when `flash_attn` cannot run.
+Beta 2.0 (`2.0.6-beta`) bundles all the Expert CAD and edge-quality work (quad target up to 100,000, hard-surface sharpening, VRAM offload before decode) together with the standalone portable ZIP, RAM/disk/GPU/WebView2 preflight checks, and automatic PyTorch `sdpa` attention fallback when `flash_attn` cannot run.
 
-You can run QuokkaForm from the portable ZIP (**QuokkaForm-2.0.5-beta-portable.zip**) or install/update with **QuokkaForm-Setup-2.0.5-beta.exe**. Both reuse `%LOCALAPPDATA%\QuokkaForm` and `Documents\QuokkaForm\outputs`, so existing models, settings, History and outputs are kept.
+You can run QuokkaForm from the portable ZIP (**QuokkaForm-2.0.6-beta-portable.zip**) or install/update with **QuokkaForm-Setup-2.0.6-beta.exe**. Both reuse `%LOCALAPPDATA%\QuokkaForm` and `Documents\QuokkaForm\outputs`, so existing models, settings, History and outputs are kept.
 
 ## Features
 
@@ -55,7 +55,7 @@ You can run QuokkaForm from the portable ZIP (**QuokkaForm-2.0.5-beta-portable.z
 
 ## Requirements
 
-**Installed app (QuokkaForm-Setup-2.0.5-beta.exe) / Portable ZIP (QuokkaForm-2.0.5-beta-portable.zip)**
+**Installed app (QuokkaForm-Setup-2.0.6-beta.exe) / Portable ZIP (QuokkaForm-2.0.6-beta-portable.zip)**
 
 - Windows 10 or 11 (64-bit). The app is Windows-only; a macOS port was considered and dropped, because TRELLIS depends on NVIDIA CUDA.
 - NVIDIA GPU with a current driver (**551.61 or newer**, CUDA 12.4). An **RTX 3060 12 GB** is the card this edition is tested and tuned for. 8 GB is a practical minimum; 16 GB is what TRELLIS officially recommends.
@@ -72,7 +72,7 @@ You can run QuokkaForm from the portable ZIP (**QuokkaForm-2.0.5-beta-portable.z
 ## Install (Windows)
 
 1. Close QuokkaForm if it is open.
-2. Run **QuokkaForm-Setup-2.0.5-beta.exe**. If you already have 0.9.x or 1.0.0 installed, run the new setup **over the top** — do not uninstall first, so the models are kept.
+2. Run **QuokkaForm-Setup-2.0.6-beta.exe**. If you already have 0.9.x or 1.0.0 installed, run the new setup **over the top** — do not uninstall first, so the models are kept.
 3. If Windows SmartScreen warns (the installer is not code-signed), click **More info > Run anyway**.
 4. The first run on a new PC sets up its own Python 3.10 and packages (10–30 minutes) and can download the models. Later updates only check what is already there, which takes a few minutes.
 5. Open **QuokkaForm** from the Start menu or the desktop shortcut. It opens in its own window.
@@ -92,11 +92,11 @@ Uninstalling removes the program, Python runtime and logs. It **keeps** models, 
 
 Full steps, repair and uninstall: [INSTALL_WINDOWS.txt](INSTALL_WINDOWS.txt).
 
-If you have the portable ZIP instead: extract `QuokkaForm-2.0.5-beta-portable.zip` and start `QuokkaForm.cmd`. It reuses the same runtime and models folder.
+If you have the portable ZIP instead: extract `QuokkaForm-2.0.6-beta-portable.zip` and start `QuokkaForm.cmd`. It reuses the same runtime and models folder.
 
 ## Updating
 
-Close QuokkaForm, then either extract the new `QuokkaForm-2.0.5-beta-portable.zip` or run `QuokkaForm-Setup-2.0.5-beta.exe` over your existing install (no uninstall needed). Your Python runtime, packages, downloaded models, settings, History and outputs in `%LOCALAPPDATA%\QuokkaForm` and `Documents\QuokkaForm\outputs` are kept.
+Close QuokkaForm, then either extract the new `QuokkaForm-2.0.6-beta-portable.zip` or run `QuokkaForm-Setup-2.0.6-beta.exe` over your existing install (no uninstall needed). Your Python runtime, packages, downloaded models, settings, History and outputs in `%LOCALAPPDATA%\QuokkaForm` and `Documents\QuokkaForm\outputs` are kept.
 
 ## From source (developers)
 
@@ -222,7 +222,7 @@ A walk-around video is turned into frames, then follows the same multi-image pat
 ├── app/
 │   ├── main.py                 # Gradio UI
 │   ├── desktop.py              # Native QuokkaForm window (pywebview / WebView2)
-│   ├── version.py              # App name, version 2.0.5-beta, Expert edition, publisher
+│   ├── version.py              # App name, version 2.0.6-beta, Expert edition, publisher
 │   ├── stubs/kaolin/           # Tiny stand-in for the one kaolin function TRELLIS uses
 │   ├── ui_theme.py             # Theme, CSS, logo header, favicon
 │   ├── assets/                 # Logo, icon (.ico + PNG sizes)
@@ -302,10 +302,12 @@ All dates below are in Australia/Perth time (AWST, UTC+8), which is also how the
 
 **26 December 2026 — 2.0.5-beta.** 2D Extrude printability update (100% local CPU, zero new pip dependencies). Complex pixel-grid contours no longer export open or non-manifold STLs: cap faces use GEOS Constrained Delaunay Triangulation (`shapely.constrained_delaunay_triangles`) so collinear hole rows keep every wall edge, and diagonal checkerboard pinches are separated by a targeted 1–5 µm inward inset, including after the STL is reloaded. A new **Solid backing plate** (`backing_thickness_mm`, default 0 = off; `backing_margin_mm`, default 2.0 mm) sits underneath Silhouette and Multi-layer extrusions, bridges separated islands with rounded minimum-spanning-tree connectors, and can carry the hanging loop, so floating decal islands and fine text become one connected printable solid. **Mask edge smoothing** (`mask_smooth_px`, 0–12 px, default 0 = off; higher = softer, rounder edges) and **Speckle cleanup** (`min_speckle_mm2`, 0–25 mm², default 0 = off; higher = more small outer fragments and micro-holes filtered) are logged with exact `filtered_speckles_outer`, `filtered_speckles_holes`, and `filtered_speckles_total` counts in `manifest.json`, History, and Export info, so `silent_drops == 0` stays honest.
 
+**27 December 2026 — 2.0.6-beta.** 2D Multilayer and AI helper update (100% local CPU, zero new pip dependencies). **2D Multilayer** keeps thin text and linework: the destructive 3x3 morphological open on luminance tiers is removed and the inward tier clip is tightened from 0.20 mm to 0.05 mm. `num_layers` now covers **2–6** tiers (higher = more height tiers), and a **Height direction** option picks `dark_raised` (darker tones stand higher; best for dark text and outlines on light art) or `light_raised` (lighter tones stand higher). Each Z tier is colour-coded in the **2D Contour Preview** and the **3D GLB Preview**; the exported STL stays a plain single-mesh watertight binary STL. The **2D Extrude** tab gains **Scan image & suggest 2D settings** and **Apply 2D settings**, reusing the Setup tab's provider (Local Ollama `qwen3.5:9b`, offline rules, or a cloud provider) with an allowlist and clamped 2D settings, and it warns when a shaded full-colour photo may suit the 3D Create tab better. The 3D AI Settings Assistant now keeps `ss_steps` and `slat_steps` (higher = cleaner geometry) at **12 or more** for freeform CAD, print, visual and balanced workflows (**8 or more** for fast preview), and notes when a suggestion was raised.
+
 
 ## Roadmap and known limitations
 
-What is already in 2.0.5-beta Expert is listed under Features above. Still open or limited:
+What is already in 2.0.6-beta Expert is listed under Features above. Still open or limited:
 
 - **Thin tips** can shrink by about 1 mm on a 100 mm model when Hard-surface is on, and a few tip folds can still remain.
 - **`.3dm` fits are not yet tight.** Neighbouring faces may need *Surface > Stitch* in Fusion; some patches stay as mesh objects; on organic shapes expect mostly free-form NURBS patches. The Export info now reports an honest deviation, or **n/a** when nothing was fitted.
@@ -328,7 +330,7 @@ What is already in 2.0.5-beta Expert is listed under Features above. Still open 
 | Model download failed or was interrupted | Check the connection and retry (finished files are kept), or run `start.bat --download-models` |
 | Damaged model file | Repair with `start.bat --download-models` |
 | Bad image (not an image, under 64 px, nothing left after background removal) | Use a normal JPG/PNG, try another background model or Select object |
-| "Connection errored out" in an older desktop window | Install **2.0.5-beta** over the top (fixes the older 0.9.1 startup queue bug) |
+| "Connection errored out" in an older desktop window | Install **2.0.6-beta** over the top (fixes the older 0.9.1 startup queue bug) |
 | System RAM or disk full | Close other apps / free disk (BiRefNet wants about 6–7 GB of RAM while it runs) |
 | SmartScreen warning | **More info > Run anyway** (the installer is not code-signed) |
 
