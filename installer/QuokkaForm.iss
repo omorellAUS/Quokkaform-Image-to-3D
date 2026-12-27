@@ -17,8 +17,8 @@
 #define AppName "QuokkaForm"
 #define AppFullName "QuokkaForm Images To Mesh Expert"
 ; Keep in sync with app/version.py (tests/test_installer_files.py checks it)
-#define AppVersion "2.0.6-beta"
-#define AppNumericVersion "2.0.6"
+#define AppVersion "2.0.7-beta"
+#define AppNumericVersion "2.0.7"
 #define AppEdition "Expert"
 #define AppPublisher "Perth Resoles"
 #define SourceDir "..\dist\QuokkaForm"
