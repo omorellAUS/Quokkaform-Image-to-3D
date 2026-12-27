@@ -46,6 +46,14 @@ Explicit Parameter Direction Reference
 - mask_smooth_px (0–12 px, default 0.0 px):
     Gaussian mask edge-smoothing radius in pixels before contour extraction.
     Higher = softer, rounder edges and fewer pixel stair-steps (0.0 = off).
+- num_layers (2–6, default 3):
+    Number of luminance height tiers in multilayer mode, INCLUDING the base
+    silhouette tier. Higher = more separate filament-swap height steps
+    (raised tiers = num_layers - 1).
+- height_direction ("dark_raised" | "light_raised", default "dark_raised"):
+    "dark_raised": darker tones stand HIGHER (best for dark text, outlines and
+    line art on a light background). "light_raised": lighter tones stand HIGHER
+    (best for bright details on a dark background).
 - min_speckle_mm2 (0–25 mm^2, default 0.0 mm^2):
     Minimum area threshold (mm^2) for speckle cleanup. Higher = more small
     isolated outer fragments and micro-holes below this area are intentionally
@@ -90,6 +98,42 @@ DEFAULT_MIN_WALL_MM = 0.80
 DEFAULT_SIMPLIFY_MM = 0.15
 MIN_POLY_AREA_MM2 = 0.05
 
+# Multilayer tier controls.
+MIN_MULTILAYER_TIERS = 2
+MAX_MULTILAYER_TIERS = 6
+HEIGHT_DIRECTIONS = ("dark_raised", "light_raised")
+DEFAULT_HEIGHT_DIRECTION = "dark_raised"
+# Inward safety inset (mm) applied to the tier below before clipping the next raised
+# tier, guaranteeing strictly nested tiers (watertight stepped solid). Kept tiny so
+# thin text / line strokes are not shrunk away (previously 0.20 mm).
+TIER_CLIP_INSET_MM = 0.05
+
+# Preview colours (GLB 3D preview + 2D tier preview). The exported STL is unaffected.
+BACKING_PREVIEW_RGBA = (230, 220, 200, 255)  # neutral warm beige
+TIER_PREVIEW_PALETTE: Tuple[Tuple[int, int, int, int], ...] = (
+    (0x3A, 0x7D, 0x5C, 255),
+    (0xE0, 0x6D, 0x3B, 255),
+    (0x2B, 0x5B, 0x84, 255),
+    (0xD4, 0xA0, 0x17, 255),
+    (0x8B, 0x3A, 0x62, 255),
+    (0x1F, 0x29, 0x37, 255),
+)
+
+
+def normalize_height_direction(value: Optional[str]) -> str:
+    """Return a valid multilayer height_direction ('dark_raised' or 'light_raised')."""
+    v = (value or DEFAULT_HEIGHT_DIRECTION).strip().lower().replace("-", "_").replace(" ", "_")
+    if v in HEIGHT_DIRECTIONS:
+        return v
+    if v in ("dark", "darker_raised", "dark_high"):
+        return "dark_raised"
+    if v in ("light", "lighter_raised", "light_high", "bright_raised"):
+        return "light_raised"
+    raise ValueError(
+        f"Unknown height_direction {value!r}. Use 'dark_raised' (darker tones stand higher) "
+        "or 'light_raised' (lighter tones stand higher)."
+    )
+
 PARAMETER_DIRECTIONS: Dict[str, str] = {
     "clearance_mm": (
         "Positive clearance_mm is total per-wall radial gap (mm): female pocket "
@@ -129,6 +173,19 @@ PARAMETER_DIRECTIONS: Dict[str, str] = {
         "Minimum contour/hole area threshold in mm^2 (0-25 mm^2, default 0 = off): "
         "higher = more small isolated fragments and micro-holes below this area are "
         "intentionally filtered out and explicitly counted (silent_drops == 0)."
+    ),
+    "num_layers": (
+        "Luminance height tiers in multilayer mode (2-6, default 3), including the base "
+        "silhouette tier: higher = more separate filament-swap height steps."
+    ),
+    "height_direction": (
+        "'dark_raised' (default): darker tones stand HIGHER - best for dark text/outlines on "
+        "light backgrounds. 'light_raised': lighter tones stand HIGHER - best for bright "
+        "details on dark backgrounds."
+    ),
+    "tier_clip_inset_mm": (
+        f"Each raised tier is clipped to the tier below inset by only {TIER_CLIP_INSET_MM:.2f} mm "
+        "(safety gap for watertight nesting; was 0.20 mm) so thin strokes are not shrunk away."
     ),
 }
 
@@ -734,8 +791,14 @@ def render_contour_preview(
     size: int = 640,
     female_pocket: Optional[List[Polygon]] = None,
     male_insert: Optional[List[Polygon]] = None,
+    tier_overlays: Optional[List[Tuple[List[Polygon], Tuple[int, int, int, int]]]] = None,
 ) -> str:
-    """Render a crisp 2D contour diagram (outer=blue, holes=orange, optional inlay overlays)."""
+    """Render a crisp 2D contour diagram (outer=blue, holes=orange, optional inlay overlays).
+
+    tier_overlays (multilayer mode): list of (polygons, RGBA) for the base tier followed by
+    each raised tier, drawn as semi-transparent colour-coded fills (holes respected) so the
+    2D preview shows which artwork / text regions stand at each filament-swap height.
+    """
     img = Image.new("RGB", (size, size), (250, 250, 252))
     draw = ImageDraw.Draw(img)
 
@@ -744,6 +807,9 @@ def render_contour_preview(
         all_polys.extend(female_pocket)
     if male_insert:
         all_polys.extend(male_insert)
+    if tier_overlays:
+        for tp, _c in tier_overlays:
+            all_polys.extend(tp)
     u = unary_union(all_polys)
     minx, miny, maxx, maxy = u.bounds
     span = max(maxx - minx, maxy - miny, 1e-3)
@@ -763,6 +829,27 @@ def render_contour_preview(
         draw.line([(g, margin), (g, size - margin)], fill=(235, 238, 242), width=1)
         draw.line([(margin, g), (size - margin, g)], fill=(235, 238, 242), width=1)
 
+    if tier_overlays:
+        base_rgba = img.convert("RGBA")
+        for tp, rgba in tier_overlays:
+            alpha = int(rgba[3]) if len(rgba) > 3 else 255
+            # Per-tier mask (outer fill, holes cleared) so holes never erase lower tiers.
+            tmask = Image.new("L", img.size, 0)
+            mdraw = ImageDraw.Draw(tmask)
+            for p in tp:
+                ext = _px(p.exterior)[:-1]
+                if len(ext) >= 3:
+                    mdraw.polygon(ext, fill=alpha)
+                for h in p.interiors:
+                    hp = _px(h)[:-1]
+                    if len(hp) >= 3:
+                        mdraw.polygon(hp, fill=0)
+            layer = Image.new("RGBA", img.size, tuple(rgba[:3]) + (0,))
+            layer.putalpha(tmask)
+            base_rgba = Image.alpha_composite(base_rgba, layer)
+        img = base_rgba.convert("RGB")
+        draw = ImageDraw.Draw(img)
+
     if female_pocket and male_insert:
         for p in female_pocket:
             draw.line(_px(p.exterior), fill=(220, 80, 50), width=2)
@@ -778,13 +865,27 @@ def render_contour_preview(
             draw.line(_px(p.exterior), fill=(30, 110, 235), width=3)
             for h in p.interiors:
                 draw.line(_px(h), fill=(235, 130, 20), width=3)
-        legend = (
-            f"Blue: Outer CCW ({contours.outer_count}) | "
-            f"Orange: Holes CW ({contours.hole_count}) | "
-            f"{contours.width_mm:.1f} x {contours.height_mm:.1f} mm"
-        )
+        if tier_overlays:
+            legend = (
+                f"Multilayer tiers (low -> high): "
+                + " ".join(f"T{i}" for i in range(len(tier_overlays)))
+                + f" | {contours.width_mm:.1f} x {contours.height_mm:.1f} mm"
+            )
+        else:
+            legend = (
+                f"Blue: Outer CCW ({contours.outer_count}) | "
+                f"Orange: Holes CW ({contours.hole_count}) | "
+                f"{contours.width_mm:.1f} x {contours.height_mm:.1f} mm"
+            )
 
     draw.text((14, 12), legend, fill=(35, 42, 54))
+    if tier_overlays and not (female_pocket and male_insert):
+        x0 = 14
+        y0 = 28
+        for i, (_tp, rgba) in enumerate(tier_overlays):
+            draw.rectangle([x0, y0, x0 + 14, y0 + 10], fill=tuple(rgba[:3]), outline=(60, 60, 60))
+            draw.text((x0 + 17, y0 - 1), f"T{i}", fill=(35, 42, 54))
+            x0 += 44
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     img.save(str(path))
     return str(path)
@@ -1505,20 +1606,36 @@ def build_multilayer_solid(
     backing_poly: Optional[Polygon] = None,
     backing_thickness_mm: float = 0.0,
     min_speckle_mm2: float = 0.0,
+    height_direction: str = DEFAULT_HEIGHT_DIRECTION,
+    tier_polys_out: Optional[List[List[Polygon]]] = None,
 ) -> Tuple[trimesh.Trimesh, List[Dict]]:
-    """Quantize foreground luminance into 2–4 nested height tiers and stitch into a watertight STL.
+    """Quantize foreground luminance into 2–6 nested height tiers and stitch into a watertight STL.
+
+    height_direction:
+      - "dark_raised" (default): darker tones stand HIGHER (dark text / outlines on light art).
+      - "light_raised": lighter tones stand HIGHER (bright details on dark art).
+    Thin strokes are preserved: the raw luminance-thresholded pixels are contoured directly
+    (no 3x3 morphological opening), each tier is clipped to the tier below with only a
+    TIER_CLIP_INSET_MM (0.05 mm) safety inset, and area filtering of tier fragments only
+    happens when min_speckle_mm2 > 0 (higher = more small fragments removed).
+    If tier_polys_out is a list, the per-tier polygon lists (same order as tier_meta) are
+    appended to it for colour-coded previews.
 
     When backing_poly is provided and backing_thickness_mm > 0, prepends a unified solid
     backing slab at z = 0..backing_thickness_mm and stacks all luminance tiers above it so
     total Z height = backing_thickness_mm + base_thickness_mm + (n_luma_tiers - 1) * layer_step_mm.
     """
-    n_layers = int(np.clip(num_layers, 2, 4))
+    n_layers = int(np.clip(num_layers, MIN_MULTILAYER_TIERS, MAX_MULTILAYER_TIERS))
+    direction = normalize_height_direction(height_direction)
     base_t = max(float(base_thickness_mm), 0.8)
     step = max(float(layer_step_mm), 0.4)
     has_backing = backing_poly is not None and float(backing_thickness_mm) > 0.0
     backing_t = max(float(backing_thickness_mm), 0.4) if has_backing else 0.0
     z_off = backing_t
-    sub_min_area = max(MIN_POLY_AREA_MM2 * 2.0, float(np.clip(min_speckle_mm2, 0.0, 25.0)))
+    speckle = float(np.clip(min_speckle_mm2, 0.0, 25.0))
+    # Only apply user speckle area filtering when explicitly requested (> 0); otherwise keep
+    # every fragment down to the tiny degenerate-polygon floor so thin strokes survive.
+    sub_min_area = max(MIN_POLY_AREA_MM2, speckle) if speckle > 0.0 else MIN_POLY_AREA_MM2
 
     luma = (0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]).astype(np.float32)
     fg = mask > 0
@@ -1539,6 +1656,8 @@ def build_multilayer_solid(
     tier_polys.append(base_clean)
     tier_meta.append({
         "tier": 1,
+        "role": "base_tier",
+        "height_direction": direction,
         "z_from_mm": round(z_off, 3),
         "z_to_mm": round(z_off + base_t, 3),
         "components": len(base_clean),
@@ -1549,7 +1668,12 @@ def build_multilayer_solid(
     target_mm = max(maxx - minx, maxy - miny)
 
     qs = np.linspace(100.0 / n_layers, 100.0 * (n_layers - 1) / n_layers, n_layers - 1)
-    thresholds = [float(np.percentile(fg_vals, q)) for q in reversed(qs)]
+    if direction == "light_raised":
+        # Lightest pixels first become the highest tier: ascending thresholds on luma >= thr.
+        thresholds = [float(np.percentile(fg_vals, q)) for q in qs]
+    else:
+        # Darkest pixels end up in the highest tier: descending thresholds on luma <= thr.
+        thresholds = [float(np.percentile(fg_vals, q)) for q in reversed(qs)]
 
     prev_geom = u0
     pad = 2
@@ -1559,10 +1683,15 @@ def build_multilayer_solid(
     px_scale = target_mm / max(px_max_x - px_min_x, px_max_y - px_min_y, 1e-6)
 
     for idx, thr in enumerate(thresholds, start=1):
-        sub_mask = np.where(fg & (luma <= thr), 255, 0).astype(np.uint8)
-        kernel = np.ones((3, 3), np.uint8)
-        sub_mask = cv2.morphologyEx(sub_mask, cv2.MORPH_OPEN, kernel)
-        if np.count_nonzero(sub_mask) < 16:
+        if direction == "light_raised":
+            sub_mask = np.where(fg & (luma >= thr), 255, 0).astype(np.uint8)
+        else:
+            sub_mask = np.where(fg & (luma <= thr), 255, 0).astype(np.uint8)
+        # NOTE: no morphological opening here - a 3x3 MORPH_OPEN erased 2-3 px text strokes.
+        nested_prev = prev_geom.buffer(-TIER_CLIP_INSET_MM, join_style="mitre", mitre_limit=3.0)
+        if nested_prev.is_empty:
+            nested_prev = prev_geom
+        if np.count_nonzero(sub_mask) < 4:
             cand_geom = prev_geom.buffer(-max(0.6, target_mm * 0.03), join_style="mitre", mitre_limit=3.0)
         else:
             padded = np.pad(sub_mask, pad, mode="constant", constant_values=0)
@@ -1590,7 +1719,7 @@ def build_multilayer_solid(
             cand_geom = unary_union(polys) if polys else Polygon()
             if simplify_mm > 0 and not cand_geom.is_empty:
                 cand_geom = cand_geom.simplify(simplify_mm, preserve_topology=True)
-            cand_geom = cand_geom.intersection(prev_geom.buffer(-0.20, join_style="mitre", mitre_limit=3.0))
+            cand_geom = cand_geom.intersection(nested_prev)
 
         sub_polys = _extract_polygons(cand_geom, min_area=sub_min_area)
         if not sub_polys:
@@ -1603,10 +1732,15 @@ def build_multilayer_solid(
         prev_geom = unary_union(sub_polys)
         tier_meta.append({
             "tier": idx + 1,
+            "role": "raised_tier",
+            "luminance_threshold": round(float(thr), 2),
             "z_from_mm": round(z_off + base_t + (idx - 1) * step, 3),
             "z_to_mm": round(z_off + base_t + idx * step, 3),
             "components": len(sub_polys),
         })
+
+    if tier_polys_out is not None:
+        tier_polys_out.extend(tier_polys)
 
     parts: List[Tuple[np.ndarray, np.ndarray]] = []
     n_actual = len(tier_polys)
@@ -1911,18 +2045,52 @@ def validate_min_wall(
 # 6. End-to-End Pipeline + Preview GLB + Manifest + History Attribution
 # ---------------------------------------------------------------------------
 
+def colour_mesh_by_z_bands(
+    mesh: trimesh.Trimesh,
+    bands: Sequence[Tuple[float, Tuple[int, int, int, int]]],
+) -> np.ndarray:
+    """Return per-face RGBA colours for a stepped solid, keyed by the face's top Z.
+
+    bands: ascending list of (z_top_mm, rgba). A face is coloured with the first band whose
+    z_top >= max(z of its vertices) - eps, so each exposed tier top and the vertical walls
+    rising up to it share that tier's filament colour. Preview only; STL is untouched.
+    """
+    tris = np.asarray(mesh.triangles, dtype=np.float64)
+    zmax = tris[:, :, 2].max(axis=1)
+    cols = np.tile(np.asarray(bands[-1][1], dtype=np.uint8), (len(tris), 1))
+    assigned = np.zeros(len(tris), dtype=bool)
+    for z_top, rgba in bands:
+        sel = (~assigned) & (zmax <= float(z_top) + 1e-3)
+        cols[sel] = np.asarray(rgba, dtype=np.uint8)
+        assigned |= sel
+    return cols
+
+
 def _export_preview_glb(
-    meshes_with_colors: List[Tuple[str, trimesh.Trimesh, Tuple[int, int, int, int]]],
+    meshes_with_colors: List[Tuple[...]],
     path: str | Path,
 ) -> str:
-    """Export one or more coloured solids as a Y-up preview GLB (metres) for Gradio Model3D."""
+    """Export one or more coloured solids as a Y-up preview GLB (metres) for Gradio Model3D.
+
+    Each item is (name, mesh, rgba) for a flat colour, or (name, mesh, face_colors array)
+    with one RGBA per face (used for Z-tier colour-coded multilayer / backing previews).
+    """
     scene = trimesh.Scene()
     for name, m, rgba in meshes_with_colors:
         copy = m.copy()
+        face_cols = np.asarray(rgba)
+        per_face = face_cols.ndim == 2 and len(face_cols) == len(copy.faces)
+        if per_face:
+            # Split shared vertices so GLB vertex colours stay crisp per face
+            # (otherwise colours blend across tier boundaries).
+            copy.unmerge_vertices()
         copy.apply_scale(0.001)
         rot = trimesh.transformations.rotation_matrix(-math.pi / 2.0, [1, 0, 0])
         copy.apply_transform(rot)
-        copy.visual = trimesh.visual.ColorVisuals(mesh=copy, face_colors=np.tile(rgba, (len(copy.faces), 1)))
+        if per_face and len(face_cols) == len(copy.faces):
+            copy.visual = trimesh.visual.ColorVisuals(mesh=copy, face_colors=face_cols.astype(np.uint8))
+        else:
+            copy.visual = trimesh.visual.ColorVisuals(mesh=copy, face_colors=np.tile(rgba, (len(copy.faces), 1)))
         scene.add_geometry(copy, node_name=name, geom_name=name)
     scene.export(str(path))
     return str(path)
@@ -1956,6 +2124,7 @@ def run_extrude2d(
     backing_margin_mm: float = 2.0,
     mask_smooth_px: float = 0.0,
     min_speckle_mm2: float = 0.0,
+    height_direction: str = DEFAULT_HEIGHT_DIRECTION,
     export_obj: bool = True,
     save_history: bool = True,
     history_root: Optional[str | Path] = None,
@@ -1965,6 +2134,9 @@ def run_extrude2d(
     mode = (mode or "silhouette").strip().lower()
     if mode not in ("silhouette", "inlay", "multilayer"):
         raise ValueError(f"Unknown mode {mode!r}. Use silhouette, inlay, or multilayer.")
+    height_dir = normalize_height_direction(height_direction)
+    n_layers_req = int(np.clip(num_layers, MIN_MULTILAYER_TIERS, MAX_MULTILAYER_TIERS))
+    tier_overlays: Optional[List[Tuple[List[Polygon], Tuple[int, int, int, int]]]] = None
 
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2095,7 +2267,14 @@ def run_extrude2d(
             obj_path = str(out_dir / "silhouette.obj")
             solid.export(obj_path)
             files["obj"] = obj_path
-        preview_meshes.append(("silhouette", solid, (55, 130, 225, 255)))
+        if backing_poly is not None:
+            sil_bands = [
+                (max(backing_t, 0.4), BACKING_PREVIEW_RGBA),
+                (float(solid.bounds[1][2]), (55, 130, 225, 255)),
+            ]
+            preview_meshes.append(("silhouette", solid, colour_mesh_by_z_bands(solid, sil_bands)))
+        else:
+            preview_meshes.append(("silhouette", solid, (55, 130, 225, 255)))
 
     elif mode == "inlay":
         clr = max(0.0, float(clearance_mm))
@@ -2234,13 +2413,15 @@ def run_extrude2d(
         stages["offset_clearance"] = {
             "duration_s": round(time.perf_counter() - t2, 4),
             "mode": "multilayer",
-            "num_layers": int(np.clip(num_layers, 2, 4)),
+            "num_layers": n_layers_req,
+            "height_direction": height_dir,
             "backing_thickness_mm": round(backing_t, 3),
             "backing_margin_mm": round(backing_m, 3),
             "add_loop": bool(add_loop),
         }
 
         t3 = time.perf_counter()
+        ml_tier_polys: List[List[Polygon]] = []
         multi_mesh, tier_meta = build_multilayer_solid(
             rgb,
             mask,
@@ -2252,6 +2433,8 @@ def run_extrude2d(
             backing_poly=backing_poly_ml,
             backing_thickness_mm=backing_t,
             min_speckle_mm2=speckle_mm2,
+            height_direction=height_dir,
+            tier_polys_out=ml_tier_polys,
         )
         stages["extrude_solid"] = {
             "duration_s": round(time.perf_counter() - t3, 4),
@@ -2282,13 +2465,26 @@ def run_extrude2d(
             obj_path = str(out_dir / "multilayer.obj")
             multi_mesh.export(obj_path)
             files["obj"] = obj_path
-        preview_meshes.append(("multilayer", multi_mesh, (55, 165, 130, 255)))
+        ml_bands: List[Tuple[float, Tuple[int, int, int, int]]] = []
+        tier_overlays = []
+        luma_i = 0
+        for tm, tp in zip(tier_meta, ml_tier_polys):
+            if tm.get("role") == "backing_plate":
+                col = BACKING_PREVIEW_RGBA
+            else:
+                col = TIER_PREVIEW_PALETTE[luma_i % len(TIER_PREVIEW_PALETTE)]
+                luma_i += 1
+                tier_overlays.append((tp, col[:3] + (215,)))
+            tm["preview_color"] = "#%02x%02x%02x" % tuple(col[:3])
+            ml_bands.append((float(tm["z_to_mm"]), col))
+        preview_meshes.append(("multilayer", multi_mesh, colour_mesh_by_z_bands(multi_mesh, ml_bands)))
 
     contour_png = render_contour_preview(
         contours,
         out_dir / "contours_preview.png",
         female_pocket=female_polys_for_preview,
         male_insert=male_polys_for_preview,
+        tier_overlays=tier_overlays,
     )
     preview_glb = _export_preview_glb(preview_meshes, out_dir / "preview.glb")
     files["contour_preview"] = contour_png
@@ -2321,8 +2517,9 @@ def run_extrude2d(
             "base_margin_mm": float(base_margin_mm),
             "inlay_thickness_mm": float(inlay_thickness_mm),
             "base_shape": base_shape,
-            "num_layers": int(num_layers),
+            "num_layers": n_layers_req,
             "layer_step_mm": float(layer_step_mm),
+            "height_direction": height_dir,
             "min_wall_mm": float(min_wall_mm),
             "backing_thickness_mm": round(backing_t, 3),
             "backing_margin_mm": round(backing_m, 3),
@@ -2376,6 +2573,14 @@ def run_extrude2d(
             f"Inlay clearance: target {cr.clearance_mm:.2f} mm (female +{cr.clearance_mm/2:.3f}, "
             f"male -{cr.clearance_mm/2:.3f}) | measured median {cr.measured_gap_median_mm:.3f} mm "
             f"(min {cr.measured_gap_min_mm:.3f} mm) | {'PASS' if cr.passed else 'CHECK'}"
+        )
+    if mode == "multilayer":
+        dir_txt = (
+            "darker tones stand higher" if height_dir == "dark_raised" else "lighter tones stand higher"
+        )
+        info_lines.append(
+            f"Height tiers: {n_layers_req} requested (2-6) | height_direction={height_dir} ({dir_txt}) | "
+            "3D/2D previews are colour-coded per Z tier (STL unchanged)"
         )
     if backing_t > 0.0 and mode in ("silhouette", "multilayer"):
         info_lines.append(

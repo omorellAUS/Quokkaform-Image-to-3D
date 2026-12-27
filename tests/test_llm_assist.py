@@ -122,7 +122,7 @@ def test_schema_gate_blocks_injection_and_clamps_ranges():
     assert s["hard_surface_strength"] == 1.0
     assert s["quad_feature_angle"] == 5.0
     assert s["ss_steps"] == 50
-    assert s["slat_steps"] == 1
+    assert s["slat_steps"] == 12  # quality floor (>= 12 for freeform_cad; was 1 before the floor guard)
     assert s["bg_model"] == settings_store.DEFAULTS["bg_model"]
     assert rec.source == "openai:gpt-4o-mini"
 
@@ -663,3 +663,214 @@ def test_explicit_llm_none_is_not_overridden_by_offline_heuristic(monkeypatch):
         json.dumps(invalid), provider_used="x", provider="ollama", model="qwen3.5:9b", fallback_images=[impeller]
     )
     assert rec4.deep_pocket_risk == "high"
+
+
+
+# ---------------------------------------------------------------------------
+# 3D step floor guard + 2D Extrude AI Settings Helper
+# ---------------------------------------------------------------------------
+
+def test_steps_floor_clamps_low_llm_steps_up():
+    notes = []
+    s = llm_assist.clamp_settings({"ss_steps": 4, "slat_steps": 2}, goal="freeform_cad", notes=notes)
+    assert s["ss_steps"] >= 12 and s["slat_steps"] >= 12
+    assert any("ss_steps=4" in n and "clamped up" in n for n in notes)
+    assert any("slat_steps=2" in n and "clamped up" in n for n in notes)
+    for goal in ("print_3d", "visual_render", "balanced"):
+        s = llm_assist.clamp_settings({"ss_steps": 4, "slat_steps": 2}, goal=goal)
+        assert s["ss_steps"] >= 12 and s["slat_steps"] >= 12, goal
+    s = llm_assist.clamp_settings({"ss_steps": 4, "slat_steps": 2}, goal="fast_preview")
+    assert s["ss_steps"] == 8 and s["slat_steps"] == 8
+    # Upper bound unchanged; sensible values untouched.
+    s = llm_assist.clamp_settings({"ss_steps": 99, "slat_steps": 30}, goal="freeform_cad")
+    assert s["ss_steps"] == 50 and s["slat_steps"] == 30
+    sys_prompt, _ = llm_assist._build_prompts("freeform_cad", 1)
+    assert "12..35" in sys_prompt and "never below 12" in sys_prompt
+
+
+def test_steps_floor_guard_note_reaches_recommendation_tips():
+    reply = '{"subject_type": "organic", "summary": "Family figurine.", "tips": ["a"], "settings": {"ss_steps": 4, "slat_steps": 2}}'
+    rec = llm_assist.parse_recommendation_json(reply, provider_used="Local Ollama (qwen3.5:9b)", goal="freeform_cad",
+                                               provider="ollama", model="qwen3.5:9b")
+    assert rec.settings["ss_steps"] >= 12 and rec.settings["slat_steps"] >= 12
+    assert sum("Guard:" in t for t in rec.tips) == 2
+
+
+def _flat_logo_image() -> Image.Image:
+    im = Image.new("RGB", (200, 200), (255, 255, 255))
+    d = ImageDraw.Draw(im)
+    d.ellipse([30, 30, 170, 170], fill=(10, 10, 10))
+    return im
+
+
+def _light_on_dark_image() -> Image.Image:
+    im = Image.new("RGB", (200, 200), (8, 8, 8))
+    d = ImageDraw.Draw(im)
+    d.rectangle([40, 40, 160, 160], fill=(40, 40, 40))
+    d.rectangle([70, 70, 130, 130], fill=(245, 245, 245))
+    return im
+
+
+def test_analyze_2d_offline_logo_alpha_and_direction():
+    rec = llm_assist.analyze_2d_offline(_flat_logo_image())
+    assert set(rec.settings) == set(llm_assist.EXTRUDE2D_APPLY_KEYS)
+    assert rec.settings["mask_source"] == "dark_on_light"
+    assert rec.settings["height_direction"] == "dark_raised"
+    assert rec.provider == "offline"
+
+    rgba = Image.new("RGBA", (120, 120), (0, 0, 0, 0))
+    ImageDraw.Draw(rgba).rectangle([20, 20, 100, 100], fill=(200, 30, 30, 255))
+    rec_a = llm_assist.analyze_2d_offline(rgba)
+    assert rec_a.settings["mask_source"] == "alpha"
+
+    rec_l = llm_assist.analyze_2d_offline(_light_on_dark_image())
+    assert rec_l.settings["mask_source"] == "light_on_dark"
+
+    rec_goal = llm_assist.analyze_2d_offline(_flat_logo_image(), goal="inlay")
+    assert rec_goal.settings["mode"] == "inlay"
+
+
+def test_analyze_2d_offline_shaded_photo_flags_create_tab():
+    rng = np.random.default_rng(3)
+    h, w = 180, 220
+    yy, xx = np.mgrid[0:h, 0:w]
+    img = np.full((h, w, 3), 255, dtype=np.uint8)
+    inside = ((xx - 110) / 80.0) ** 2 + ((yy - 90) / 70.0) ** 2 < 1
+    shade = 20 + 220 * (xx / w) + 30 * np.sin(yy / 6.0)
+    hue = 80 * np.sin(xx / 9.0) * np.cos(yy / 11.0)
+    col = np.stack([shade + hue, shade * 0.6 + 20 - hue, 255 - shade * 0.7 + hue * 0.5], axis=2)
+    col = col + rng.integers(-8, 9, size=(h, w, 3))
+    img[inside] = np.clip(col, 0, 255).astype(np.uint8)[inside]
+    rec = llm_assist.analyze_2d_offline(Image.fromarray(img))
+    assert rec.image_type == "shaded_photo", rec.metrics
+    assert any("Create" in w for w in rec.warnings)
+    md = llm_assist.format_2d_recommendation_md(rec)
+    assert "Create tab" in md and "Recommended 2D settings" in md
+
+
+def test_clamp_2d_settings_allowlist_and_bounds():
+    notes = []
+    s = llm_assist.clamp_2d_settings({
+        "mode": "sculpture",
+        "mask_source": "magic",
+        "mask_threshold": 999,
+        "mask_smooth_px": -3,
+        "min_speckle_mm2": 100,
+        "backing_enabled": "yes",
+        "backing_thickness_mm": 50,
+        "backing_margin_mm": -1,
+        "num_layers": 12,
+        "layer_step_mm": 0.01,
+        "base_thickness_mm": 0.1,
+        "height_direction": "LIGHT_RAISED",
+        "clearance_mm": 5,
+        "simplify_mm": -1,
+        "output_path": "/etc/passwd",
+        "ss_steps": 4,
+    }, notes=notes)
+    assert set(s) == set(llm_assist.EXTRUDE2D_APPLY_KEYS)
+    assert "output_path" not in s and "ss_steps" not in s
+    assert s["mode"] == "silhouette"
+    assert s["mask_source"] == "dark_on_light"
+    assert s["mask_threshold"] == 254
+    assert s["mask_smooth_px"] == 0.0
+    assert s["min_speckle_mm2"] == 25.0
+    assert s["backing_enabled"] is True and s["backing_thickness_mm"] == 20.0
+    assert s["backing_margin_mm"] == 0.0
+    assert s["num_layers"] == 6
+    assert s["layer_step_mm"] == 0.4
+    assert s["base_thickness_mm"] == 0.8
+    assert s["height_direction"] == "light_raised"
+    assert s["clearance_mm"] == 2.0
+    assert s["simplify_mm"] == 0.0
+    s2 = llm_assist.clamp_2d_settings({"num_layers": 1, "backing_enabled": False, "backing_thickness_mm": 3})
+    assert s2["num_layers"] == 2
+    assert s2["backing_thickness_mm"] == 0.0
+    s3 = llm_assist.clamp_2d_settings({"threshold": 77})
+    assert s3["mask_threshold"] == 77
+
+
+def test_analyze_2d_extrude_mocked_ollama_and_unload(monkeypatch):
+    captured = {}
+
+    def fake_http(url, method="GET", payload=None, headers=None, timeout=60):
+        captured["url"] = url
+        captured["payload"] = payload
+        return {"message": {"content": json.dumps({
+            "image_type": "line_art",
+            "summary": "Dark lettering on a light plaque.",
+            "tips": ["Use multilayer."],
+            "warnings": [],
+            "settings": {
+                "mode": "multilayer", "num_layers": 9, "height_direction": "dark_raised",
+                "simplify_mm": 0.05, "output_dir": "/tmp/evil", "mask_source": "dark_on_light",
+            },
+        })}}
+
+    unloaded = {}
+
+    def fake_unload(base_url=None, model=None):
+        unloaded["called"] = (base_url, model)
+        return True
+
+    monkeypatch.setattr(llm_assist, "_http_json", fake_http)
+    monkeypatch.setattr(llm_assist, "ensure_ollama_unloaded", fake_unload)
+    cfg = llm_assist.default_config()
+    cfg["provider"] = "ollama"
+    cfg["models"]["ollama"] = "qwen3.5:9b"
+    rec = llm_assist.analyze_2d_extrude(_flat_logo_image(), config=cfg)
+    assert captured["payload"]["keep_alive"] == 0
+    assert captured["payload"]["think"] is False
+    assert captured["payload"]["model"] == "qwen3.5:9b"
+    assert unloaded["called"][1] == "qwen3.5:9b"
+    assert rec.source == "ollama:qwen3.5:9b"
+    assert rec.vram_unloaded is True
+    assert rec.settings["mode"] == "multilayer"
+    assert rec.settings["num_layers"] == 6
+    assert "output_dir" not in rec.settings
+    assert set(rec.settings) == set(llm_assist.EXTRUDE2D_APPLY_KEYS)
+
+    # Malformed model output falls back to offline rules.
+    monkeypatch.setattr(llm_assist, "_http_json", lambda *a, **k: {"message": {"content": "no json here"}})
+    fb = llm_assist.analyze_2d_extrude(_flat_logo_image(), config=cfg)
+    assert "offline" in fb.summary.lower()
+
+    # Provider unreachable -> offline fallback, still usable.
+    def boom(*a, **k):
+        raise RuntimeError("Connection failed")
+
+    monkeypatch.setattr(llm_assist, "_http_json", boom)
+    fb2 = llm_assist.analyze_2d_extrude(_flat_logo_image(), config=cfg)
+    assert "offline" in fb2.summary.lower()
+    assert set(fb2.settings) == set(llm_assist.EXTRUDE2D_APPLY_KEYS)
+
+
+def test_analyze_2d_extrude_cloud_requires_key_and_offline_default():
+    cfg = llm_assist.default_config()
+    cfg["provider"] = "offline"
+    rec = llm_assist.analyze_2d_extrude(_flat_logo_image(), config=cfg)
+    assert rec.source == "offline_rules"
+    for prov in ("openai", "claude", "gemini"):
+        c = llm_assist.default_config()
+        c["provider"] = prov
+        c["api_keys"][prov] = ""
+        with pytest.raises(ValueError):
+            llm_assist.analyze_2d_extrude(_flat_logo_image(), config=c)
+
+
+def test_gradio_2d_helper_wired(tmp_path, monkeypatch):
+    monkeypatch.setenv("IMG3D_CONFIG_DIR", str(tmp_path / "cfg"))
+    sys.argv = ["x"]
+    from app import main as m
+
+    api = m.demo.get_api_info()["named_endpoints"]
+    assert "/extrude2d_llm_scan" in api and "/extrude2d_llm_apply" in api
+    state, md, btn = m.llm_scan_2d(_flat_logo_image(), "auto", "offline", "", "", "", "")
+    assert "Recommended 2D settings" in md
+    out = m.llm_apply_2d(state)
+    assert len(out) == 18
+    assert out[4] in ("silhouette", "inlay", "multilayer")
+    assert out[10] in ("dark_raised", "light_raised")
+    assert "Applied" in out[-1]
+    with pytest.raises(Exception):
+        m.llm_apply_2d(None)

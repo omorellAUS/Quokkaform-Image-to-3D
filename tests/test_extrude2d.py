@@ -374,7 +374,7 @@ def test_gradio_ui_extrude2d_endpoint_wired(tmp_path):
     api = m.demo.get_api_info()["named_endpoints"]
     assert "/extrude2d_run" in api
     # Call UI handler directly on an L-shape inlay (and verify new printability params are wired)
-    assert len(api["/extrude2d_run"]["parameters"]) == 27
+    assert len(api["/extrude2d_run"]["parameters"]) == 28  # + height_direction
     out = m.run_extrude2d_ui(
         _l_shape_image(), "dark_on_light", 128, "inlay", 60.0, 0.15,
         4.0, 0.0, 0.0, False, 4.0, 2.0,
@@ -696,3 +696,172 @@ def test_mask_smoothing_and_speckle_cleanup_honest_accounting(tmp_path):
     assert mv.degenerate_faces == 0
     assert mv.volume_mm3 > 0
     assert len(reloaded.split()) == 1
+
+
+
+# ---------------------------------------------------------------------------
+# Multilayer thin-text preservation, height direction, 2-6 tiers, tier colours
+# ---------------------------------------------------------------------------
+
+def _thin_text_image(w: int = 320, h: int = 200) -> Image.Image:
+    """Light-grey plaque with 2 px and 3 px dark strokes spelling thin lettering (like 'See you in 2027')."""
+    im = Image.new("RGB", (w, h), (255, 255, 255))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle([16, 16, w - 16, h - 16], radius=20, fill=(225, 225, 225))
+    # Mid-tone band so the luminance percentiles fall between tones (a plaque of one flat
+    # tone would put every percentile on that tone and merge all tiers).
+    d.rectangle([30, 30, w - 30, 52], fill=(140, 140, 140))
+    d.rectangle([30, 164, w - 30, 184], fill=(140, 140, 140))
+    # Dark filled blocks (~1/3 of the plaque) so the lowest percentile lands on the dark tone.
+    d.rectangle([36, 56, 110, 160], fill=(25, 25, 25))
+    d.rectangle([214, 56, 286, 160], fill=(25, 25, 25))
+    # 2 px strokes
+    for x in range(50, 270, 22):
+        d.line([(x, 60), (x + 10, 100)], fill=(15, 15, 15), width=2)
+        d.line([(x + 10, 100), (x + 18, 60)], fill=(15, 15, 15), width=2)
+    # 3 px strokes
+    d.line([(60, 140), (260, 140)], fill=(20, 20, 20), width=3)
+    d.line([(160, 120), (160, 160)], fill=(20, 20, 20), width=3)
+    return im
+
+
+def _top_z_sampler(stl_path):
+    m = trimesh.load(stl_path, force="mesh", process=True)
+    top = m.triangles[m.face_normals[:, 2] > 0.9]
+
+    def z_at(x, y):
+        best = None
+        for t in top:
+            (x0, y0, z0), (x1, y1, z1), (x2, y2, z2) = t
+            den = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+            if abs(den) < 1e-12:
+                continue
+            a = ((y1 - y2) * (x - x2) + (x2 - x1) * (y - y2)) / den
+            b = ((y2 - y0) * (x - x2) + (x0 - x2) * (y - y2)) / den
+            c = 1 - a - b
+            if a >= -1e-9 and b >= -1e-9 and c >= -1e-9:
+                z = a * z0 + b * z1 + c * z2
+                best = z if best is None else max(best, z)
+        return best
+
+    return m, z_at
+
+
+def _px_to_mm_mapper(mask: np.ndarray, target_mm: float):
+    # mask_to_polygons uses contour pixel bounds; foreground pixel bounds match within ~1 px.
+    ys, xs = np.nonzero(mask)
+    x0, y1 = float(xs.min()), float(ys.max())
+    scale = target_mm / max(float(xs.max() - xs.min()), float(ys.max() - ys.min()), 1e-6)
+    return lambda px, py: ((px - x0) * scale, (y1 - py) * scale)
+
+
+def test_multilayer_preserves_thin_text_strokes(tmp_path):
+    im = _thin_text_image()
+    res = e2d.run_extrude2d(
+        im, tmp_path / "thin", mode="multilayer", mask_source="dark_on_light", threshold=240,
+        target_size_mm=80.0, simplify_mm=0.05, num_layers=3, base_thickness_mm=3.0, layer_step_mm=1.0,
+        backing_thickness_mm=2.0, backing_margin_mm=2.0, save_history=False,
+    )
+    mc = res.manifest["mesh_checks"]["multilayer"]
+    assert mc["passed"] is True, mc
+    assert mc["is_watertight"] is True
+    assert mc["non_manifold_edges"] == 0
+    assert res.manifest["bbox_parity"]["multilayer"]["passed"] is True
+    assert res.silent_drops == 0
+    reloaded = trimesh.load(res.files["stl"], force="mesh", process=True)
+    assert e2d.validate_mesh(reloaded, "reload").passed is True
+
+    mask, _rgb, _ = e2d.extract_mask(im, mask_source="dark_on_light", threshold=240)
+    to_mm = _px_to_mm_mapper(mask, 80.0)
+    _m, z_at = _top_z_sampler(res.files["stl"])
+    arr = np.asarray(im.convert("L"))
+    stroke_pts = [(x, y) for y in range(arr.shape[0]) for x in range(arr.shape[1]) if arr[y, x] < 40]
+    zs = [z_at(*to_mm(x, y)) for x, y in stroke_pts[::3]]
+    zs = [z for z in zs if z is not None]
+    top_z = float(reloaded.bounds[1][2])
+    raised = sum(1 for z in zs if z >= top_z - 1e-3)
+    assert len(zs) > 50
+    assert raised / len(zs) >= 0.6, f"thin strokes lost: only {raised}/{len(zs)} stroke samples on top tier"
+    # Plaque background (light grey) must stay on the base tier, below the strokes.
+    bg = z_at(*to_mm(40, 176))  # mid-tone band
+    plaque = z_at(*to_mm(150, 110))  # light plaque body
+    assert bg is not None and bg < top_z - 0.5
+    assert plaque is not None and plaque < top_z - 0.5
+
+
+def test_multilayer_height_direction_and_six_tiers_and_glb_colours(tmp_path):
+    im = Image.new("RGB", (300, 200), (255, 255, 255))
+    d = ImageDraw.Draw(im)
+    d.rectangle([20, 20, 280, 180], fill=(150, 150, 150))
+    d.rectangle([40, 60, 130, 140], fill=(20, 20, 20))
+    d.rectangle([170, 60, 260, 140], fill=(235, 235, 235))
+
+    results = {}
+    for hd in ("dark_raised", "light_raised"):
+        res = e2d.run_extrude2d(
+            im, tmp_path / hd, mode="multilayer", mask_source="dark_on_light", threshold=250,
+            target_size_mm=80.0, simplify_mm=0.05, num_layers=3, base_thickness_mm=3.0,
+            layer_step_mm=1.0, height_direction=hd, save_history=False,
+        )
+        assert res.manifest["parameters"]["height_direction"] == hd
+        assert res.manifest["mesh_checks"]["multilayer"]["passed"] is True
+        assert hd in res.info_text
+        results[hd] = res
+
+    mask, _, _ = e2d.extract_mask(im, mask_source="dark_on_light", threshold=250)
+    to_mm = _px_to_mm_mapper(mask, 80.0)
+    _m, zd = _top_z_sampler(results["dark_raised"].files["stl"])
+    _m, zl = _top_z_sampler(results["light_raised"].files["stl"])
+    dark_pt, light_pt = to_mm(85, 100), to_mm(215, 100)
+    assert zd(*dark_pt) > zd(*light_pt) + 0.5, "dark_raised: dark block should stand higher than light block"
+    assert zl(*light_pt) > zl(*dark_pt) + 0.5, "light_raised: light block should stand higher than dark block"
+
+    # num_layers up to 6 (and clamped above 6)
+    badge = _multitone_badge_image()
+    r6 = e2d.run_extrude2d(
+        badge, tmp_path / "six", mode="multilayer", mask_source="alpha", target_size_mm=75.0,
+        num_layers=6, base_thickness_mm=2.0, layer_step_mm=1.0, save_history=False,
+    )
+    assert r6.manifest["parameters"]["num_layers"] == 6
+    tiers6 = r6.manifest["stages"]["extrude_solid"]["tiers"]
+    assert len(tiers6) >= 4
+    assert r6.manifest["mesh_checks"]["multilayer"]["passed"] is True
+    r9 = e2d.run_extrude2d(
+        badge, tmp_path / "nine", mode="multilayer", mask_source="alpha", target_size_mm=75.0,
+        num_layers=9, save_history=False,
+    )
+    assert r9.manifest["parameters"]["num_layers"] == 6
+
+    # GLB preview is colour-coded per Z tier with crisp (unblended) palette colours.
+    res = e2d.run_extrude2d(
+        im, tmp_path / "col", mode="multilayer", mask_source="dark_on_light", threshold=250,
+        target_size_mm=80.0, num_layers=3, backing_thickness_mm=2.0, save_history=False,
+    )
+    scene = trimesh.load(res.files["glb"])
+    geom = list(scene.geometry.values())[0]
+    cols = {tuple(int(c) for c in row[:3]) for row in np.unique(np.asarray(geom.visual.vertex_colors), axis=0)}
+    palette = {tuple(c[:3]) for c in e2d.TIER_PREVIEW_PALETTE}
+    assert tuple(e2d.BACKING_PREVIEW_RGBA[:3]) in cols
+    assert len(cols & palette) >= 3, cols
+    assert cols <= (palette | {tuple(e2d.BACKING_PREVIEW_RGBA[:3])}), cols
+    tiers = res.manifest["stages"]["extrude_solid"]["tiers"]
+    assert all("preview_color" in t for t in tiers)
+    # STL export stays a plain single-mesh binary STL.
+    stl = trimesh.load(res.files["stl"], force="mesh")
+    assert isinstance(stl, trimesh.Trimesh) and stl.is_watertight
+
+    # 2D preview draws tier overlay (differs from a plain contour preview).
+    prev = np.asarray(Image.open(res.files["contour_preview"]).convert("RGB")).astype(int)
+    plain = tmp_path / "plain.png"
+    e2d.render_contour_preview(
+        e2d.mask_to_polygons(e2d.extract_mask(im, mask_source="dark_on_light", threshold=250)[0], target_size_mm=80.0),
+        plain,
+    )
+    plain_arr = np.asarray(Image.open(plain).convert("RGB")).astype(int)
+    assert np.abs(prev - plain_arr).sum() > 0
+
+
+def test_height_direction_rejects_unknown():
+    with pytest.raises(ValueError):
+        e2d.normalize_height_direction("sideways")
+    assert e2d.normalize_height_direction(None) == "dark_raised"

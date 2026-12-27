@@ -37,7 +37,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -796,6 +796,12 @@ def _to_float(v: Any, lo: float, hi: float, step: float, default: float) -> floa
     return round(clamped, 4)
 
 
+def steps_floor_for_goal(goal: Any) -> int:
+    """Minimum ss_steps / slat_steps the assistant may recommend (higher = cleaner geometry)."""
+    g = str(goal or DEFAULT_GOAL).strip().lower()
+    return 8 if g == "fast_preview" else 12
+
+
 def clamp_settings(
     raw: Dict[str, Any],
     goal: str = DEFAULT_GOAL,
@@ -843,8 +849,21 @@ def clamp_settings(
     out["quad_adaptive"] = _to_bool(src.get("quad_adaptive"), defaults["quad_adaptive"])
 
     out["simplify"] = _to_float(src.get("simplify"), 0.50, 0.98, 0.01, defaults["simplify"])
-    out["ss_steps"] = _to_int(src.get("ss_steps"), 1, 50, defaults["ss_steps"])
-    out["slat_steps"] = _to_int(src.get("slat_steps"), 1, 50, defaults["slat_steps"])
+    # Quality floor for TRELLIS sampling steps (higher = cleaner geometry).
+    # fast_preview: >= 8; every other goal (freeform_cad, print_3d, visual_render, balanced): >= 12.
+    steps_floor = steps_floor_for_goal(goal)
+    for key in ("ss_steps", "slat_steps"):
+        raw_v = src.get(key)
+        val = _to_int(raw_v, steps_floor, 50, defaults[key])
+        if raw_v is not None and notes is not None:
+            asked = _to_int(raw_v, -10**6, 10**6, val)
+            if asked < steps_floor:
+                notes.append(
+                    f"Guard: {key}={asked} from the model is below the quality floor for "
+                    f"{goal if isinstance(goal, str) else DEFAULT_GOAL}; clamped up to {steps_floor} "
+                    f"(higher = cleaner geometry)."
+                )
+        out[key] = val
 
     bg = src.get("bg_model")
     out["bg_model"] = bg if isinstance(bg, str) and bg in BG_MODELS else defaults["bg_model"]
@@ -1426,6 +1445,9 @@ def _build_prompts(goal: str, num_images: int) -> Tuple[str, str]:
         "for partial recesses) because TRELLIS can bridge narrow vane channels. "
         "A dark or black solid subject (e.g. a black figurine) is not a pocket: only flag "
         "deep_pocket_risk when there are real enclosed holes, slots, vanes, or thin features.\n"
+        "ss_steps (Stage 1) and slat_steps (Stage 2) are TRELLIS sampling steps and must be "
+        "integers in 12..35 (24..35 for CAD/print quality; higher = cleaner geometry, never below 12). "
+        "Values like 2 or 4 produce under-sampled, blobby geometry.\n"
         "simplify is the fraction of faces TRELLIS removes (0.50-0.98): a LOWER simplify "
         "(e.g. 0.75-0.85) keeps MORE faces and detail, while a higher simplify (e.g. 0.95) "
         "produces a lighter mesh.\n"
@@ -1450,8 +1472,8 @@ def _build_prompts(goal: str, num_images: int) -> Tuple[str, str]:
         '    "quad_group_flat": bool,\n'
         '    "quad_adaptive": bool,\n'
         '    "simplify": float 0.50..0.98,\n'
-        '    "ss_steps": int 1..50,\n'
-        '    "slat_steps": int 1..50,\n'
+        '    "ss_steps": int 12..35 (24..35 for CAD/print quality; higher = cleaner geometry, never below 12),\n'
+        '    "slat_steps": int 12..35 (24..35 for CAD/print quality; higher = cleaner geometry, never below 12),\n'
         '    "bg_model": "birefnet-general-lite" | "birefnet-general" | "isnet-general-use" | "u2net",\n'
         '    "cleanup": bool,\n'
         '    "cleanup_shadows": bool,\n'
@@ -1996,4 +2018,620 @@ def format_recommendation_md(rec: Recommendation, applied: bool = False) -> str:
     if applied:
         lines.append("")
         lines.append("✅ **Applied recommended settings to the controls below.**")
+    return redact_secrets("\n".join(lines))
+
+
+# ---------------------------------------------------------------------------
+# 2D Extrude & Inlay Studio — AI Settings Helper
+# ---------------------------------------------------------------------------
+# Strict allowlist of 2D Extrude controls (app/main.py) the assistant may recommend/apply.
+EXTRUDE2D_APPLY_KEYS: Tuple[str, ...] = (
+    "mode",
+    "mask_source",
+    "mask_threshold",
+    "mask_smooth_px",
+    "min_speckle_mm2",
+    "backing_enabled",
+    "backing_thickness_mm",
+    "backing_margin_mm",
+    "num_layers",
+    "layer_step_mm",
+    "base_thickness_mm",
+    "height_direction",
+    "clearance_mm",
+    "simplify_mm",
+)
+EXTRUDE2D_ALLOWED_KEYS = frozenset(EXTRUDE2D_APPLY_KEYS)
+_EXTRUDE2D_ALIASES: Dict[str, str] = {
+    "threshold": "mask_threshold",
+    "mask_thr": "mask_threshold",
+    "smooth_px": "mask_smooth_px",
+    "speckle_mm2": "min_speckle_mm2",
+    "backing": "backing_enabled",
+    "layers": "num_layers",
+    "height_tiers": "num_layers",
+    "direction": "height_direction",
+}
+EXTRUDE2D_MODES = ("silhouette", "inlay", "multilayer")
+EXTRUDE2D_MASK_SOURCES = ("auto_bg", "alpha", "dark_on_light", "light_on_dark")
+EXTRUDE2D_HEIGHT_DIRECTIONS = ("dark_raised", "light_raised")
+EXTRUDE2D_GOALS: Dict[str, str] = {
+    "auto": "Auto (pick the best 2D mode for this image)",
+    "ornament": "Silhouette / ornament / keychain",
+    "inlay": "2-part inlay (base + insert)",
+    "colour_swap": "Multi-layer colour-swap relief",
+}
+DEFAULT_EXTRUDE2D_GOAL = "auto"
+
+EXTRUDE2D_PARAMETER_DIRECTIONS: Dict[str, str] = {
+    "mask_threshold": (
+        "0-255 cutoff: alpha keeps pixels >= threshold; dark_on_light keeps luma < threshold; "
+        "light_on_dark keeps luma > threshold."
+    ),
+    "mask_smooth_px": "Higher = softer, rounder mask edges (0 = off).",
+    "min_speckle_mm2": "Higher = more small fragments/micro-holes removed (0 = off, keeps thin strokes).",
+    "simplify_mm": "Lower = finer detail and more vertices (0 = no simplification).",
+    "num_layers": "Higher = more filament-swap height tiers (2-6, including the base tier).",
+    "height_direction": (
+        "dark_raised = darker tones stand higher (dark text/outlines on light art); "
+        "light_raised = lighter tones stand higher (bright details on dark art)."
+    ),
+    "clearance_mm": "Positive = total per-wall radial gap: female +clearance/2 outward, male -clearance/2 inward.",
+    "backing_thickness_mm": "0 = no backing plate; higher = thicker unified plate under silhouette/multilayer.",
+}
+
+
+def _extrude2d_defaults() -> Dict[str, Any]:
+    return {
+        "mode": "silhouette",
+        "mask_source": "dark_on_light",
+        "mask_threshold": 128,
+        "mask_smooth_px": 0.5,
+        "min_speckle_mm2": 0.0,
+        "backing_enabled": False,
+        "backing_thickness_mm": 0.0,
+        "backing_margin_mm": 2.0,
+        "num_layers": 3,
+        "layer_step_mm": 1.0,
+        "base_thickness_mm": 5.0,
+        "height_direction": "dark_raised",
+        "clearance_mm": 0.20,
+        "simplify_mm": 0.10,
+    }
+
+
+def clamp_2d_settings(
+    raw: Dict[str, Any],
+    defaults: Optional[Dict[str, Any]] = None,
+    notes: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Strictly allowlist + clamp 2D Extrude recommendations to real UI bounds.
+
+    Unknown keys (file paths, export triggers, 3D-only keys) are dropped. Directions:
+    simplify_mm lower = more detail; num_layers higher = more tiers; min_speckle_mm2
+    higher = more fragments removed; mask_smooth_px higher = softer edges.
+    """
+    d = dict(_extrude2d_defaults())
+    if isinstance(defaults, dict):
+        d.update({k: v for k, v in defaults.items() if k in EXTRUDE2D_ALLOWED_KEYS})
+    src: Dict[str, Any] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if not isinstance(k, str):
+                continue
+            canon = _EXTRUDE2D_ALIASES.get(k.strip().lower(), k.strip().lower())
+            if canon in EXTRUDE2D_ALLOWED_KEYS:
+                src[canon] = v
+
+    def _choice(key: str, allowed: Tuple[str, ...]) -> str:
+        v = src.get(key)
+        if isinstance(v, str):
+            vv = v.strip().lower().replace("-", "_").replace(" ", "_")
+            if vv in allowed:
+                return vv
+            if notes is not None and v.strip():
+                notes.append(f"Ignored unsupported {key}={v!r}; kept {d[key]}.")
+        return d[key]
+
+    out: Dict[str, Any] = {}
+    out["mode"] = _choice("mode", EXTRUDE2D_MODES)
+    out["mask_source"] = _choice("mask_source", EXTRUDE2D_MASK_SOURCES)
+    out["mask_threshold"] = _to_int(src.get("mask_threshold"), 1, 254, d["mask_threshold"])
+    out["mask_smooth_px"] = _to_float(src.get("mask_smooth_px"), 0.0, 12.0, 0.5, d["mask_smooth_px"])
+    out["min_speckle_mm2"] = _to_float(src.get("min_speckle_mm2"), 0.0, 25.0, 0.0, d["min_speckle_mm2"])
+    out["backing_enabled"] = _to_bool(src.get("backing_enabled"), d["backing_enabled"])
+    out["backing_thickness_mm"] = _to_float(
+        src.get("backing_thickness_mm"), 0.0, 20.0, 0.0, d["backing_thickness_mm"]
+    )
+    out["backing_margin_mm"] = _to_float(src.get("backing_margin_mm"), 0.0, 15.0, 0.0, d["backing_margin_mm"])
+    if out["backing_enabled"] and out["backing_thickness_mm"] <= 0.0:
+        out["backing_thickness_mm"] = 2.0
+    if not out["backing_enabled"]:
+        out["backing_thickness_mm"] = 0.0
+    elif out["backing_thickness_mm"] < 0.4:
+        out["backing_thickness_mm"] = 0.4
+    out["num_layers"] = _to_int(src.get("num_layers"), 2, 6, d["num_layers"])
+    out["layer_step_mm"] = _to_float(src.get("layer_step_mm"), 0.4, 10.0, 0.0, d["layer_step_mm"])
+    out["base_thickness_mm"] = _to_float(src.get("base_thickness_mm"), 0.8, 50.0, 0.0, d["base_thickness_mm"])
+    out["height_direction"] = _choice("height_direction", EXTRUDE2D_HEIGHT_DIRECTIONS)
+    out["clearance_mm"] = _to_float(src.get("clearance_mm"), 0.0, 2.0, 0.05, d["clearance_mm"])
+    out["simplify_mm"] = _to_float(src.get("simplify_mm"), 0.0, 2.0, 0.0, d["simplify_mm"])
+    return {k: out[k] for k in EXTRUDE2D_APPLY_KEYS}
+
+
+@dataclass
+class Extrude2DRecommendation:
+    image_type: str
+    summary: str
+    tips: List[str]
+    warnings: List[str]
+    settings: Dict[str, Any]
+    provider_used: str
+    goal: str = DEFAULT_EXTRUDE2D_GOAL
+    source: str = "offline_rules"
+    provider: str = "offline"
+    model: str = ""
+    vram_unloaded: Optional[bool] = None
+    metrics: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Extrude2DRecommendation":
+        return cls(
+            image_type=str(data.get("image_type", "graphic")),
+            summary=str(data.get("summary", "")),
+            tips=[str(t) for t in (data.get("tips") or [])],
+            warnings=[str(t) for t in (data.get("warnings") or [])],
+            settings=dict(data.get("settings") or {}),
+            provider_used=str(data.get("provider_used", PROVIDERS["offline"])),
+            goal=str(data.get("goal", DEFAULT_EXTRUDE2D_GOAL)),
+            source=str(data.get("source", "offline_rules")),
+            provider=str(data.get("provider", "offline")),
+            model=str(data.get("model", "")),
+            vram_unloaded=data.get("vram_unloaded"),
+            metrics=dict(data.get("metrics") or {}),
+        )
+
+
+def _2d_metrics(image: Any) -> Dict[str, Any]:
+    """Inspect alpha, background brightness, stroke density, colour richness (pure local CPU)."""
+    if isinstance(image, (str, os.PathLike)):
+        image = Image.open(image)
+    if not isinstance(image, Image.Image):
+        raise ValueError("Upload a 2D image, logo, or PNG first.")
+    rgba = image.convert("RGBA")
+    rgba.thumbnail((512, 512), Image.Resampling.BILINEAR)
+    arr = np.asarray(rgba, dtype=np.float32)
+    rgb = arr[:, :, :3] / 255.0
+    alpha = arr[:, :, 3]
+    h, w = alpha.shape
+    has_alpha = bool(alpha.min() < 250)
+    lum = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
+
+    bh = max(2, int(h * 0.06))
+    bw = max(2, int(w * 0.06))
+    border_mask = np.zeros((h, w), dtype=bool)
+    border_mask[:bh, :] = True
+    border_mask[-bh:, :] = True
+    border_mask[:, :bw] = True
+    border_mask[:, -bw:] = True
+
+    if has_alpha:
+        fg = alpha >= 128
+        bg_lum = float(np.median(lum[~fg])) if np.any(~fg) else 1.0
+        border_std = 0.0
+    else:
+        border_rgb = rgb[border_mask]
+        border_std = float(np.mean(np.std(border_rgb, axis=0)))
+        bg_lum = float(np.median(lum[border_mask]))
+        border_col = np.median(border_rgb, axis=0)
+        dist = np.linalg.norm(rgb - border_col[None, None, :], axis=2)
+        fg = dist > 0.18
+    if fg.mean() < 0.01 or fg.mean() > 0.98:
+        fg = np.ones((h, w), dtype=bool) if not has_alpha else fg
+
+    fg_lum = lum[fg] if np.any(fg) else lum.ravel()
+    fg_rgb = rgb[fg] if np.any(fg) else rgb.reshape(-1, 3)
+    # Colour richness: unique quantised colours inside the foreground.
+    q = (fg_rgb * 7).astype(np.int32)
+    codes = q[:, 0] * 64 + q[:, 1] * 8 + q[:, 2]
+    uniq = int(len(np.unique(codes)))
+    sat = (fg_rgb.max(axis=1) - fg_rgb.min(axis=1))
+    # Shading: fraction of foreground with mid gradients (smooth shading rather than flat fills).
+    gy, gx = np.gradient(lum)
+    mag = np.hypot(gx, gy)
+    fg_mag = mag[fg] if np.any(fg) else mag.ravel()
+    smooth_grad = float(np.mean((fg_mag > 0.01) & (fg_mag < 0.12)))
+    edge_density = float(np.mean(fg_mag > 0.15))
+    lum_std = float(np.std(fg_lum))
+    dark_frac = float(np.mean(fg_lum < 0.30))
+    light_frac = float(np.mean(fg_lum > 0.75))
+    # Tonal levels: histogram peaks
+    hist, _ = np.histogram(fg_lum, bins=16, range=(0.0, 1.0))
+    hist = hist / max(hist.sum(), 1)
+    tonal_levels = int(np.sum(hist > 0.04))
+
+    return {
+        "has_alpha": has_alpha,
+        "fg_fraction": round(float(fg.mean()), 4),
+        "bg_luminance": round(bg_lum, 4),
+        "border_std": round(border_std, 4),
+        "unique_colours": uniq,
+        "mean_saturation": round(float(np.mean(sat)), 4),
+        "shading_fraction": round(smooth_grad, 4),
+        "edge_density": round(edge_density, 4),
+        "fg_lum_std": round(lum_std, 4),
+        "dark_fraction": round(dark_frac, 4),
+        "light_fraction": round(light_frac, 4),
+        "tonal_levels": tonal_levels,
+        "fg_median_lum": round(float(np.median(fg_lum)), 4),
+    }
+
+
+def analyze_2d_offline(image: Any, goal: str = DEFAULT_EXTRUDE2D_GOAL) -> Extrude2DRecommendation:
+    """Offline rule-based 2D Extrude recommendation (no network, no keys, no GPU)."""
+    m = _2d_metrics(image)
+    goal = goal if goal in EXTRUDE2D_GOALS else DEFAULT_EXTRUDE2D_GOAL
+    s = _extrude2d_defaults()
+    tips: List[str] = []
+    warnings: List[str] = []
+
+    # Mask source
+    if m["has_alpha"]:
+        s["mask_source"] = "alpha"
+        s["mask_threshold"] = 128
+    elif m["border_std"] > 0.08:
+        s["mask_source"] = "auto_bg"
+        s["mask_threshold"] = 128
+        tips.append("Background looks busy/uneven, so Auto background removal is safer than a luminance threshold.")
+    elif m["bg_luminance"] >= 0.5:
+        s["mask_source"] = "dark_on_light"
+        s["mask_threshold"] = 200 if m["fg_median_lum"] > 0.6 else 128
+    else:
+        s["mask_source"] = "light_on_dark"
+        s["mask_threshold"] = 80
+
+    shaded = m["unique_colours"] >= 20 and m["shading_fraction"] > 0.25 and m["fg_lum_std"] > 0.09
+    flat_graphic = m["unique_colours"] <= 24 or m["tonal_levels"] <= 4
+    line_art = m["edge_density"] > 0.03 and flat_graphic
+
+    if shaded:
+        image_type = "shaded_photo"
+    elif line_art:
+        image_type = "line_art"
+    elif flat_graphic:
+        image_type = "flat_graphic"
+    else:
+        image_type = "tonal_graphic"
+
+    # Mode
+    if goal == "ornament":
+        s["mode"] = "silhouette"
+    elif goal == "inlay":
+        s["mode"] = "inlay"
+    elif goal == "colour_swap":
+        s["mode"] = "multilayer"
+    elif image_type in ("line_art", "tonal_graphic", "shaded_photo"):
+        s["mode"] = "multilayer"
+    else:
+        s["mode"] = "silhouette"
+
+    # Height direction: dark details on a lighter foreground -> dark_raised.
+    if m["fg_median_lum"] < 0.4 and m["light_fraction"] > m["dark_fraction"] * 0.5 and m["light_fraction"] > 0.05:
+        s["height_direction"] = "light_raised"
+    else:
+        s["height_direction"] = "dark_raised"
+
+    if s["mode"] == "multilayer":
+        if shaded:
+            s["num_layers"] = 5
+        elif m["tonal_levels"] >= 5:
+            s["num_layers"] = 4
+        else:
+            s["num_layers"] = 3
+        s["layer_step_mm"] = 0.8
+        s["base_thickness_mm"] = 3.0
+        s["simplify_mm"] = 0.05
+        s["mask_smooth_px"] = 0.5
+        s["min_speckle_mm2"] = 0.0
+        s["backing_enabled"] = True
+        s["backing_thickness_mm"] = 2.0
+        tips.append(
+            "Height direction: "
+            + ("dark_raised (darker tones stand higher) suits dark text/outlines on light artwork."
+               if s["height_direction"] == "dark_raised"
+               else "light_raised (lighter tones stand higher) suits bright details on dark artwork.")
+        )
+        tips.append("Keep speckle cleanup at 0 mm² and simplify low (0.05 mm) so thin text and line strokes survive.")
+    elif s["mode"] == "inlay":
+        s["clearance_mm"] = 0.20
+        s["base_thickness_mm"] = 5.0
+        tips.append("clearance_mm 0.20 = standard press fit (female +0.10 outward, male -0.10 inward per wall).")
+    else:
+        s["backing_enabled"] = True
+        s["backing_thickness_mm"] = 2.0
+        tips.append("A thin backing plate ties floating islands or lettering into one printable piece.")
+
+    if shaded:
+        warnings.append(
+            "This looks like a heavily shaded full-colour image. Flat 2D height tiers can only approximate "
+            "shading; for a sculptural result try multi-view 3D on the Create tab instead."
+        )
+    if image_type == "line_art":
+        tips.append("Line art / text: multilayer with dark_raised puts the dark strokes on the top tier.")
+
+    summary = {
+        "shaded_photo": "Shaded full-colour image detected",
+        "line_art": "Line art / text graphic detected",
+        "flat_graphic": "Flat-colour graphic or logo detected",
+        "tonal_graphic": "Tonal graphic with several brightness levels detected",
+    }[image_type] + f"; suggesting {s['mode']} mode."
+
+    return Extrude2DRecommendation(
+        image_type=image_type,
+        summary=summary,
+        tips=tips,
+        warnings=warnings,
+        settings=clamp_2d_settings(s),
+        provider_used=PROVIDERS["offline"],
+        goal=goal,
+        source="offline_rules",
+        provider="offline",
+        metrics=m,
+    )
+
+
+def _build_2d_prompts(goal: str) -> Tuple[str, str]:
+    goal = goal if goal in EXTRUDE2D_GOALS else DEFAULT_EXTRUDE2D_GOAL
+    system_prompt = (
+        "You are QuokkaForm's strictly advisory 2D Extrude & Inlay Studio settings assistant. "
+        "Inspect the uploaded 2D image and return ONLY one valid JSON object.\n"
+        "Modes: silhouette (flat extrusion of the outline), inlay (2-part base + insert), "
+        "multilayer (luminance height tiers for filament colour swaps).\n"
+        "height_direction: 'dark_raised' = darker tones stand HIGHER (dark text/outlines on light art); "
+        "'light_raised' = lighter tones stand HIGHER (bright details on dark art).\n"
+        "simplify_mm: LOWER = finer detail (0.0-2.0). num_layers: 2-6, higher = more tiers. "
+        "min_speckle_mm2: higher = more small fragments removed; keep 0 to preserve thin text.\n"
+        "If the image is a heavily shaded full-colour photo or figurine, say so in warnings and suggest "
+        "the 3D Create tab may look better than flat 2D tiers.\n"
+        "Schema: {\"image_type\": \"flat_graphic\"|\"line_art\"|\"tonal_graphic\"|\"shaded_photo\", "
+        "\"summary\": str, \"tips\": [str], \"warnings\": [str], \"settings\": {"
+        "\"mode\": \"silhouette\"|\"inlay\"|\"multilayer\", "
+        "\"mask_source\": \"auto_bg\"|\"alpha\"|\"dark_on_light\"|\"light_on_dark\", "
+        "\"mask_threshold\": int 1..254, \"mask_smooth_px\": float 0..12, \"min_speckle_mm2\": float 0..25, "
+        "\"backing_enabled\": bool, \"backing_thickness_mm\": float 0..20, \"backing_margin_mm\": float 0..15, "
+        "\"num_layers\": int 2..6, \"layer_step_mm\": float 0.4..10, \"base_thickness_mm\": float 0.8..50, "
+        "\"height_direction\": \"dark_raised\"|\"light_raised\", \"clearance_mm\": float 0..2, "
+        "\"simplify_mm\": float 0..2}}"
+    )
+    user_prompt = (
+        f"Goal: {EXTRUDE2D_GOALS[goal]}.\n"
+        "Inspect background, alpha, colours, shading, thin text/linework, then return ONLY the JSON object."
+    )
+    return system_prompt, user_prompt
+
+
+def _parse_2d_json(
+    text: str,
+    image: Any,
+    provider: str,
+    model: str,
+    goal: str,
+    vram_unloaded: Optional[bool] = None,
+) -> Extrude2DRecommendation:
+    offline = analyze_2d_offline(image, goal=goal)
+    try:
+        data = extract_json_object(text)
+    except ValueError:
+        offline.summary = "Model returned malformed output; fell back to built-in offline rules. " + offline.summary
+        offline.vram_unloaded = vram_unloaded
+        return offline
+    notes: List[str] = []
+    raw_settings = data.get("settings") if isinstance(data.get("settings"), dict) else data
+    merged = dict(offline.settings)
+    if isinstance(raw_settings, dict):
+        for k, v in raw_settings.items():
+            if isinstance(k, str):
+                merged[_EXTRUDE2D_ALIASES.get(k.strip().lower(), k.strip().lower())] = v
+    settings = clamp_2d_settings(merged, defaults=offline.settings, notes=notes)
+
+    def _list(key: str) -> List[str]:
+        v = data.get(key)
+        if isinstance(v, list):
+            return [str(t).strip() for t in v if str(t).strip()]
+        if isinstance(v, str) and v.strip():
+            return [v.strip()]
+        return []
+
+    tips = _list("tips") or list(offline.tips)
+    warnings = _list("warnings")
+    # Keep the offline shaded-photo flag even if the model omits it.
+    for w in offline.warnings:
+        if w not in warnings:
+            warnings.append(w)
+    image_type = str(data.get("image_type") or offline.image_type).strip().lower()
+    summary = str(data.get("summary") or "").strip() or offline.summary
+    label = PROVIDERS.get(provider, provider)
+    return Extrude2DRecommendation(
+        image_type=image_type,
+        summary=summary,
+        tips=(tips + notes)[:5],
+        warnings=warnings[:4],
+        settings=settings,
+        provider_used=f"{label} ({model})" if model else label,
+        goal=goal if goal in EXTRUDE2D_GOALS else DEFAULT_EXTRUDE2D_GOAL,
+        source=f"{provider}:{model or DEFAULT_MODELS.get(provider, '')}",
+        provider=provider,
+        model=model,
+        vram_unloaded=vram_unloaded,
+        metrics=offline.metrics,
+    )
+
+
+def _call_2d_provider(
+    provider: str,
+    cfg: Dict[str, Any],
+    model: str,
+    image: Image.Image,
+    goal: str,
+    timeout: int,
+) -> Tuple[str, Optional[bool]]:
+    """Send the 2D prompt to a configured provider; returns (text, vram_unloaded)."""
+    system_prompt, user_prompt = _build_2d_prompts(goal)
+    b64 = encode_image_jpeg_b64(image)
+    if provider == "ollama":
+        base = (cfg.get("ollama_url") or DEFAULT_OLLAMA_URL).strip().rstrip("/")
+        payload = {
+            "model": model,
+            "stream": False,
+            "keep_alive": 0,
+            "think": False,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt, "images": [b64]},
+            ],
+        }
+        _LAST_OLLAMA_SESSION.update({"used": True, "base_url": base, "model": model, "unloaded": None})
+        try:
+            resp = _http_json(f"{base}/api/chat", method="POST", payload=payload, timeout=timeout)
+        finally:
+            unloaded = ensure_ollama_unloaded(base_url=base, model=model)
+        msg = resp.get("message") if isinstance(resp, dict) else None
+        text = str(msg.get("content") or "") if isinstance(msg, dict) else ""
+        return text, unloaded
+
+    key = (cfg.get("api_keys", {}).get(provider, "") or "").strip()
+    if not key:
+        raise ValueError(f"Enter your {PROVIDERS.get(provider, provider)} API key in the Setup tab first.")
+    if provider == "openai":
+        payload = {
+            "model": model,
+            "temperature": 0.2,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": [
+                    {"type": "text", "text": user_prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                ]},
+            ],
+        }
+        resp = _http_json("https://api.openai.com/v1/chat/completions", method="POST", payload=payload,
+                          headers={"Authorization": f"Bearer {key}"}, timeout=timeout)
+        choices = resp.get("choices") if isinstance(resp, dict) else None
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message")
+            return (str(msg.get("content") or "") if isinstance(msg, dict) else ""), None
+        return "", None
+    if provider == "claude":
+        payload = {
+            "model": model,
+            "max_tokens": 1024,
+            "system": system_prompt,
+            "messages": [{"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}},
+                {"type": "text", "text": user_prompt},
+            ]}],
+        }
+        resp = _http_json("https://api.anthropic.com/v1/messages", method="POST", payload=payload,
+                          headers={"x-api-key": key, "anthropic-version": "2023-06-01"}, timeout=timeout)
+        parts = [str(b.get("text") or "") for b in (resp.get("content") or []) if isinstance(b, dict) and b.get("type") == "text"]
+        return "\n".join(parts), None
+    if provider == "gemini":
+        payload = {
+            "system_instruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [
+                {"text": user_prompt},
+                {"inline_data": {"mime_type": "image/jpeg", "data": b64}},
+            ]}],
+            "generationConfig": {"temperature": 0.2},
+        }
+        url = ("https://generativelanguage.googleapis.com/v1beta/models/"
+               f"{urllib.parse.quote(model, safe='')}:generateContent")
+        resp = _http_json(url, method="POST", payload=payload, headers={"x-goog-api-key": key}, timeout=timeout)
+        cands = resp.get("candidates") if isinstance(resp, dict) else []
+        parts_out: List[str] = []
+        if isinstance(cands, list) and cands and isinstance(cands[0], dict):
+            content = cands[0].get("content") or {}
+            for part in (content.get("parts") or []) if isinstance(content, dict) else []:
+                if isinstance(part, dict) and "text" in part:
+                    parts_out.append(str(part["text"]))
+        return "\n".join(parts_out), None
+    raise ValueError(f"Unknown provider {provider!r}.")
+
+
+def analyze_2d_extrude(
+    image: Any,
+    config: Optional[Dict[str, Any]] = None,
+    goal: str = DEFAULT_EXTRUDE2D_GOAL,
+    timeout: int = DEFAULT_TIMEOUT_S,
+) -> Extrude2DRecommendation:
+    """Recommend 2D Extrude settings using the Setup tab's provider (offline always works)."""
+    if image is None:
+        raise ValueError("Upload a 2D image, logo, or PNG first.")
+    cfg = _sanitize_config(config if config is not None else load_config())
+    provider = cfg["provider"]
+    goal = goal if goal in EXTRUDE2D_GOALS else DEFAULT_EXTRUDE2D_GOAL
+    if provider == "offline" or provider not in PROVIDERS:
+        return analyze_2d_offline(image, goal=goal)
+    model = strip_model_label(cfg["models"].get(provider, "")) or DEFAULT_MODELS.get(provider, "")
+    pil = _prepare_pil_images([image], max_images=1)[0]
+    try:
+        text, unloaded = _call_2d_provider(provider, cfg, model, pil, goal, timeout)
+    except ValueError:
+        raise
+    except RuntimeError as exc:
+        fb = analyze_2d_offline(image, goal=goal)
+        fb.summary = (
+            f"{PROVIDERS[provider]} unavailable ({redact_secrets(str(exc))}); used built-in offline rules. "
+            + fb.summary
+        )
+        return fb
+    return _parse_2d_json(text, image, provider, model, goal, vram_unloaded=unloaded)
+
+
+def format_2d_recommendation_md(rec: Extrude2DRecommendation, applied: bool = False) -> str:
+    s = rec.settings or {}
+    lines = [
+        f"**Detected:** {rec.image_type.replace('_', ' ')}  |  **Source:** {rec.source}",
+        "",
+        rec.summary,
+        "",
+        "**Recommended 2D settings:**",
+        f"- **Mode:** `{s.get('mode')}`",
+        f"- **Mask:** `{s.get('mask_source')}`, threshold {s.get('mask_threshold')}, "
+        f"smoothing {float(s.get('mask_smooth_px', 0)):.1f} px (higher = softer), "
+        f"speckle min area {float(s.get('min_speckle_mm2', 0)):.2f} mm² (higher = more removed)",
+        f"- **Simplify:** {float(s.get('simplify_mm', 0)):.2f} mm (lower = finer detail)",
+    ]
+    if s.get("mode") == "multilayer":
+        hd = s.get("height_direction", "dark_raised")
+        hd_txt = "darker tones stand higher" if hd == "dark_raised" else "lighter tones stand higher"
+        lines.append(
+            f"- **Height tiers:** {s.get('num_layers')} (higher = more tiers), step "
+            f"{float(s.get('layer_step_mm', 1)):.2f} mm, base {float(s.get('base_thickness_mm', 5)):.2f} mm"
+        )
+        lines.append(f"- **Height direction:** `{hd}` ({hd_txt})")
+    if s.get("mode") == "inlay":
+        lines.append(f"- **Clearance:** {float(s.get('clearance_mm', 0.2)):.2f} mm (female +half outward, male -half inward)")
+    if s.get("mode") != "inlay":
+        if s.get("backing_enabled"):
+            lines.append(
+                f"- **Backing plate:** On — {float(s.get('backing_thickness_mm', 0)):.2f} mm thick, "
+                f"{float(s.get('backing_margin_mm', 2)):.2f} mm margin"
+            )
+        else:
+            lines.append("- **Backing plate:** Off")
+    if rec.warnings:
+        lines.append("")
+        lines.append("**Warnings:**")
+        lines.extend(f"- ⚠️ {w}" for w in rec.warnings)
+    if rec.tips:
+        lines.append("")
+        lines.append("**Tips:**")
+        lines.extend(f"- {t}" for t in rec.tips)
+    if applied:
+        lines.append("")
+        lines.append("✅ **Applied recommended 2D settings to the controls below.**")
     return redact_secrets("\n".join(lines))

@@ -835,6 +835,50 @@ def llm_apply_recommendation(rec_dict):
 
 
 
+def llm_scan_2d(image, goal, provider, ollama_url, ollama_model, cloud_model, api_key, allow_plaintext=False):
+    """Scan the 2D Extrude image with the Setup tab's assistant provider (offline always works)."""
+    if image is None:
+        raise gr.Error("Upload a 2D image, logo, or PNG first.")
+    cfg = _llm_config_from_ui(provider, ollama_url, ollama_model, cloud_model, api_key, allow_plaintext)
+    try:
+        rec = llm_assist.analyze_2d_extrude(image, config=cfg, goal=goal or llm_assist.DEFAULT_EXTRUDE2D_GOAL)
+    except (ValueError, RuntimeError) as e:
+        raise gr.Error(llm_assist.redact_secrets(str(e))) from None
+    except Exception as e:
+        raise gr.Error(f"2D settings scan failed: {type(e).__name__}") from None
+    return rec.to_dict(), llm_assist.format_2d_recommendation_md(rec, applied=False), gr.update(interactive=True)
+
+
+def llm_apply_2d(rec_dict):
+    """Apply a 2D recommendation to the 2D Extrude controls (strict allowlist only)."""
+    if not isinstance(rec_dict, dict) or not rec_dict.get("settings"):
+        raise gr.Error("Click 'Scan image & suggest 2D settings' first.")
+    rec = llm_assist.Extrude2DRecommendation.from_dict(rec_dict)
+    s = llm_assist.clamp_2d_settings(rec.settings)
+    mode = s["mode"]
+    backing_t = float(s["backing_thickness_mm"]) if s["backing_enabled"] else 0.0
+    return (
+        s["mask_source"],
+        s["mask_threshold"],
+        s["mask_smooth_px"],
+        s["min_speckle_mm2"],
+        mode,
+        s["simplify_mm"],
+        s["clearance_mm"],
+        s["base_thickness_mm"],
+        s["num_layers"],
+        s["layer_step_mm"],
+        s["height_direction"],
+        backing_t,
+        s["backing_margin_mm"],
+        gr.update(visible=(mode == "silhouette")),
+        gr.update(visible=(mode == "inlay")),
+        gr.update(visible=(mode == "multilayer")),
+        gr.update(visible=(mode in ("silhouette", "multilayer"))),
+        llm_assist.format_2d_recommendation_md(rec, applied=True),
+    )
+
+
 def _e2d_mode_visibility(mode):
     return (
         gr.update(visible=(mode == "silhouette")),
@@ -872,6 +916,7 @@ def run_extrude2d_ui(
     min_speckle_mm2=0.0,
     backing_thickness_mm=0.0,
     backing_margin_mm=2.0,
+    height_direction="dark_raised",
 ):
     """Run local-first 2D Extrude & Inlay Studio (CPU only, zero external API dependencies)."""
     import tempfile
@@ -908,6 +953,7 @@ def run_extrude2d_ui(
             backing_margin_mm=float(backing_margin_mm),
             mask_smooth_px=float(mask_smooth_px),
             min_speckle_mm2=float(min_speckle_mm2),
+            height_direction=str(height_direction or "dark_raised"),
             export_obj=bool(export_obj),
             save_history=True,
             history_root=out_root,
@@ -1341,6 +1387,22 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
             with gr.Row():
                 with gr.Column(scale=1):
                     e2d_image = gr.Image(type="pil", image_mode="RGBA", label="Upload 2D image / logo / PNG")
+                    with gr.Accordion("AI Settings Helper (scan image & suggest 2D settings)", open=False):
+                        gr.Markdown(
+                            "Uses the assistant provider saved in **Setup** (Offline rules need no key; "
+                            "Local Ollama runs locally and unloads before anything else uses the GPU). "
+                            "Suggestions are advisory — review them before generating.",
+                        )
+                        with gr.Row():
+                            e2d_llm_goal = gr.Dropdown(
+                                choices=[(label, key) for key, label in llm_assist.EXTRUDE2D_GOALS.items()],
+                                value=llm_assist.DEFAULT_EXTRUDE2D_GOAL,
+                                label="2D goal",
+                            )
+                            e2d_llm_scan_btn = gr.Button("Scan image & suggest 2D settings", variant="secondary")
+                        e2d_llm_md = gr.Markdown("Upload an image and click **Scan image & suggest 2D settings**.")
+                        e2d_llm_apply_btn = gr.Button("Apply 2D settings", interactive=False)
+                        e2d_llm_state = gr.State(None)
                     e2d_mask_source = gr.Dropdown(
                         choices=[
                             ("Auto background removal (BiRefNet lite)", "auto_bg"),
@@ -1432,8 +1494,21 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
 
                     with gr.Group(visible=False) as e2d_multi_group:
                         with gr.Row():
-                            e2d_num_layers = gr.Slider(2, 4, value=3, step=1, label="Height tiers (2-4)")
+                            e2d_num_layers = gr.Slider(
+                                2, 6, value=3, step=1,
+                                label="Height tiers (2-6, incl. base)",
+                                info="Higher = more separate filament-swap height steps (raised tiers = tiers - 1).",
+                            )
                             e2d_layer_step_mm = gr.Number(value=1.0, minimum=0.4, maximum=10.0, label="Step per tier (mm)")
+                        e2d_height_direction = gr.Radio(
+                            choices=[
+                                ("Dark raised — darker tones stand higher (dark text / outlines on light art)", "dark_raised"),
+                                ("Light raised — lighter tones stand higher (bright details on dark art)", "light_raised"),
+                            ],
+                            value="dark_raised",
+                            label="Height direction",
+                            info="dark_raised: darker pixels = taller. light_raised: lighter pixels = taller.",
+                        )
 
                     with gr.Group(visible=False) as e2d_backing_group:
                         with gr.Row():
@@ -1452,8 +1527,11 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
                     e2d_run_btn = gr.Button("Generate 2D Vectors & 3D Extrusion", variant="primary")
 
                 with gr.Column(scale=1):
-                    e2d_contour_img = gr.Image(label="2D Contour Preview (Blue: Outer CCW | Orange: Holes CW)", interactive=False)
-                    e2d_viewer = gr.Model3D(label="3D Extrusion Preview (GLB)")
+                    e2d_contour_img = gr.Image(
+                        label="2D Contour Preview (Blue: Outer CCW | Orange: Holes CW | Multilayer: colour-coded tiers T0 base -> higher)",
+                        interactive=False,
+                    )
+                    e2d_viewer = gr.Model3D(label="3D Extrusion Preview (GLB, colour-coded per Z tier in multilayer / backed modes)")
                     e2d_info = gr.Textbox(
                         label="Validation & Export Info (watertight, 3-axis parity, clearance, silent_drops)",
                         lines=8, interactive=False,
@@ -1799,6 +1877,23 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
         outputs=[e2d_sil_group, e2d_inlay_group, e2d_multi_group, e2d_backing_group],
         api_name=False,
     )
+    e2d_llm_scan_btn.click(
+        llm_scan_2d,
+        inputs=[e2d_image, e2d_llm_goal] + llm_cfg_inputs,
+        outputs=[e2d_llm_state, e2d_llm_md, e2d_llm_apply_btn],
+        api_name="extrude2d_llm_scan",
+    )
+    e2d_llm_apply_btn.click(
+        llm_apply_2d,
+        inputs=[e2d_llm_state],
+        outputs=[
+            e2d_mask_source, e2d_threshold, e2d_mask_smooth_px, e2d_min_speckle_mm2, e2d_mode,
+            e2d_simplify_mm, e2d_clearance_mm, e2d_base_thick_mm, e2d_num_layers, e2d_layer_step_mm,
+            e2d_height_direction, e2d_backing_thick_mm, e2d_backing_margin_mm,
+            e2d_sil_group, e2d_inlay_group, e2d_multi_group, e2d_backing_group, e2d_llm_md,
+        ],
+        api_name="extrude2d_llm_apply",
+    )
     e2d_run_btn.click(
         run_extrude2d_ui,
         inputs=[
@@ -1807,6 +1902,7 @@ with gr.Blocks(title=ui_theme.TITLE, theme=ui_theme.THEME, css=ui_theme.CSS, js=
             e2d_clearance_mm, e2d_base_thick_mm, e2d_recess_mm, e2d_margin_mm, e2d_inlay_thick_mm,
             e2d_base_shape, e2d_num_layers, e2d_layer_step_mm, e2d_min_wall_mm, e2d_export_obj, output_dir,
             e2d_mask_smooth_px, e2d_min_speckle_mm2, e2d_backing_thick_mm, e2d_backing_margin_mm,
+            e2d_height_direction,
         ],
         outputs=[
             e2d_contour_img, e2d_viewer, e2d_info, e2d_stl_file, e2d_stl_insert_file,
