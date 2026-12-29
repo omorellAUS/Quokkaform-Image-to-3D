@@ -133,3 +133,78 @@ def select_for_preset(images: Sequence, preset: str) -> Tuple[List[int], str]:
     if k < p["min"]:
         note += f"; {label} works best with {p['min']}-{p['max']} photos"
     return idx, note
+
+
+def _comparison_pixels(img: Image.Image) -> np.ndarray:
+    rgba = img.convert("RGBA")
+    if rgba.size != (128, 128):
+        rgba = rgba.resize((128, 128), Image.Resampling.LANCZOS)
+    a = np.asarray(rgba, dtype=np.float32)
+    out = a.copy()
+    out[..., :3] *= a[..., 3:4] / 255.0
+    return out
+
+
+def near_duplicate(a: Image.Image, b: Image.Image) -> bool:
+    """Conservative check for copies of the same view; distinct angles stay separate."""
+    ra, rb = a.width / a.height, b.width / b.height
+    if abs(ra - rb) > 0.01 * max(ra, rb):
+        return False
+    if a.size == b.size and a.mode == b.mode and a.tobytes() == b.tobytes():
+        return True
+    x, y = _comparison_pixels(a), _comparison_pixels(b)
+    diff = np.abs(x - y).max(axis=2)
+    # Ignore large matching black background areas in framed cut-outs.
+    foreground = (x[..., :3].max(axis=2) > 8) | (y[..., :3].max(axis=2) > 8)
+    if x[..., 3].min() < 255 or y[..., 3].min() < 255:
+        foreground |= (x[..., 3] > 8) | (y[..., 3] > 8)
+    if foreground.any():
+        mean = float(diff[foreground].mean())
+        changed = float((diff[foreground] > 16).mean())
+    else:
+        mean = changed = 0.0
+    blocks = diff.reshape(16, 8, 16, 8).mean(axis=(1, 3))
+    return mean <= 3.0 and changed <= 0.01 and float(blocks.max()) <= 10.0
+
+
+def distinct_views(images: Sequence[Image.Image]) -> List[int]:
+    """Indices of the first copy of each nearly identical processed view."""
+    kept: List[int] = []
+    for i, im in enumerate(images):
+        if not any(near_duplicate(images[j], im) for j in kept):
+            kept.append(i)
+    return kept
+
+
+def duplicate_view_note(count: int, kept: Sequence[int], original: Optional[Sequence[int]] = None) -> str:
+    if len(kept) == count:
+        return ""
+    nums = [str((original[i] if original is not None else i) + 1) for i in kept]
+    if len(kept) == 1:
+        return (f"Duplicate views: the {count} selected photos are identical or nearly identical. "
+                f"Single-image generation uses image {nums[0]} because copies of one photo do not add depth. "
+                "For multi-image generation, use photos from different angles (front, side, back).")
+    return (f"Duplicate views: omitted {count - len(kept)} identical or nearly identical photo(s); "
+            f"multi-image generation uses images {', '.join(nums)}.")
+
+
+def flat_multi_image_warning(mesh) -> str:
+    """Warn, without changing geometry, when a multi-image result is almost planar."""
+    v = np.asarray(getattr(mesh, "vertices", []), dtype=np.float64)
+    if v.ndim != 2 or v.shape[0] < 3 or v.shape[1] != 3 or not np.isfinite(v).all():
+        return ""
+    centered = v - v.mean(axis=0)
+    _, axes = np.linalg.eigh(np.cov(centered, rowvar=False))
+    projected = centered @ axes
+    extents = np.ptp(projected, axis=0)
+    axis_extents = np.ptp(v, axis=0)
+    longest = float(axis_extents.max())
+    if longest <= 0:
+        return ""
+    thickness = min(float(extents.min()), float(axis_extents.min()))
+    ratio = thickness / longest
+    if ratio >= 0.03:
+        return ""
+    return (f"WARNING: this multi-image result is almost flat (thickness is {ratio * 100:.1f}% of its length). "
+            "Unless the object itself is flat, try Single image mode with one clear photo, "
+            "or use photos from clearly different angles.")

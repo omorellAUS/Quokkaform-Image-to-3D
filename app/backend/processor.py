@@ -234,7 +234,7 @@ def preview_cutout(
     """
     images = [input_image] if isinstance(input_image, Image.Image) else list(input_image)
     sels = _selections_for(images, selections)
-    images, sels, vnote, _ = pick_inputs(images, sels, quality_preset)
+    images, sels, vnote, vmeta = pick_inputs(images, sels, quality_preset)
     timer = StageTimer()
     out, notes = [], []
     with timer.stage("Preview cutout", 0.0, kind="cpu"):
@@ -244,6 +244,12 @@ def preview_cutout(
             )
             out.append(p)
             notes.append(f"Image {i}: {note}" if len(images) > 1 else note)
+    if len(out) > 1:
+        kept = views.distinct_views(out)
+        original = [i - 1 for i in vmeta["picked"]] if vmeta else None
+        duplicate_note = views.duplicate_view_note(len(out), kept, original)
+        if duplicate_note:
+            notes.insert(0, duplicate_note)
     if vnote:
         notes.insert(0, vnote)
     return out, "\n".join(notes) + "\n" + timer.summary(vram=False)
@@ -490,9 +496,14 @@ def run_generation(
                            video_options or check_video_options())
     from . import llm_assist as _llm_assist, model as _model_mod
     _vram_unloaded = _llm_assist.prepare_vram_for_trellis()
+    kept_views = views.distinct_views(processed) if len(processed) > 1 else list(range(len(processed)))
+    generation_images = [processed[i] for i in kept_views]
+    original_indices = [i - 1 for i in views_meta["picked"]] if views_meta else None
+    duplicate_note = views.duplicate_view_note(len(processed), kept_views, original_indices)
+    flat_warning = ""
     try:
         mesh = generate_mesh(
-            processed if len(processed) > 1 else processed[0],
+            generation_images if len(generation_images) > 1 else generation_images[0],
             seed=seed,
             simplify=simplify,
             texture_size=texture_size,
@@ -505,6 +516,8 @@ def run_generation(
             video_seconds=video_seconds,
             cad_simplify=CAD_SIMPLIFY if quad_faces and int(quad_faces) > 0 else None,
         )
+        if len(images) > 1:
+            flat_warning = views.flat_multi_image_warning(mesh)
         with timer.stage("Exports", 0.92, kind="cpu"):
             raw_path = save_raw_mesh(mesh)
             stats: dict = {}
@@ -529,6 +542,12 @@ def run_generation(
         notes = [f"Input: {len(images)} images, multi-image mode '{multi_image_mode}' (experimental)"] + [
             f"Image {i}: {n}" for i, n in enumerate(notes, 1)
         ]
+    if duplicate_note:
+        if len(generation_images) == 1:
+            notes[0] = f"Input: {len(images)} images, generated as a single image"
+        notes.insert(1, duplicate_note)
+    if flat_warning:
+        notes.insert(0, flat_warning)
     if views_note:
         notes.insert(0, views_note)
     scale_text = plan.text + "\n" + scaling.bbox_text(stats["extents_mm"], stats["scaled"])
@@ -538,6 +557,14 @@ def run_generation(
                  extents_mm=stats["extents_mm"], scale_text=scale_text)
     if views_meta:
         extra["views"] = views_meta
+    if duplicate_note:
+        extra["duplicate_views"] = {
+            "selected": len(images),
+            "used": [(original_indices[i] if original_indices is not None else i) + 1 for i in kept_views],
+            "mode": "single" if len(generation_images) == 1 else multi_image_mode,
+        }
+    if flat_warning:
+        extra["flat_multi_image_warning"] = flat_warning
     if cleanup:
         extra["cleanup"] = dict(cleanup)
     if stats.get("cad_quads"):

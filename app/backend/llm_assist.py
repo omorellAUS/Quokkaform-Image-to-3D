@@ -1882,7 +1882,7 @@ def analyze_with_gemini(
 
 # ---- Unified entrypoints ----
 
-def analyze_images(
+def _analyze_images(
     images: Sequence[Any],
     config: Optional[Dict[str, Any]] = None,
     goal: str = DEFAULT_GOAL,
@@ -1908,6 +1908,34 @@ def analyze_images(
     if provider == "gemini":
         return analyze_with_gemini(images, api_key=api_key, model=model, goal=goal, timeout=timeout, vram_gb=vram_gb)
     return analyze_offline(images, goal=goal, vram_gb=vram_gb)
+
+
+def analyze_images(
+    images: Sequence[Any],
+    config: Optional[Dict[str, Any]] = None,
+    goal: str = DEFAULT_GOAL,
+    timeout: int = DEFAULT_TIMEOUT_S,
+    vram_gb: Optional[float] = None,
+) -> Recommendation:
+    """Recommend settings and flag duplicate photos before the user generates."""
+    rec = _analyze_images(images, config=config, goal=goal, timeout=timeout, vram_gb=vram_gb)
+    from . import views
+
+    items = list(images or [])
+    if len(items) > 1:
+        try:
+            loaded = []
+            for i, item in enumerate(items[:views.MAX_INPUT_IMAGES]):
+                if isinstance(item, (Image.Image, str, os.PathLike)):
+                    loaded.append((i, _prepare_pil_images([item], max_images=1)[0]))
+            if len(loaded) > 1:
+                kept = views.distinct_views([im for _, im in loaded])
+                note = views.duplicate_view_note(len(loaded), kept, [i for i, _ in loaded])
+                if note and note not in rec.tips:
+                    rec.tips = [note] + list(rec.tips)
+        except (OSError, ValueError):
+            pass  # An optional duplicate check must not prevent recommendations.
+    return rec
 
 
 def test_connection(config: Optional[Dict[str, Any]] = None, timeout: int = 10) -> Tuple[bool, str]:
